@@ -25,7 +25,7 @@ private final class StubLoopbackServer: @unchecked Sendable {
     private let lock = NSLock()
     private var stopped = false
     private var requestCount = 0
-    private var responder: @Sendable () -> Response
+    private let responder: @Sendable () -> Response
 
     init(responder: @escaping @Sendable () -> Response) throws {
         self.responder = responder
@@ -141,6 +141,190 @@ private final class StubLoopbackServer: @unchecked Sendable {
                 if n <= 0 { break }
                 sent += n
             }
+        }
+    }
+}
+
+private enum CompanionNativeFrameIO {
+    struct ReadyFrame: Decodable, Sendable {
+        var type: String
+        var token: String?
+    }
+
+    struct SurfaceAckFrame: Decodable, Sendable {
+        var type: String
+        var active: Bool?
+    }
+
+    struct HitTestRequestFrame: Decodable, Sendable {
+        var type: String
+        var requestId: String?
+    }
+
+    struct RectPayload: Encodable, Sendable {
+        var x: Double
+        var y: Double
+        var width: Double
+        var height: Double
+    }
+
+    struct SurfacePayload: Encodable, Sendable {
+        var surfaceId: String
+        var generation: Int
+        var documentGeneration: Int
+        var chromeWindowId: Int
+        var tabId: Int
+        var origin: String
+        var pathname: String
+        var documentUrl: String
+        var label: String
+        var windowBounds: RectPayload
+        var frame: RectPayload
+        var zoom: Double
+    }
+
+    struct SurfaceUpdateFrame: Encodable, Sendable {
+        var type: String
+        var active: Bool
+        var surface: SurfacePayload
+    }
+
+    struct WebAnchorPayload: Encodable, Sendable {
+        var version: Int
+        var pathname: String
+        var selector: String
+        var boundingBox: RectPayload
+        var x: Double
+        var y: Double
+        var fx: Double
+        var fy: Double
+        var scrollX: Double
+        var scrollY: Double
+        var viewportWidth: Double
+        var viewportHeight: Double
+        var isFixed: Bool
+        var tag: String
+    }
+
+    struct HitPayload: Encodable, Sendable {
+        var tag: String
+        var selector: String
+        var id: String
+        var text: String
+        var documentUrl: String
+        var webAnchor: WebAnchorPayload
+        var frame: RectPayload
+        var frameCoordinateSpace: String
+        var surfaceKind: String
+    }
+
+    struct HitTestResponseFrame: Encodable, Sendable {
+        var type: String
+        var requestId: String
+        var ok: Bool
+        var hit: HitPayload
+    }
+
+    static func readExact(_ count: Int, from fd: Int32) throws -> Data {
+        var data = Data()
+        data.reserveCapacity(count)
+        var chunk = [UInt8](repeating: 0, count: min(count, 4096))
+        while data.count < count {
+            let remaining = count - data.count
+            let n = Darwin.read(fd, &chunk, min(remaining, chunk.count))
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            if n == 0 {
+                throw NSError(domain: "CompanionNativeFrameIO", code: 1)
+            }
+            data.append(contentsOf: chunk.prefix(n))
+        }
+        return data
+    }
+
+    static func readRawFrame(from fd: Int32) throws -> Data {
+        let header = try readExact(4, from: fd)
+        let length = Int(header.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian })
+        guard length > 0, length <= 1024 * 1024 else {
+            throw NSError(domain: "CompanionNativeFrameIO", code: 2)
+        }
+        return try readExact(length, from: fd)
+    }
+
+    static func readFrame<T: Decodable>(_ type: T.Type, from fd: Int32) throws -> T {
+        let payload = try readRawFrame(from: fd)
+        return try JSONDecoder().decode(type, from: payload)
+    }
+
+    static func writeFrame<T: Encodable>(_ value: T, to fd: Int32) throws {
+        let body = try JSONEncoder().encode(value)
+        var length = UInt32(body.count).littleEndian
+        var frame = Data(bytes: &length, count: 4)
+        frame.append(body)
+        try frame.withUnsafeBytes { ptr in
+            guard let base = ptr.baseAddress else { return }
+            var written = 0
+            while written < frame.count {
+                let n = Darwin.write(fd, base.advanced(by: written), frame.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                if n == 0 {
+                    throw NSError(domain: "CompanionNativeFrameIO", code: 3)
+                }
+                written += n
+            }
+        }
+    }
+
+    /// Synchronously answers two live hit_test_request frames (pre-reflow and post-reflow)
+    /// using only Sendable POSIX descriptors and typed Codable wire structs.
+    static func serveTwoReflowHits(readFD: Int32, writeFD: Int32) throws {
+        for hitIndex in 0..<2 {
+            let req = try readFrame(HitTestRequestFrame.self, from: readFD)
+            guard req.type == "hit_test_request", let requestId = req.requestId else {
+                throw NSError(domain: "CompanionNativeFrameIO", code: 4)
+            }
+            let boxX = hitIndex == 0 ? 40.0 : 220.0
+            let boxY = hitIndex == 0 ? 50.0 : 290.0
+            let boxW = hitIndex == 0 ? 200.0 : 320.0
+            let boxH = hitIndex == 0 ? 40.0 : 60.0
+            let box = RectPayload(x: boxX, y: boxY, width: boxW, height: boxH)
+            let response = HitTestResponseFrame(
+                type: "hit_test_response",
+                requestId: requestId,
+                ok: true,
+                hit: HitPayload(
+                    tag: "button",
+                    selector: "#buy-plan",
+                    id: "buy-plan",
+                    text: "Buy Pro",
+                    documentUrl: "https://user:pass@example.test/pricing?token=secret#frag",
+                    webAnchor: WebAnchorPayload(
+                        version: 1,
+                        pathname: "/pricing",
+                        selector: "#buy-plan",
+                        boundingBox: box,
+                        x: (boxX + 0.25 * boxW) / 10.0,
+                        y: boxY + 0.75 * boxH,
+                        fx: 0.25,
+                        fy: 0.75,
+                        scrollX: 0,
+                        scrollY: 0,
+                        viewportWidth: 1000,
+                        viewportHeight: 700,
+                        isFixed: false,
+                        tag: "button"
+                    ),
+                    frame: box,
+                    frameCoordinateSpace: "surface",
+                    surfaceKind: "browser"
+                )
+            )
+            try writeFrame(response, to: writeFD)
         }
     }
 }
@@ -897,77 +1081,48 @@ final class ChromeBridgeContractTests: XCTestCase {
             proc.waitUntilExit()
         }
 
+        let readFD = stdoutPipe.fileHandleForReading.fileDescriptor
+        let writeFD = stdinPipe.fileHandleForWriting.fileDescriptor
+
         // Read initial "ready" native frame from companion stdout.
-        let ready = try Self.readNativeFrame(from: stdoutPipe.fileHandleForReading)
-        XCTAssertEqual(ready["type"] as? String, "ready")
-        XCTAssertNil(ready["token"], "Bearer token must never be sent to extension")
+        let readyRaw = try CompanionNativeFrameIO.readRawFrame(from: readFD)
+        let ready = try JSONDecoder().decode(CompanionNativeFrameIO.ReadyFrame.self, from: readyRaw)
+        XCTAssertEqual(ready.type, "ready")
+        XCTAssertNil(ready.token, "Bearer token must never be sent to extension")
+        XCTAssertFalse(
+            String(decoding: readyRaw, as: UTF8.self).contains("\"token\""),
+            "Bearer token field must never appear in ready frame"
+        )
 
         // Send active surface_update with realistic 88 pt top browser chrome inside 1000x788 window.
-        try Self.writeNativeFrame([
-            "type": "surface_update",
-            "active": true,
-            "surface": [
-                "surfaceId": "chrome-win-1-tab-9",
-                "generation": 1,
-                "documentGeneration": 1,
-                "chromeWindowId": 1,
-                "tabId": 9,
-                "origin": "https://example.test",
-                "pathname": "/pricing",
-                "documentUrl": "https://example.test/pricing",
-                "label": "Chrome",
-                "windowBounds": ["x": 100, "y": 40, "width": 1000, "height": 788],
-                "frame": ["x": 100, "y": 128, "width": 1000, "height": 700],
-                "zoom": 1,
-            ],
-        ], to: stdinPipe.fileHandleForWriting)
+        let surfaceUpdate = CompanionNativeFrameIO.SurfaceUpdateFrame(
+            type: "surface_update",
+            active: true,
+            surface: CompanionNativeFrameIO.SurfacePayload(
+                surfaceId: "chrome-win-1-tab-9",
+                generation: 1,
+                documentGeneration: 1,
+                chromeWindowId: 1,
+                tabId: 9,
+                origin: "https://example.test",
+                pathname: "/pricing",
+                documentUrl: "https://example.test/pricing",
+                label: "Chrome",
+                windowBounds: CompanionNativeFrameIO.RectPayload(x: 100, y: 40, width: 1000, height: 788),
+                frame: CompanionNativeFrameIO.RectPayload(x: 100, y: 128, width: 1000, height: 700),
+                zoom: 1
+            )
+        )
+        try CompanionNativeFrameIO.writeFrame(surfaceUpdate, to: writeFD)
 
-        let ack = try Self.readNativeFrame(from: stdoutPipe.fileHandleForReading)
-        XCTAssertEqual(ack["type"] as? String, "surface_ack")
-        XCTAssertEqual(ack["active"] as? Bool, true)
+        let ack = try CompanionNativeFrameIO.readFrame(CompanionNativeFrameIO.SurfaceAckFrame.self, from: readFD)
+        XCTAssertEqual(ack.type, "surface_ack")
+        XCTAssertEqual(ack.active, true)
 
         // Responder handles 2 live hits (before reflow and after reflow) within the 150 ms production timeout.
+        // Captures only Sendable Int32 descriptors and delegates to a typed synchronous helper.
         let responder = Task.detached {
-            for hitIndex in 0..<2 {
-                let req = try Self.readNativeFrame(from: stdoutPipe.fileHandleForReading)
-                guard req["type"] as? String == "hit_test_request",
-                      let requestId = req["requestId"] as? String else { return }
-                let boxX = hitIndex == 0 ? 40.0 : 220.0
-                let boxY = hitIndex == 0 ? 50.0 : 290.0
-                let boxW = hitIndex == 0 ? 200.0 : 320.0
-                let boxH = hitIndex == 0 ? 40.0 : 60.0
-                try Self.writeNativeFrame([
-                    "type": "hit_test_response",
-                    "requestId": requestId,
-                    "ok": true,
-                    "hit": [
-                        "tag": "button",
-                        "selector": "#buy-plan",
-                        "id": "buy-plan",
-                        "text": "Buy Pro",
-                        "documentUrl": "https://user:pass@example.test/pricing?token=secret#frag",
-                        "webAnchor": [
-                            "version": 1,
-                            "pathname": "/pricing",
-                            "selector": "#buy-plan",
-                            "boundingBox": ["x": boxX, "y": boxY, "width": boxW, "height": boxH],
-                            "x": (boxX + 0.25 * boxW) / 10.0,
-                            "y": boxY + 0.75 * boxH,
-                            "fx": 0.25,
-                            "fy": 0.75,
-                            "scrollX": 0,
-                            "scrollY": 0,
-                            "viewportWidth": 1000,
-                            "viewportHeight": 700,
-                            "isFixed": false,
-                            "tag": "button",
-                        ],
-                        "frame": ["x": boxX, "y": boxY, "width": boxW, "height": boxH],
-                        "frameCoordinateSpace": "surface",
-                        "surfaceKind": "browser",
-                    ],
-                ], to: stdinPipe.fileHandleForWriting)
-            }
+            try CompanionNativeFrameIO.serveTwoReflowHits(readFD: readFD, writeFD: writeFD)
         }
 
         let registry = SurfaceRegistry(directory: surfacesDir)
@@ -999,32 +1154,6 @@ final class ChromeBridgeContractTests: XCTestCase {
         try stdinPipe.fileHandleForWriting.close()
         proc.waitUntilExit()
         XCTAssertTrue(registry.surfaces(for: fakeChromePid).isEmpty)
-    }
-
-    private static func writeNativeFrame(_ object: [String: Any], to handle: FileHandle) throws {
-        let body = try JSONSerialization.data(withJSONObject: object)
-        var length = UInt32(body.count).littleEndian
-        var frame = Data(bytes: &length, count: 4)
-        frame.append(body)
-        try handle.write(contentsOf: frame)
-    }
-
-    private static func readNativeFrame(from handle: FileHandle) throws -> [String: Any] {
-        guard let hdr = try handle.read(upToCount: 4), hdr.count == 4 else {
-            throw NSError(domain: "ChromeBridgeContractTests", code: 1)
-        }
-        let length = Int(hdr.withUnsafeBytes { $0.load(as: UInt32.self).littleEndian })
-        var payload = Data()
-        while payload.count < length {
-            guard let chunk = try handle.read(upToCount: length - payload.count), !chunk.isEmpty else {
-                throw NSError(domain: "ChromeBridgeContractTests", code: 2)
-            }
-            payload.append(chunk)
-        }
-        guard let obj = try JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
-            throw NSError(domain: "ChromeBridgeContractTests", code: 3)
-        }
-        return obj
     }
 
     private static func findNodeExecutable() -> URL? {

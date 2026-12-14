@@ -3,6 +3,17 @@
   "configVersion": 1,
   "workspaces": {
     "": {},
+    "apps/chrome": {
+      "name": "annotator-chrome",
+      "version": "0.1.0",
+      "dependencies": {
+        "@nckrtl/annotator": "workspace:*",
+      },
+      "devDependencies": {
+        "@types/node": "^26.6.2",
+        "typescript": "~6.0.2",
+      },
+    },
     "apps/mac": {
       "name": "annotator",
       "version": "0.1.0",
@@ -12,6 +23,7 @@
       "version": "0.3.0",
       "bin": {
         "annotator": "bin/serve.mjs",
+        "annotator-mcp": "bin/mcp.mjs",
       },
       "devDependencies": {
         "@heroicons/react": "2",
@@ -314,6 +326,8 @@
     "@yuku-toolchain/types": ["@yuku-toolchain/types@0.5.43", "", {}, "sha512-kSpvPntnXw5+lYjO71ffBEnQ5ycQ74KGIYknh0TS4xeyCuBkOqxyJumxZkMhLBBUCLjDAbx2+Icnr3Zh4ftjpQ=="],
 
     "annotator": ["annotator@workspace:apps/mac"],
+
+    "annotator-chrome": ["annotator-chrome@workspace:apps/chrome"],
 
     "ansi-regex": ["ansi-regex@5.0.1", "", {}, "sha512-quJQXlTSUGL2LH9SUXo8VwsY4soanhgo6LNSm84E1LBcE8s3O0wpdiRzyR9z/ZZJMlMWv37qOOb9pdJlMUEKFQ=="],
 

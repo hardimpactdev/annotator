@@ -41,6 +41,10 @@ jobs:
       - name: Run tests
         run: bun run test
 
+      - name: Build and test Chrome bridge
+        working-directory: apps/chrome
+        run: bash scripts/test.sh
+
   mac:
     name: "Mac app: build and test"
     runs-on: macos-latest

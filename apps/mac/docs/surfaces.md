@@ -2,7 +2,7 @@
 
 Offscreen-rendered webviews (such as CEF painting to a Metal or GPU canvas) do not expose an `AXWebArea` to macOS Accessibility. Any desktop app with offscreen webviews can advertise its active webview rects so Annotator highlights exact DOM elements and submits full DOM + desktop app context.
 
-Annotator stays app-agnostic: it reads only per-PID manifests and calls loopback HTTP endpoints.
+Annotator stays app-agnostic: it reads only per-PID manifests and calls loopback HTTP endpoints. For ordinary Chrome tabs without DevTools launch flags, the optional opt-in Chrome extension and native companion bridge in [apps/chrome/README.md](../../chrome/README.md) publishes Chrome's active allowed tab through this same v2 contract.
 
 ## 1. Per-PID Manifest
 

@@ -1,0 +1,148 @@
+import type { WebAnchor } from "@nckrtl/annotator/web-anchor";
+import type { Rect } from "./sanitize";
+
+export const NATIVE_HOST_NAME = "com.nckrtl.annotator.chrome";
+export const PROTOCOL_VERSION = 1;
+export const MAX_NATIVE_MESSAGE_BYTES = 64 * 1024;
+export const SURFACE_ID_PREFIX = "chrome-";
+
+export type SurfaceStateDescriptor = {
+    surfaceId: string;
+    generation: number;
+    documentGeneration: number;
+    chromeWindowId: number;
+    tabId: number;
+    origin: string;
+    pathname: string;
+    documentUrl: string;
+    label: string;
+    windowBounds: Rect;
+    frame: Rect;
+    zoom: number;
+};
+
+/**
+ * SurfaceHit payload returned over the Annotator v2 surface hit-test contract.
+ * Intentionally omits `html` so no raw page HTML ever leaves Chrome.
+ */
+export type ChromeSurfaceHit = {
+    tag: string;
+    selector?: string;
+    elementPath?: string;
+    id?: string;
+    classes?: string[];
+    text?: string;
+    a11yId?: string;
+    documentUrl: string;
+    webAnchor?: WebAnchor;
+    frame: Rect;
+    frameCoordinateSpace: "surface";
+    sessionId?: string;
+    generation?: number;
+    documentGeneration?: number;
+    surfaceKind: "browser";
+};
+
+export type HitFailureReason = "stale" | "miss" | "unauthorized" | "unsupported" | "error";
+
+export type ExtensionToCompanionMessage =
+    | {
+          type: "hello";
+          version: 1;
+          extensionVersion: string;
+      }
+    | {
+          type: "surface_update";
+          active: true;
+          surface: SurfaceStateDescriptor;
+      }
+    | {
+          type: "surface_update";
+          active: false;
+          reason: string;
+      }
+    | {
+          type: "hit_test_response";
+          requestId: string;
+          ok: true;
+          hit: ChromeSurfaceHit;
+      }
+    | {
+          type: "hit_test_response";
+          requestId: string;
+          ok: false;
+          reason: HitFailureReason;
+      }
+    | {
+          type: "pong";
+          ts: number;
+      };
+
+export type CompanionToExtensionMessage =
+    | {
+          type: "ready";
+          version: 1;
+          sessionId: string;
+          chromePid: number;
+      }
+    | {
+          type: "surface_ack";
+          active: boolean;
+          generation: number;
+          windowId?: number;
+      }
+    | {
+          type: "hit_test_request";
+          requestId: string;
+          surfaceId: string;
+          generation: number;
+          localX: number;
+          localY: number;
+          screenX: number;
+          screenY: number;
+      }
+    | {
+          type: "ping";
+          ts: number;
+      };
+
+export type ProbeInput =
+    | {
+          mode: "measure";
+          expectedOrigin: string;
+          zoom: number;
+      }
+    | {
+          mode: "hit";
+          expectedOrigin: string;
+          expectedPathname: string;
+          zoom: number;
+          localX: number;
+          localY: number;
+          expectedFrame?: Rect;
+          documentGeneration: number;
+      };
+
+export type ProbeResult =
+    | {
+          ok: true;
+          kind: "measure";
+          origin: string;
+          pathname: string;
+          documentUrl: string;
+          viewportFrame: Rect;
+          windowBounds: Rect;
+          innerWidth: number;
+          innerHeight: number;
+          zoom: number;
+      }
+    | {
+          ok: true;
+          kind: "hit";
+          hit: ChromeSurfaceHit;
+      }
+    | {
+          ok: false;
+          reason: HitFailureReason;
+          viewportFrame?: Rect;
+      };

@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>Annotator Chrome Bridge</title>
+        <link rel="stylesheet" href="popup.css" />
+    </head>
+    <body>
+        <main class="shell">
+            <header class="header">
+                <div class="title-group">
+                    <h1>Annotator</h1>
+                    <span id="status-badge" class="badge" data-state="disconnected">Checking</span>
+                </div>
+                <label class="switch" title="Enable or pause Chrome bridge">
+                    <input id="bridge-toggle" type="checkbox" checked />
+                    <span class="slider"></span>
+                </label>
+            </header>
+
+            <p id="status-text" class="muted">Checking companion status…</p>
+
+            <section class="card">
+                <div class="card-label">Current site</div>
+                <div id="site-origin" class="origin-main">—</div>
+                <button id="site-action" type="button" class="primary" hidden>
+                    Allow this site
+                </button>
+                <p id="site-note" class="muted"></p>
+            </section>
+
+            <section class="card">
+                <div class="card-label">Allowed sites</div>
+                <div id="allowed-list" class="origin-list"></div>
+            </section>
+
+            <footer class="footer">
+                <span class="muted">Extension ID</span>
+                <code id="extension-id" class="ext-id">—</code>
+            </footer>
+        </main>
+        <script type="module" src="popup.js"></script>
+    </body>
+</html>

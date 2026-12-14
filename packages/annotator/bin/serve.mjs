@@ -328,6 +328,7 @@ try {
                             skillUrl: "annotations/skill",
                             // "DELETE ?origin=" removes one site. An older server clears everything.
                             removesBySite: true,
+                            removesWebPages: true,
                             lastNumber: store.lastNumber,
                             deletedIds: [...store.deletedIds],
                         },
@@ -349,7 +350,8 @@ try {
                     const scope = (name) =>
                         id === undefined ? (url.searchParams.get(name) ?? undefined) : undefined;
                     const pathname = scope("pathname");
-                    const site = scope("origin");
+                    // Older browsers sent only the path. Use their Origin header when available.
+                    const site = scope("origin") ?? (pathname === undefined ? undefined : origin);
                     const removed = store.remove(id, pathname, site);
                     if (id === undefined && pathname === undefined && site === undefined) {
                         knownAnnotations.clear();

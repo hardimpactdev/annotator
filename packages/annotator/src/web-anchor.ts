@@ -166,7 +166,9 @@ export function buildWebAnchor(
         viewportHeight: window.innerHeight,
         isFixed: isElementFixed(outer),
         tag: element.localName,
-        ...(selector.includes(":nth-of-type(") && { text: excerpt(element) }),
+        ...([...framePath, ...path, selector].some((part) =>
+            /:nth-(of-type|child)\(/.test(part),
+        ) && { text: excerpt(element) }),
         ...(modal && { modal }),
     };
 }
@@ -311,7 +313,8 @@ export function resolveWebAnchor(anchor?: WebAnchor | null): WebAnchorResolution
         if (node !== element) box = lift(box, node);
         if (
             !validBox(box) ||
-            !node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+            (typeof node.checkVisibility === "function" &&
+                !node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }))
         )
             return missing;
         if (ancestor(node, '[inert], [aria-hidden="true"][role="dialog"]')) return missing;

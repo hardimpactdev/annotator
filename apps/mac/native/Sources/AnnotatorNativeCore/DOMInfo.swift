@@ -254,30 +254,35 @@ public struct DOMInfo: Codable, Sendable, Equatable {
               const same = Array.from(node.parentNode.children).filter(c => c.localName === node.localName);
               parts.unshift(same.length > 1 ? `${tag}:nth-of-type(${same.indexOf(node) + 1})` : tag);
             }
-            const result = parts.join(" > "), matches = root.querySelectorAll(result);
-            return matches.length === 1 && matches[0] === t ? result : null;
+            return parts.join(" > ");
+          }
+
+          // Keep the full selector for display even if it is unsafe for replay.
+          const selectors = [];
+          let unique = true;
+          for (let node = el; node; node = node.getRootNode().host) {
+            const root = node.getRootNode(), part = selector(node);
+            selectors.unshift(part);
+            const matches = root.querySelectorAll(part);
+            if (root.mode === "closed" || matches.length !== 1 || matches[0] !== node) unique = false;
           }
 
           function anchor(r) {
-            const path = [];
-            for (let node = el; node; node = node.getRootNode().host) {
-              const part = selector(node);
-              if (!part || node.getRootNode().mode === "closed") return;
-              path.unshift(part);
-            }
+            if (!unique) return;
             let isFixed = false, modal = false;
             for (let node = el; node; node = node.assignedSlot || parentOf(node)) {
               if (["fixed", "sticky"].includes(getComputedStyle(node).position)) isFixed = true;
               if (node.matches('dialog,[popover],[aria-modal="true"],[role="dialog"],[role="alertdialog"]')) modal = true;
             }
             const fraction = n => Math.round(Math.max(0, Math.min(1, n)) * 10000) / 10000;
-            const key = path.pop();
+            const shadowPath = selectors.slice(0, -1);
             return {
-              version: 1, pathname: location.pathname, selector: key, shadowPath: path.length ? path : undefined,
+              version: 1, pathname: location.pathname, selector: selectors.at(-1),
+              shadowPath: shadowPath.length ? shadowPath : undefined,
               boundingBox: { x: r.x, y: r.y, width: r.width, height: r.height },
               x: cx / innerWidth * 100, y: cy + scrollY, fx: fraction((cx-r.x)/r.width), fy: fraction((cy-r.y)/r.height),
               scrollX, scrollY, viewportWidth: innerWidth, viewportHeight: innerHeight, isFixed,
-              tag: el.localName, text: key.includes(":nth-of-type(") ? text(el).slice(0, 80) : undefined,
+              tag: el.localName,
               modal: modal || undefined,
             };
           }
@@ -357,9 +362,12 @@ public struct DOMInfo: Codable, Sendable, Equatable {
 
           const r = el.getBoundingClientRect();
           const webAnchor = anchor(r);
+          if (webAnchor && [...(webAnchor.framePath || []), ...selectors].some(part => /:nth-(of-type|child)\(/.test(part))) {
+            webAnchor.text = text(el).slice(0, 80);
+          }
           return JSON.stringify({
             webAnchor, documentUrl: location.href,
-            name: name(el), path: path(el), tag: el.tagName.toLowerCase(), selector: webAnchor?.selector || el.localName, html: html(el),
+            name: name(el), path: path(el), tag: el.tagName.toLowerCase(), selector: selectors.join(" >>> "), html: html(el),
             rect: { x: r.left * zoom, y: r.top * zoom, width: r.width * zoom, height: r.height * zoom },
             component: app ? (app.line ? `${app.file}:${app.line}` : app.file) : null,
             react, components: frames, appearance: { classes, computed, utilities },

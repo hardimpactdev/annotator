@@ -261,5 +261,38 @@
             "isFixed": false,
             "viewportOnly": true
         }
+    },
+    {
+        "name": "reordered shadow hosts",
+        "quality": "approximate",
+        "webAnchor": {
+            "version": 1,
+            "pathname": "/pricing",
+            "boundingBox": {
+                "x": 100,
+                "y": 120,
+                "width": 200,
+                "height": 40
+            },
+            "x": 15,
+            "y": 450,
+            "fx": 0.25,
+            "fy": 0.75,
+            "scrollX": 0,
+            "scrollY": 300,
+            "viewportWidth": 1000,
+            "viewportHeight": 600,
+            "isFixed": false,
+            "tag": "button",
+            "selector": "#buy",
+            "connAnchor": {
+                "v": 1,
+                "selector": "#plans > my-card:nth-of-type(2) >>> #buy",
+                "fx": 0.25,
+                "fy": 0.75
+            },
+            "shadowPath": ["#plans > my-card:nth-of-type(2)"],
+            "text": "Buy Pro"
+        }
     }
 ]

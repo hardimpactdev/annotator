@@ -552,7 +552,7 @@ export function clearAllAnnotations(): void {
 export function clearPageAnnotations(): void {
     const pathname = currentPathname || window.location.pathname;
     annotationGeneration += 1;
-    void clearSyncedAnnotations({ pathname }).then((removed) => {
+    void clearSyncedAnnotations({ pathname, origin: window.location.origin }).then((removed) => {
         if (!removed) return;
         dismissAnnotations(loadAnnotations(pathname).map((annotation) => annotation.id));
         saveAnnotations([], pathname);

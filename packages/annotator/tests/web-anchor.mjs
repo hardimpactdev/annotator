@@ -20,6 +20,7 @@ try {
         </style>
         <button id="buy">Buy</button><div id="card"></div>
         <div id="list"><button class="same">A</button><button class="same">B</button></div>
+        <section id="plans"><my-card></my-card><my-card></my-card></section>
         <iframe id="checkout"></iframe><dialog><button id="confirm">Confirm</button></dialog>`,
         }),
     );
@@ -36,7 +37,17 @@ try {
             document.querySelector("iframe").contentDocument.body.innerHTML =
                 '<button id="buy" style="position:absolute;top:10px;left:20px;width:100px;height:40px">Buy</button>';
             scrollTo(0, 300);
-            return fixtures.map(({ webAnchor }) => {
+            const plans = document.querySelector("#plans");
+            for (const [i, card] of [...plans.children].entries()) {
+                card.attachShadow({
+                    mode: "open",
+                }).innerHTML = `<button id="buy" style="position:absolute;left:100px;top:420px;width:200px;height:40px">Buy ${i ? "Pro" : "Basic"}</button>`;
+            }
+            const pro = plans.lastElementChild.shadowRoot.querySelector("#buy");
+            const before = api.buildWebAnchor(pro, 150, 150);
+            const matched = api.resolveWebAnchor(before).element === pro;
+            plans.prepend(plans.lastElementChild);
+            const pins = fixtures.map(({ webAnchor }) => {
                 const pin = api.resolveWebAnchor(JSON.parse(JSON.stringify(webAnchor)));
                 if (pin.quality !== "exact") return { quality: pin.quality, point: [pin.x, pin.y] };
                 return {
@@ -44,11 +55,17 @@ try {
                     rebuilt: api.buildWebAnchor(pin.element, pin.x, pin.y),
                 };
             });
+            return { pins, before, matched };
         },
         { bundle, fixtures },
     );
+    assert.equal(results.matched, true);
+    assert.deepEqual(
+        results.before,
+        fixtures.find((f) => f.name === "reordered shadow hosts").webAnchor,
+    );
     for (const [i, fixture] of fixtures.entries()) {
-        const result = results[i];
+        const result = results.pins[i];
         assert.equal(result.quality, fixture.quality, fixture.name);
         if (result.quality === "exact") {
             assert.deepEqual(result.rebuilt, fixture.webAnchor);
@@ -56,6 +73,20 @@ try {
             assert.deepEqual(result.point, fixture.webAnchor.region ? [200, 150] : [150, 150]);
         }
     }
+
+    const frameResult = await page.evaluate(() => {
+        const { buildWebAnchor, resolveWebAnchor } = window.api;
+        const frame = document.querySelector("iframe");
+        frame.removeAttribute("id");
+        const other = document.body.appendChild(document.createElement("iframe"));
+        const target = frame.contentDocument.querySelector("#buy");
+        const anchor = buildWebAnchor(target, 547, 142);
+        frame.before(other);
+        // Moving a frame reloads its document.
+        other.contentDocument.body.innerHTML = '<button id="buy">Different offer</button>';
+        return [anchor.text, resolveWebAnchor(anchor).quality];
+    });
+    assert.deepEqual(frameResult, ["Buy", "approximate"]);
 
     await page.setViewportSize({ width: 800, height: 500 });
     const replay = await page.evaluate(({ webAnchor }) => {
@@ -68,6 +99,8 @@ try {
         const button = document.querySelector("#buy");
         button.style.zoom = "1.5";
         const moved = point(webAnchor);
+        Object.defineProperty(button, "checkVisibility", { value: undefined });
+        const olderBrowser = point(webAnchor);
         const other = document.querySelectorAll(".same")[1];
         const rect = other.getBoundingClientRect();
         const repeated = buildWebAnchor(other, rect.left + 5, rect.top + 10);
@@ -86,6 +119,7 @@ try {
         button.remove();
         return {
             moved,
+            olderBrowser,
             matched,
             reordered,
             opened,
@@ -104,6 +138,7 @@ try {
     }, fixtures[0]);
     assert.deepEqual(replay, {
         moved: ["exact", 175, 325],
+        olderBrowser: ["exact", 175, 325],
         matched: true,
         reordered: "approximate",
         opened: "exact",

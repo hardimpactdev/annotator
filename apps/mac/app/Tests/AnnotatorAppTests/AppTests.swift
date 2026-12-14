@@ -151,3 +151,15 @@ import AnnotatorCore
         #expect(view.fittingSize.height > 44)
     }
 }
+
+@MainActor @Test func detailUsesWindowTitleBeforePagePath() {
+    var item: JSON = .object(["pathname": .string("/console")])
+    func windowRow() -> String? {
+        AnnotationDetail.properties(item).first { $0.0 == "Window" }?.1
+    }
+    #expect(windowRow() == "/console")
+    item["native"]["window"]["title"] = .string("   ")
+    #expect(windowRow() == "/console")
+    item["native"]["window"]["title"] = .string("Workspace")
+    #expect(windowRow() == "Workspace")
+}

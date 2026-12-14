@@ -110,7 +110,7 @@ final class Helper {
             var captureError: String?
             do {
                 // The frozen screen is what the user saw, open menus included.
-                capture = stills.isEmpty ? try await Capture.capture(target.frame) : try Capture.crop(target.frame, from: stills)
+                capture = stills.isEmpty ? try await Capture.capture(target) : try Capture.crop(target, from: stills)
             } catch {
                 captureError = "\(error)"
             }

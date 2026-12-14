@@ -67,11 +67,14 @@ public struct FrozenElements: Sendable, Equatable {
 
 extension Geometry {
     /// `rect` in display-relative points as a pixel rectangle in an image of the whole display.
-    /// Clipped to the image, so rounding never reads past its edge.
+    /// Round inward on every edge. A partial pixel may include content outside the authorized frame.
     public static func pixelRect(of rect: CGRect, scale: CGFloat, imageSize: CGSize) -> CGRect? {
-        let pixels = CGRect(
-            x: (rect.minX * scale).rounded(.down), y: (rect.minY * scale).rounded(.down),
-            width: (rect.width * scale).rounded(), height: (rect.height * scale).rounded())
+        let x = (rect.minX * scale).rounded(.up)
+        let y = (rect.minY * scale).rounded(.up)
+        let width = (rect.maxX * scale).rounded(.down) - x
+        let height = (rect.maxY * scale).rounded(.down) - y
+        guard width >= 1, height >= 1 else { return nil }
+        let pixels = CGRect(x: x, y: y, width: width, height: height)
         let clipped = pixels.intersection(CGRect(origin: .zero, size: imageSize))
         guard !clipped.isNull, clipped.width >= 1, clipped.height >= 1 else { return nil }
         return clipped

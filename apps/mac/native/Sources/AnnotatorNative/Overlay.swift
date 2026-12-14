@@ -29,6 +29,7 @@ final class OverlayController {
     private(set) var stills: [Capture.Still] = []
     /// Open menus and flyouts as they were then. They close once the comment panel takes focus.
     private var frozen = FrozenElements()
+    private var frozenSurfaces: [Int32: [ValidatedSurface]] = [:]
     /// The frozen screen stays behind the comment panel. It takes no hover; a click on it removes it.
     private(set) var passive = false
     /// Mapping and freezing; the panels follow.
@@ -84,6 +85,8 @@ final class OverlayController {
             guard session == generation else { return }
             let mapped = recorded.windows.filter { $0.target != nil }
             emit(["type": "log", "message": "Mapped \(mapped.count) windows, \(mapped.map(\.elements.count).reduce(0, +)) elements in \(Int(Date().timeIntervalSince(started) * 1000)) ms"])
+            let manifests = await surfaces.snapshot(for: recorded.windows)
+            guard session == generation else { return }
             let captured: [Capture.Still]
             do {
                 captured = try await Capture.stills()
@@ -94,6 +97,7 @@ final class OverlayController {
             guard session == generation else { return }
             preparing = false
             frozen = recorded
+            frozenSurfaces = manifests
             stills = captured
             state = .hovering(nil)
             watchdog.activity()
@@ -117,6 +121,7 @@ final class OverlayController {
         panels = []
         stills = []
         frozen = FrozenElements()
+        frozenSurfaces = [:]
         passive = false
         NSCursor.arrow.set()
     }
@@ -210,7 +215,7 @@ final class OverlayController {
                 queuedPoint = nil
                 lastHitTest = Date()
                 let session = generation
-                let target = await resolve(point, dom: false)
+                let target = await resolve(point, for: .hover)
                 guard session == generation else { continue }
                 if case .hovering = state {
                     state = .hovering(target)
@@ -224,14 +229,16 @@ final class OverlayController {
     private func selectElement(at point: CGPoint) async {
         // Hit-test again at the click point, so a stale hover result is never used.
         let session = generation
-        guard let target = await resolve(point, dom: true), session == generation, isVisible else { return }
+        guard let target = await resolve(point, for: .click), session == generation, isVisible else { return }
         guard case .hovering = state else { return }
         freeze(target)
     }
 
+    private enum Lookup { case hover, click, region }
+
     /// Checks registered offscreen webview surfaces first (for both live hover and click/frozen windows),
     /// then falls back to Accessibility and (on click) Chrome DevTools.
-    private func resolve(_ point: CGPoint, dom: Bool) async -> Target? {
+    private func resolve(_ point: CGPoint, for lookup: Lookup) async -> Target? {
         let frozenWindow = frozen.window(at: point)
         let frozenLookup = frozen.lookup(point)
         let mappedTarget: Target? = if case .mapped(let target, _) = frozenLookup { target } else { nil }
@@ -242,23 +249,43 @@ final class OverlayController {
         } else {
             owner = await reader.window(at: point)
         }
-        if let (app, window) = owner,
-            let surfaceTarget = await surfaces.hitTest(
-                at: point,
-                app: app,
-                window: window,
-                windowIsMenu: frozenWindow?.menu ?? false,
-                axFallback: mappedTarget,
-                allowCooldown: !dom
-            )
-        {
-            return surfaceTarget
+        guard let (app, window) = owner else { return nil }
+        let surface = await surfaces.surface(
+            at: point, pid: app.pid, window: window, windowIsMenu: frozenWindow?.menu ?? false,
+            snapshot: stills.isEmpty ? nil : frozenSurfaces)
+        if let surface {
+            if let hit = await surfaces.hitTest(
+                at: point, app: app, window: window, surface: surface,
+                axFallback: mappedTarget, allowCooldown: lookup == .hover)
+            {
+                return hit
+            }
+            // Never replace a failed identity check with live data from a different document.
+            if surface.sessionId != nil || surface.generation != nil {
+                var fallback = mappedTarget ?? Target(mode: .window, app: app, window: window, frame: window.frame)
+                fallback.surface = surface.info
+                fallback.frame = fallback.frame.intersection(surface.frame)
+                return fallback
+            }
         }
 
-        // A click in a mapped app window reads it live, for the web URL and DOM; menus may close, so the map answers.
-        if case .mapped(let target, let menu) = frozenLookup, menu || !dom { return target }
-        guard let target = await reader.target(at: point, text: dom) else { return nil }
-        guard dom else { return target }
+        // Menus can close after freezing. A mapped web area also suffices for a region.
+        var target: Target
+        if case .mapped(let mapped, let menu) = frozenLookup,
+            menu || lookup == .hover || (lookup == .region && mapped.webUrl != nil)
+        {
+            target = mapped
+        } else if let live = await reader.target(at: point, text: lookup == .click),
+            live.app.pid == app.pid, live.window.id == window.id
+        {
+            target = live
+            target.window.frame = window.frame
+        } else {
+            target = mappedTarget ?? Target(mode: .window, app: app, window: window, frame: window.frame)
+        }
+        // A v1 miss still bounds the AX fallback to the advertised viewport.
+        if let surface { target.surface = surface.info }
+        guard lookup == .click else { return target }
         let appKitPoint = Geometry.appKit(fromTopLeft: CGRect(origin: point, size: .zero), mainScreenHeight: NSScreen.mainHeight).origin
         let scale = NSScreen.screens.first { $0.frame.contains(appKitPoint) }?.backingScaleFactor ?? 2
         return await devTools.inspect(target, at: point, scale: Double(scale))
@@ -268,8 +295,8 @@ final class OverlayController {
         let session = generation
         let center = CGPoint(x: rect.midX, y: rect.midY)
         let target: Target
-        if let (app, window) = await reader.window(at: center) {
-            target = Target(mode: .region, app: app, window: window, frame: rect)
+        if let underlying = await resolve(center, for: .region) {
+            target = underlying.region(rect)
         } else {
             let screen = NSScreen.screens.first { $0.topLeftFrame.contains(center) }?.topLeftFrame ?? rect
             target = Target(

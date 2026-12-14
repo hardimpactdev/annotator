@@ -58,19 +58,19 @@ struct GeometryTests {
 
     @Test func captureRectAddsMarginAndClips() {
         let display = CGRect(x: 0, y: 0, width: 1512, height: 982)
-        let r = Geometry.captureRect(for: CGRect(x: 10, y: 100, width: 50, height: 20), margin: 24, display: display)
+        let r = Geometry.captureRect(for: CGRect(x: 10, y: 100, width: 50, height: 20), margin: 24, display: display, within: display)
         #expect(r == CGRect(x: 0, y: 76, width: 84, height: 68))
     }
 
     @Test func captureRectIsRelativeToSecondDisplay() {
         let display = CGRect(x: -1920, y: -98, width: 1920, height: 1080)
-        let r = Geometry.captureRect(for: CGRect(x: -1000, y: 0, width: 100, height: 100), margin: 24, display: display)
+        let r = Geometry.captureRect(for: CGRect(x: -1000, y: 0, width: 100, height: 100), margin: 24, display: display, within: display)
         #expect(r == CGRect(x: 896, y: 74, width: 148, height: 148))
     }
 
     @Test func captureRectOutsideDisplay() {
         let display = CGRect(x: 0, y: 0, width: 100, height: 100)
-        #expect(Geometry.captureRect(for: CGRect(x: 500, y: 500, width: 10, height: 10), margin: 24, display: display) == nil)
+        #expect(Geometry.captureRect(for: CGRect(x: 500, y: 500, width: 10, height: 10), margin: 24, display: display, within: display) == nil)
     }
 
     @Test func retinaPixelSize() {

@@ -47,7 +47,11 @@ public struct Annotation: Codable, Sendable, Equatable {
         /// The offscreen webview surface that answered the hit test, when present.
         public var surface: Surface?
 
-        enum CodingKeys: String, CodingKey { case app, window, ax, webUrl, mode, project, dom, surface }
+        public var crossesWindowBoundary: Bool?
+
+        enum CodingKeys: String, CodingKey {
+            case app, window, ax, webUrl, mode, project, dom, surface, crossesWindowBoundary
+        }
 
         public func encode(to encoder: Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
@@ -59,6 +63,7 @@ public struct Annotation: Codable, Sendable, Equatable {
             try c.encode(project, forKey: .project)
             try c.encode(dom, forKey: .dom)
             try c.encodeIfPresent(surface, forKey: .surface)
+            try c.encodeIfPresent(crossesWindowBoundary, forKey: .crossesWindowBoundary)
         }
     }
 
@@ -67,13 +72,28 @@ public struct Annotation: Codable, Sendable, Equatable {
         public var label: String?
         public var frame: Box
 
-        enum CodingKeys: String, CodingKey { case id, label, frame }
+        public var surfaceKind: String?
+        public var panelId: String?
+        public var environmentId: String?
+        public var threadId: String?
+        public var isPreviewRoute: Bool?
+        public var documentGeneration: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case id, label, frame, surfaceKind, panelId, environmentId, threadId, isPreviewRoute, documentGeneration
+        }
 
         public func encode(to encoder: Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
             try c.encode(id, forKey: .id)
             try c.encode(label, forKey: .label)
             try c.encode(frame, forKey: .frame)
+            try c.encodeIfPresent(surfaceKind, forKey: .surfaceKind)
+            try c.encodeIfPresent(panelId, forKey: .panelId)
+            try c.encodeIfPresent(environmentId, forKey: .environmentId)
+            try c.encodeIfPresent(threadId, forKey: .threadId)
+            try c.encodeIfPresent(isPreviewRoute, forKey: .isPreviewRoute)
+            try c.encodeIfPresent(documentGeneration, forKey: .documentGeneration)
         }
     }
 
@@ -199,7 +219,8 @@ public struct Annotation: Codable, Sendable, Equatable {
         } else {
             appearance = nil
         }
-        url = target.webUrl ?? "app://\(target.app.bundleId ?? target.app.name)"
+        let webUrl = URLSanitizer.sanitize(target.webUrl)
+        url = webUrl ?? "app://\(target.app.bundleId ?? target.app.name)"
         var pathnameParts = [target.app.name]
         if let title = target.window.title, !title.isEmpty, title != target.app.name {
             pathnameParts.append(title)
@@ -224,7 +245,7 @@ public struct Annotation: Codable, Sendable, Equatable {
                     value: axElement?.value, domId: axElement?.domId, domClasses: axElement?.domClasses ?? [],
                     text: axElement?.text, path: labels)
                 : nil,
-            webUrl: target.webUrl,
+            webUrl: webUrl,
             mode: target.mode,
             project: project,
             dom: dom.map {
@@ -233,7 +254,12 @@ public struct Annotation: Codable, Sendable, Equatable {
                     id: $0.id, classes: $0.appearance.classes.isEmpty ? nil : $0.appearance.classes,
                     text: $0.text, a11yId: $0.a11yId, file: $0.file, line: $0.line)
             },
-            surface: target.surface.map { Surface(id: $0.id, label: $0.label, frame: Box($0.frame)) }
+            surface: target.surface.map {
+                Surface(id: $0.id, label: $0.label, frame: Box($0.frame),
+                    surfaceKind: $0.surfaceKind, panelId: $0.panelId, environmentId: $0.environmentId,
+                    threadId: $0.threadId, isPreviewRoute: $0.isPreviewRoute, documentGeneration: $0.documentGeneration)
+            },
+            crossesWindowBoundary: target.mode == .region ? !target.captureBounds.contains(target.frame) : nil
         )
     }
 

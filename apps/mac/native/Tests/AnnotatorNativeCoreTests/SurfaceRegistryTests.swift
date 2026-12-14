@@ -2,6 +2,7 @@ import CoreGraphics
 import Darwin
 import Foundation
 import Testing
+import XCTest
 
 @testable import AnnotatorNativeCore
 
@@ -455,5 +456,141 @@ struct SurfaceRegistryTests {
         let redirectResult = await client.hitTest(at: CGPoint(x: 550, y: 50), app: app, window: window)
         #expect(redirectResult == nil)
         #expect(redirectTarget.recordedRequests().isEmpty)
+    }
+}
+
+@MainActor
+final class SurfacePrivacyTests: XCTestCase {
+    private let app = AppInfo(name: "Studio", bundleId: "test.studio", pid: 4321)
+    private let window = WindowInfo(title: "Canvas", id: 8, frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+    private let point = CGPoint(x: 120, y: 120)
+
+    private func descriptor(_ id: String, size: Double, endpoint: String = "http://localhost:9000/hit") -> SurfaceDescriptor {
+        SurfaceDescriptor(id: id, frame: SurfaceFrame(x: 100, y: 100, width: size, height: size),
+            hitTestUrl: endpoint, token: "synthetic-bearer")
+    }
+
+    private func write(_ entries: [SurfaceDescriptor], to registry: SurfaceRegistry) throws {
+        let data = try JSONEncoder().encode(SurfaceManifest(pid: app.pid, surfaces: entries))
+        try data.write(to: registry.manifestURL(for: app.pid), options: .atomic)
+    }
+
+    func testZIndexThenAreaThenLaterEntryAndV1Defaults() throws {
+        var large = descriptor("large", size: 400)
+        let small = descriptor("small", size: 100)
+        let last = descriptor("last", size: 100)
+        func winner() throws -> String? {
+            let entries = try [large, small, last].map { try XCTUnwrap($0.validated) }
+            return SurfaceRegistry.match(in: entries, at: point, windowId: window.id,
+                windowFrame: window.frame, windowIsMenu: false)?.id
+        }
+        XCTAssertEqual(try winner(), "last")
+        large.zIndex = 5
+        XCTAssertEqual(try winner(), "large")
+        large.zIndex = -1
+        XCTAssertEqual(try winner(), "last")
+        let v1 = try XCTUnwrap(small.validated)
+        let reply = SurfaceHit(tag: "p", frame: small.frame)
+        XCTAssertEqual(v1.verifiedInfo(for: reply), SurfaceInfo(id: "small", frame: v1.frame))
+    }
+
+    func testFrozenSelectionRejectsNewSessionOrGenerationEvenAfterManifestRewrite() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let server = try LocalHTTPServer { _ in
+            .json(200, #"""
+            {"tag":"div","frame":{"x":110,"y":110,"width":40,"height":40},
+             "sessionId":"current","generation":2,"documentUrl":"https://example.test/new"}
+            """#)
+        }
+        defer { server.stop() }
+        let registry = SurfaceRegistry(directory: dir)
+        let client = SurfaceClient(registry: registry, timeout: 1)
+        var current = descriptor("browser", size: 400, endpoint: server.urlString)
+        current.sessionId = "current"
+        current.generation = 2
+        for (session, generation) in [("previous", 2), ("current", 1)] {
+            var old = current
+            old.sessionId = session
+            old.generation = generation
+            try write([old], to: registry)
+            let snapshot = await client.snapshot(for: [
+                FrozenWindow(id: window.id, frame: window.frame, app: app, window: window)
+            ])
+            let mismatch = await client.hitTest(at: point, app: app, window: window)
+            XCTAssertNil(mismatch)
+            let requestCount = server.recordedRequests().count
+            try write([current], to: registry)
+            let match = await client.surface(at: point, pid: app.pid, window: window,
+                windowIsMenu: false, snapshot: snapshot)
+            let pinned = try XCTUnwrap(match)
+            let rejected = await client.hitTest(at: point, app: app, window: window, surface: pinned)
+            XCTAssertNil(rejected)
+            XCTAssertEqual(server.recordedRequests().count, requestCount)
+        }
+        let accepted = await client.hitTest(at: point, app: app, window: window)
+        XCTAssertEqual(accepted?.webUrl, "https://example.test/new")
+        let missing = SurfaceHit(tag: "p", frame: current.frame)
+        XCTAssertNil(try XCTUnwrap(current.validated).verifiedInfo(for: missing))
+    }
+
+    func testRegionFromPanelHitUsesSanitizedDocumentAndOwnershipOnly() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let server = try LocalHTTPServer { _ in
+            .json(200, #"""
+            {"tag":"button","frame":{"x":110,"y":110,"width":40,"height":40},
+             "url":"https://example.test/wrong?key=synthetic-key",
+             "documentUrl":"http://user:synthetic-pass@127.0.0.1:8080/view?bridge_token=synthetic-token&page=2&tab=settings#synthetic",
+             "sessionId":"synthetic-session","generation":7,"documentGeneration":19,
+             "surfaceKind":"web-panel","threadId":" thread-2 ","isPreviewRoute":false}
+            """#)
+        }
+        defer { server.stop() }
+        let registry = SurfaceRegistry(directory: dir)
+        var panel = descriptor("panel", size: 400, endpoint: server.urlString)
+        panel.sessionId = "synthetic-session"
+        panel.generation = 7
+        panel.surfaceKind = "workspace"
+        panel.panelId = "panel-1"
+        panel.environmentId = "env-1"
+        panel.isPreviewRoute = true
+        panel.zIndex = 4
+        try write([panel, descriptor("behind", size: 80)], to: registry)
+        let client = SurfaceClient(registry: registry, timeout: 1)
+        let hit = await client.hitTest(at: point, app: app, window: window)
+        let target = try XCTUnwrap(hit)
+        let expected = "http://127.0.0.1:8080/view?page=2&tab=settings"
+        XCTAssertEqual(target.webUrl, expected)
+        XCTAssertNotNil(target.dom)
+        let drag = CGRect(x: 80, y: 100, width: 80, height: 40)
+        let region = target.region(drag)
+        XCTAssertEqual(region.captureRect(on: window.frame), CGRect(x: 100, y: 100, width: 60, height: 40))
+        let record = Annotation(comment: "Test", target: region, screenSize: .zero, screenshot: nil)
+        XCTAssertEqual(record.native.mode, .region)
+        XCTAssertEqual(record.native.crossesWindowBoundary, true)
+        XCTAssertEqual(record.url, expected)
+        XCTAssertEqual(record.native.webUrl, expected)
+        XCTAssertNil(record.native.dom)
+        XCTAssertNil(record.native.ax)
+        XCTAssertEqual(record.elementPath, "Region")
+        let info = try XCTUnwrap(record.native.surface)
+        XCTAssertEqual(info.surfaceKind, "web-panel")
+        XCTAssertEqual(info.panelId, "panel-1")
+        XCTAssertEqual(info.environmentId, "env-1")
+        XCTAssertEqual(info.threadId, "thread-2")
+        XCTAssertEqual(info.isPreviewRoute, false)
+        XCTAssertEqual(info.documentGeneration, 19)
+        let data = try record.encoded()
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("synthetic"))
+        XCTAssertEqual(try Annotation.decode(data), record)
+    }
+
+    func testInvalidOwnershipDoesNotBecomeRoutingMetadata() {
+        let info = SurfaceInfo(id: "panel", frame: window.frame, surfaceKind: "unknown",
+            panelId: "panel?token=synthetic", environmentId: "a\nb", threadId: " ", documentGeneration: -1)
+        XCTAssertEqual(info, SurfaceInfo(id: "panel", frame: window.frame))
     }
 }

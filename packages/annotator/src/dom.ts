@@ -82,7 +82,7 @@ export function isElementFixed(element: Element): boolean {
             return true;
         }
 
-        current = current.parentElement;
+        current = current.assignedSlot ?? getParentElement(current);
     }
 
     return false;

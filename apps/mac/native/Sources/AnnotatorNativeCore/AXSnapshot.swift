@@ -168,11 +168,14 @@ public struct Target: Sendable, Equatable {
     public var dom: DOMInfo?
     /// The offscreen webview surface that answered the hit test, when any.
     public var surface: SurfaceInfo?
+    public var webAnchor: WebAnchor?
+    public var clickPoint: CGPoint?
 
     public init(
         mode: AnnotationMode, app: AppInfo, window: WindowInfo, frame: CGRect,
         element: AXElementInfo? = nil, path: [AXElementInfo] = [], webUrl: String? = nil,
-        webArea: CGRect? = nil, outerWebArea: CGRect? = nil, dom: DOMInfo? = nil, surface: SurfaceInfo? = nil
+        webArea: CGRect? = nil, outerWebArea: CGRect? = nil, dom: DOMInfo? = nil, surface: SurfaceInfo? = nil,
+        webAnchor: WebAnchor? = nil, clickPoint: CGPoint? = nil
     ) {
         self.mode = mode
         self.app = app
@@ -185,12 +188,15 @@ public struct Target: Sendable, Equatable {
         self.outerWebArea = outerWebArea
         self.dom = dom
         self.surface = surface
+        self.webAnchor = webAnchor
+        self.clickPoint = clickPoint
     }
 
     /// Keep the drag, its owner and the viewport, without attaching the element under the midpoint.
     public func region(_ rect: CGRect) -> Target {
         Target(mode: .region, app: app, window: window, frame: rect,
-            webUrl: URLSanitizer.sanitize(webUrl), webArea: outerWebArea ?? webArea, surface: surface)
+            webUrl: URLSanitizer.sanitize(webUrl), webArea: outerWebArea ?? webArea, surface: surface,
+            webAnchor: webAnchor)
     }
 
     public var pathLabels: [String] { path.map(\.label) }

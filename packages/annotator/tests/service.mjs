@@ -167,7 +167,12 @@ try {
     await delivered;
     await page.locator("[data-annotation-marker]").waitFor();
     assert.equal(annotation.threadId, "test-thread");
-    assert.deepEqual(annotation.metadata, { session: "s-1" });
+    assert.equal(annotation.webAnchor.version, 1);
+    assert.equal(annotation.webAnchor.connAnchor.v, 1);
+    assert.deepEqual(annotation.metadata, {
+        session: "s-1",
+        connAnchor: annotation.webAnchor.connAnchor,
+    });
     const other = await context.newPage();
     await other.goto(origin);
     await other.getByRole("button", { name: "Enter annotation mode" }).click();
@@ -272,7 +277,11 @@ try {
     assert.equal(list.data.length, 1);
     assert.equal(list.data[0].comment, "Local only");
     assert.equal(list.data[0].threadId, undefined, "Server mode skips the transport");
-    assert.deepEqual(list.data[0].metadata, { session: "s-1" }, "Metadata reaches the server");
+    assert.deepEqual(
+        list.data[0].metadata,
+        { session: "s-1", connAnchor: list.data[0].webAnchor.connAnchor },
+        "Metadata reaches the server",
+    );
     assert.notEqual(annotation.comment, "Local only", "Local submissions bypass the transport");
     // An edit of a saved pin reaches the server and stays on the pin.
     const edited = page.waitForResponse(

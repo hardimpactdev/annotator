@@ -144,6 +144,13 @@ public struct SurfaceHitRequest: Codable, Sendable, Equatable {
     }
 }
 
+// A malformed or future optional extension must not discard a valid v1/v2 hit.
+private extension KeyedDecodingContainer {
+    func decodeIfPresent(_ type: WebAnchor.Type, forKey key: Key) -> WebAnchor? {
+        (try? decode(type, forKey: key))?.validated
+    }
+}
+
 /// DOM element hit returned by a host app's `POST <hitTestUrl>` endpoint.
 public struct SurfaceHit: Codable, Sendable, Equatable {
     public var tag: String
@@ -168,6 +175,7 @@ public struct SurfaceHit: Codable, Sendable, Equatable {
     public var isPreviewRoute: Bool?
     public var documentGeneration: Int?
     public var documentUrl: String?
+    public var webAnchor: WebAnchor?
     public var frame: SurfaceFrame
     /// `"screen"` (default, global top-left points) or `"surface"` (relative to the surface origin).
     public var frameCoordinateSpace: String?
@@ -186,6 +194,7 @@ public struct SurfaceHit: Codable, Sendable, Equatable {
         file: String? = nil,
         line: Int? = nil,
         url: String? = nil,
+        webAnchor: WebAnchor? = nil,
         frame: SurfaceFrame,
         frameCoordinateSpace: String? = nil
     ) {
@@ -202,6 +211,7 @@ public struct SurfaceHit: Codable, Sendable, Equatable {
         self.file = file
         self.line = line
         self.url = url
+        self.webAnchor = webAnchor?.validated
         self.frame = frame
         self.frameCoordinateSpace = frameCoordinateSpace
     }
@@ -572,7 +582,9 @@ public actor SurfaceClient {
             webUrl: hit.cleanURL,
             webArea: surface.frame,
             dom: dom,
-            surface: info
+            surface: info,
+            webAnchor: hit.webAnchor,
+            clickPoint: point
         )
     }
 

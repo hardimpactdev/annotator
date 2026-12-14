@@ -2,6 +2,7 @@ import { deliveryMode } from "../sync";
 import { useStore } from "../core/store";
 import type { CSSProperties, MouseEvent } from "react";
 import { useAnnotationAccent } from "../accent";
+import { resolveWebAnchor } from "../web-anchor";
 import { percentToViewportX } from "../dom";
 import { useRefValue, viewportTick } from "../state";
 import type { Annotation } from "../types";
@@ -25,8 +26,10 @@ export default function AnnotationMarker({
     const inProgress = annotation.status === "in_progress";
     const applied = annotation.status === "applied";
     const question = annotation.question === true;
-    const left = percentToViewportX(annotation.x);
-    const top = annotation.isFixed ? annotation.y : annotation.y - window.scrollY;
+    const pin = annotation.webAnchor && resolveWebAnchor(annotation.webAnchor);
+    if (pin?.quality === "unanchored") return null;
+    const left = pin?.x ?? percentToViewportX(annotation.x);
+    const top = pin?.y ?? (annotation.isFixed ? annotation.y : annotation.y - window.scrollY);
 
     const onClick = (event: MouseEvent<HTMLButtonElement>) => {
         event.preventDefault();
@@ -57,6 +60,7 @@ export default function AnnotationMarker({
             <button
                 type="button"
                 data-annotation-marker
+                data-anchor-quality={pin?.quality}
                 className="pointer-events-auto relative flex size-full items-center justify-center rounded-full text-xxs font-semibold text-white"
                 style={{
                     backgroundColor: question

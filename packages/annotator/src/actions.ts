@@ -1,3 +1,4 @@
+import { buildWebAnchor, resolveWebAnchor } from "./web-anchor";
 import { annotationMetadata } from "./hooks";
 import { requestAnnotationMove } from "./outside-click";
 import { deepElementFromPoint, isAnnotationUi, isElementFixed } from "./dom";
@@ -54,7 +55,8 @@ export function draftFromPoint(clientX: number, clientY: number): AnnotationDraf
 
     const { name, path } = identifyElement(element);
     const rect = element.getBoundingClientRect();
-    const isFixed = isElementFixed(element);
+    const webAnchor = buildWebAnchor(element, clientX, clientY);
+    const isFixed = webAnchor?.isFixed ?? isElementFixed(element);
 
     const metadata = annotationMetadata({
         element,
@@ -64,7 +66,10 @@ export function draftFromPoint(clientX: number, clientY: number): AnnotationDraf
 
     return {
         draftId: createAnnotationId(),
-        ...(metadata ? { metadata } : {}),
+        webAnchor,
+        metadata: webAnchor?.connAnchor
+            ? { ...metadata, connAnchor: webAnchor.connAnchor }
+            : metadata,
         x: (clientX / window.innerWidth) * 100,
         y: isFixed ? clientY : clientY + window.scrollY,
         clientX,
@@ -577,6 +582,12 @@ export function cancelDraft(): void {
 }
 
 function resolveTargetElement(annotation: Annotation): HTMLElement | undefined {
+    if (annotation.webAnchor) {
+        const resolved = resolveWebAnchor(annotation.webAnchor);
+        return resolved.quality === "exact" && resolved.element instanceof HTMLElement
+            ? resolved.element
+            : undefined;
+    }
     const box = annotationViewportBox(annotation, { x: window.scrollX, y: window.scrollY });
 
     if (!box || box.width === 0 || box.height === 0) {
@@ -601,7 +612,11 @@ function resolveTargetElement(annotation: Annotation): HTMLElement | undefined {
 }
 
 export function startEdit(annotation: Annotation, clientX?: number, clientY?: number): void {
-    const box = annotationViewportBox(annotation, { x: window.scrollX, y: window.scrollY });
+    const pin = annotation.webAnchor && resolveWebAnchor(annotation.webAnchor);
+    if (pin?.quality === "unanchored") return;
+    const box =
+        pin?.boundingBox ??
+        annotationViewportBox(annotation, { x: window.scrollX, y: window.scrollY });
 
     draft.value = {
         ...annotationContextFields(annotation),
@@ -610,8 +625,11 @@ export function startEdit(annotation: Annotation, clientX?: number, clientY?: nu
         annotationId: annotation.id,
         x: annotation.x,
         y: annotation.y,
-        clientX: clientX ?? (annotation.x / 100) * window.innerWidth,
-        clientY: clientY ?? (annotation.isFixed ? annotation.y : annotation.y - window.scrollY),
+        clientX: clientX ?? pin?.x ?? (annotation.x / 100) * window.innerWidth,
+        clientY:
+            clientY ??
+            pin?.y ??
+            (annotation.isFixed ? annotation.y : annotation.y - window.scrollY),
         element: annotation.element,
         boundingBox: box ?? {
             x: (annotation.x / 100) * window.innerWidth,

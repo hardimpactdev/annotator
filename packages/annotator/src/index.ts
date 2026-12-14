@@ -45,6 +45,14 @@ export {
     toggleAnnotationMode,
     setAnnotationMode,
 } from "./runtime";
+export { buildWebAnchor, resolveWebAnchor } from "./web-anchor";
+export type {
+    WebAnchor,
+    WebRegion,
+    ConnAnchor,
+    WebAnchorResolution,
+    ReplayQuality,
+} from "./web-anchor";
 export type { Annotation, AnnotationRect } from "./types";
 export type { DictationSettings } from "./dictation";
 export type { DictationInput } from "./dictation-settings";

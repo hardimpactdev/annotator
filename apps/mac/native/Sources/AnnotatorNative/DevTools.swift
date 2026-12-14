@@ -32,6 +32,9 @@ actor DevTools {
         else { return target }
         var result = target
         result.dom = dom
+        result.webAnchor = dom.webAnchor
+        result.webUrl = dom.documentUrl ?? page.url
+        result.clickPoint = point
         result.mode = .element
         let frame = dom.screenFrame(viewport: area).intersection(area)
         if Geometry.isUsable(frame) { result.frame = frame }

@@ -64,7 +64,7 @@ struct AnnotationTests {
         #expect(annotation.element == #"AXButton#run-query "Run Query""#)
         #expect(annotation.elementPath == #"AXWindow "Workspace" > AXSplitGroup > AXWebArea "SQL Console" > AXGroup.toolbar.sticky > AXButton#run-query "Run Query""#)
         #expect(annotation.url == "http://127.0.0.1:5173/console")
-        #expect(annotation.pathname == "Studio — Workspace")
+        #expect(annotation.pathname == "/console")
         #expect(annotation.appearance?.classes == ["btn", "btn-primary"])
         #expect(annotation.native.app == Annotation.App(name: "Studio", bundleId: "com.example.studio", pid: 412))
         #expect(annotation.native.window.title == "Workspace")

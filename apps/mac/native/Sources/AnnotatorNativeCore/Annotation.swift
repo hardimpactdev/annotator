@@ -11,6 +11,15 @@ public struct Annotation: Codable, Sendable, Equatable {
     public var elementPath: String
     public var url: String
     public var pathname: String
+    public var x, y: Double?
+    public var isFixed: Bool?
+    public var webAnchor: WebAnchor?
+    public var metadata: Metadata?
+
+    public struct Metadata: Codable, Equatable, Sendable {
+        public var connAnchor: WebAnchor.ConnAnchor?
+    }
+
     public var boundingBox: Box
     public var screenSize: String
     public var screenshot: String?
@@ -228,7 +237,15 @@ public struct Annotation: Codable, Sendable, Equatable {
         if let surfaceLabel = target.surface?.label, !surfaceLabel.isEmpty, !pathnameParts.contains(surfaceLabel) {
             pathnameParts.append(surfaceLabel)
         }
-        pathname = pathnameParts.joined(separator: " — ")
+        let urlPath = webUrl.flatMap { URLComponents(string: $0)?.percentEncodedPath }.map { $0.isEmpty ? "/" : $0 }
+        let anchor = target.captureAnchor(path: urlPath)
+        pathname = urlPath ?? anchor?.pathname ?? pathnameParts.joined(separator: " — ")
+        webAnchor = anchor
+        x = anchor?.x
+        // Commander reads the legacy top-level y as viewport-relative for fixed pins.
+        y = anchor.map { $0.isFixed ? $0.y - $0.scrollY : $0.y }
+        isFixed = anchor?.isFixed
+        metadata = anchor?.connAnchor.map { Metadata(connAnchor: $0) }
         boundingBox = Box(target.frame)
         self.screenSize = "\(Int(screenSize.width))px, \(Int(screenSize.height))px"
         self.screenshot = screenshot

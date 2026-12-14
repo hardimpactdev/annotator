@@ -1,3 +1,4 @@
+import { resolveWebAnchor } from "../web-anchor";
 import { useEffect } from "react";
 import { useStore } from "../core/store";
 import { deliveryMode } from "../sync";
@@ -40,10 +41,13 @@ export default function AnnotationOverlay() {
         root?.setAttribute("data-toolbar-font-size", fontSize);
     }, [fontSize]);
 
+    const pin = currentDraft?.webAnchor && resolveWebAnchor(currentDraft.webAnchor);
     const selectedRect = (() => {
         if (!currentDraft) {
             return null;
         }
+
+        if (pin) return pin.quality === "exact" ? pin.boundingBox : null;
 
         if (currentDraft.targetElement && document.contains(currentDraft.targetElement)) {
             const rect = currentDraft.targetElement.getBoundingClientRect();
@@ -75,10 +79,10 @@ export default function AnnotationOverlay() {
             : null;
 
     const pendingMarkerStyle =
-        currentDraft && !currentDraft.annotationId
+        currentDraft && !currentDraft.annotationId && pin?.quality !== "unanchored"
             ? {
-                  left: `${percentToViewportX(currentDraft.x)}px`,
-                  top: `${currentDraft.isFixed ? currentDraft.y : currentDraft.y - window.scrollY}px`,
+                  left: `${pin?.x ?? percentToViewportX(currentDraft.x)}px`,
+                  top: `${pin?.y ?? (currentDraft.isFixed ? currentDraft.y : currentDraft.y - window.scrollY)}px`,
               }
             : null;
 

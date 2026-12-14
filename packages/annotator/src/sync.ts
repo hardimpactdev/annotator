@@ -238,7 +238,7 @@ function receive(value: unknown): Annotation | null {
         return null;
     revisions.set(annotation.id, annotation.revision);
     // A shared server also holds other sites and desktop apps. Do not cache their records.
-    if (isOtherSite(annotation.url)) return annotation;
+    if ("native" in annotation || isOtherSite(annotation.url)) return annotation;
     // Update all paths, including pages not currently mounted, before advancing the event cursor.
     const path = annotation.pathname || window.location.pathname;
     const cached = loadAnnotations(path);

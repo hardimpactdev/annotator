@@ -339,7 +339,7 @@ try {
     await page.reload();
     await page.getByRole("button", { name: "Enter annotation mode" }).click();
     await page.getByRole("button", { name: "In progress annotation 1" }).waitFor();
-    await status("resolved");
+    await transition("complete", {});
     await page.locator("[data-annotation-marker]").waitFor({ state: "detached", timeout: 5000 });
     assert.deepEqual(realtimeRequests, [], "Local mode ignores the host transport's stream");
     await page.getByRole("button", { name: "Annotation settings", exact: true }).click();

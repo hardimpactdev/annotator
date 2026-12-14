@@ -2,7 +2,13 @@
 import { isIP } from "node:net";
 import { createServer } from "node:http";
 import { mkdtempSync, readFileSync, watch } from "node:fs";
-import { AnnotationStore, normalizeStatus, validId } from "./store.mjs";
+import {
+    AnnotationStore,
+    isProtected,
+    matchesProject,
+    normalizeStatus,
+    validId,
+} from "./store.mjs";
 import { clearState, start, status, stop as stopServer, writeState } from "./lifecycle.mjs";
 import { networkInterfaces, tmpdir } from "node:os";
 import { resolve, join } from "node:path";
@@ -190,6 +196,17 @@ try {
             }
         };
         const withoutScreenshot = ({ screenshot: _screenshot, ...annotation }) => annotation;
+        const identifier = (value) => typeof value === "string" && value.trim().length > 0;
+        const lockedError = (annotation) =>
+            annotation.reservedBy
+                ? {
+                      code: "annotation_reserved",
+                      error: "This annotation is reserved. The processor must unreserve it first.",
+                  }
+                : {
+                      code: "annotation_locked",
+                      error: `This annotation is ${annotation.status.replaceAll("_", " ")}. It can no longer be edited.`,
+                  };
         const server = createServer(async (request, response) => {
             const json = (status, body) => {
                 response.writeHead(status, {
@@ -211,6 +228,8 @@ try {
                         "/claim",
                         "/complete",
                         "/release",
+                        "/reserve",
+                        "/unreserve",
                         "/skill",
                         "/health",
                         "/inject.js",
@@ -249,8 +268,10 @@ try {
                 if (path === "/health" || path === "/inject.js") {
                     if (!["GET", "HEAD"].includes(request.method))
                         return json(405, { error: "Method not allowed" });
-                    if (path === "/health")
+                    if (path === "/health") {
+                        response.setHeader("Annotator-Claim-Holders", "1");
                         return json(200, { ok: true, service: "@nckrtl/annotator" });
+                    }
                     const script = readFileSync(new URL("../dist/inject.js", import.meta.url));
                     response.writeHead(200, {
                         "Content-Type": "text/javascript; charset=utf-8",
@@ -356,34 +377,52 @@ try {
                 if (!body || typeof body !== "object" || Array.isArray(body))
                     return json(422, { error: "Expected an object" });
                 if (path === base) {
-                    if (
-                        !validId(body.id) ||
-                        typeof body.comment !== "string" ||
-                        !body.comment.trim()
-                    )
-                        return json(422, { error: "id and comment are required" });
+                    if (!validId(body.id)) return json(422, { error: "Invalid annotation id" });
                     if (store.deletedIds.has(body.id))
                         return json(410, { error: "Annotation was removed" });
-                    const { annotation, created, edited, locked } = store.create(body);
-                    if (locked)
-                        return json(409, {
-                            error: `This annotation is ${annotation.status.replaceAll("_", " ")}. It can no longer be edited.`,
-                        });
+                    const { annotation, created, edited, locked, invalid } = store.create(body);
+                    if (invalid) return json(422, { error: "A comment is required" });
+                    if (locked) return json(409, lockedError(annotation));
                     if (edited) logActivity(annotation, "edited");
                     if (created || edited) notify();
                     return json(created ? 201 : 200, { data: annotation });
                 }
                 const action = path.startsWith(`${base}/`) ? path.slice(base.length) : path;
+                if (action === "/reserve" || action === "/unreserve") {
+                    if (!validId(body.id) || !identifier(body.reservedBy))
+                        return json(422, { error: "A valid id and reservedBy are required" });
+                    const current = store.find(body.id);
+                    if (!current) return json(404, { error: "Annotation not found" });
+                    if (current.status !== "todo")
+                        return json(409, { error: "Only todo annotations can be reserved" });
+                    if (current.reservedBy && current.reservedBy !== body.reservedBy)
+                        return json(409, { error: "Reserved by another processor" });
+                    const owner = action === "/reserve" ? body.reservedBy : undefined;
+                    if (current.reservedBy === owner) return json(200, { data: current });
+                    const updated = store.setReservation(current, owner);
+                    notify();
+                    return json(200, { data: updated });
+                }
+                if (
+                    ["/claim", "/complete", "/release"].includes(action) &&
+                    body.claimHolder !== undefined &&
+                    !identifier(body.claimHolder)
+                )
+                    return json(422, { error: "Invalid claimHolder" });
                 if (action === "/claim") {
                     if (body.id !== undefined && !validId(body.id))
                         return json(422, { error: "Invalid annotation id" });
-                    if (body.id !== undefined) {
+                    if (body.project !== undefined && !identifier(body.project))
+                        return json(422, { error: "Invalid project" });
+                    const annotation = store.claim(body.id, body.claimHolder, body.project);
+                    if (!annotation && body.id !== undefined) {
                         const current = store.find(body.id);
                         if (!current) return json(404, { error: "Annotation not found" });
-                        if (current.status !== "todo")
-                            return json(409, { error: "Annotation must be todo" });
+                        if (current.reservedBy) return json(409, lockedError(current));
+                        if (!matchesProject(current, body.project))
+                            return json(409, { error: "Annotation belongs to another project" });
+                        return json(409, { error: "Annotation must be todo" });
                     }
-                    const annotation = store.claim(body.id);
                     if (!annotation) {
                         response.writeHead(204);
                         return response.end();
@@ -403,11 +442,24 @@ try {
                         });
                     const current = store.find(body.id);
                     if (!current) return json(404, { error: "Annotation not found" });
+                    if (current.reservedBy) return json(409, lockedError(current));
+                    if (
+                        current.claimedBy &&
+                        current.claimedBy !== body.claimHolder &&
+                        body.force !== true
+                    )
+                        return json(409, {
+                            code: "claim_holder_mismatch",
+                            error: "The claim holder does not match. Supply the original claimHolder.",
+                        });
                     const status = action === "/complete" ? "done" : "todo";
                     if (current.status === status) return json(200, { data: current });
                     if (current.status !== "in_progress")
                         return json(409, { error: "Annotation must be in progress" });
-                    const updated = store.transition(current, status, body.summary, body.question);
+                    const updated = store.transition(current, status, {
+                        summary: body.summary,
+                        question: body.question,
+                    });
                     notify();
                     return json(200, { data: updated });
                 }
@@ -422,11 +474,10 @@ try {
                     (body.summary !== undefined && typeof body.summary !== "string")
                 )
                     return json(422, { error: "Invalid status or summary" });
-                const updated = store.transition(
-                    current,
-                    normalizeStatus(body.status),
-                    body.summary,
-                );
+                if (isProtected(current)) return json(409, lockedError(current));
+                const updated = store.transition(current, normalizeStatus(body.status), {
+                    summary: body.summary,
+                });
                 notify();
                 json(200, { data: updated });
             } catch (error) {

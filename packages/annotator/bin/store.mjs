@@ -12,7 +12,9 @@ import {
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { mayBeServer } from "./lifecycle.mjs";
+import { matchesProject } from "./project.mjs";
 
+export { matchesProject };
 export const validId = (id) =>
     typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,199}$/.test(id);
 const states = {
@@ -25,6 +27,8 @@ const states = {
 };
 const folderFor = (status) =>
     status === "todo" ? "todo" : status === "in_progress" ? "in-progress" : "done";
+const ownershipFields = ["claimedAt", "claimedBy", "claimHolder", "reservedAt", "reservedBy"];
+export const isProtected = (record) => record.status === "in_progress" || !!record.reservedBy;
 /** Fields the server sets. A client cannot send them. */
 const serverFields = [
     "number",
@@ -33,7 +37,7 @@ const serverFields = [
     "revision",
     "syncError",
     "delivery",
-    "claimedAt",
+    ...ownershipFields,
     "completedAt",
     "summary",
     "question",
@@ -289,6 +293,17 @@ export class AnnotationStore {
     create(body) {
         const records = this.list();
         const existing = records.find((a) => a.id === body.id);
+        // Overlay retries can include stale status and copies of server-owned fields.
+        if (
+            existing &&
+            isProtected(existing) &&
+            (existing.comment !== body.comment ||
+                ownershipFields.some(
+                    (field) => Object.hasOwn(body, field) && body[field] !== existing[field],
+                ))
+        )
+            return { annotation: existing, created: false, locked: true };
+        if (typeof body.comment !== "string" || !body.comment.trim()) return { invalid: true };
         if (existing) {
             // The same comment is a retry. A new comment is an edit, while the work is still open.
             if (existing.comment === body.comment) return { annotation: existing, created: false };
@@ -317,7 +332,7 @@ export class AnnotationStore {
         this.write(annotation);
         return { annotation, created: true };
     }
-    transition(annotation, status, summary, question) {
+    transition(annotation, status, { summary, question, claimHolder } = {}) {
         const updated = {
             ...annotation,
             status,
@@ -326,18 +341,20 @@ export class AnnotationStore {
         };
         if (status === "in_progress") {
             updated.claimedAt = Date.now();
+            if (claimHolder) updated.claimedBy = claimHolder;
+            else delete updated.claimedBy;
+            delete updated.completedAt;
             if (updated.question) delete updated.summary;
             delete updated.question;
         }
         if (status === "todo") {
             if (question === true) updated.question = true;
             else delete updated.question;
-        }
-        if (status === "done") updated.completedAt = Date.now();
-        if (status === "todo") {
+            delete updated.claimedBy;
             delete updated.claimedAt;
             delete updated.completedAt;
         }
+        if (status === "done") updated.completedAt = Date.now();
         if (folderFor(annotation.status) === folderFor(status)) {
             this.write(updated);
         } else {
@@ -354,10 +371,29 @@ export class AnnotationStore {
         }
         return updated;
     }
-    claim(id) {
+    claim(id, claimHolder, project) {
         const annotation = this.list().find(
-            (a) => a.status === "todo" && (id === undefined ? !a.question : a.id === id),
+            (a) =>
+                a.status === "todo" &&
+                !a.reservedBy &&
+                matchesProject(a, project) &&
+                (id === undefined ? !a.question : a.id === id),
         );
-        return annotation ? this.transition(annotation, "in_progress") : null;
+        return annotation ? this.transition(annotation, "in_progress", { claimHolder }) : null;
+    }
+    setReservation(annotation, reservedBy) {
+        const updated = {
+            ...annotation,
+            revision: Math.max(0, ...this.list().map((a) => a.revision)) + 1,
+        };
+        if (reservedBy) {
+            updated.reservedBy = reservedBy;
+            updated.reservedAt = Date.now();
+        } else {
+            delete updated.reservedBy;
+            delete updated.reservedAt;
+        }
+        this.write(updated);
+        return updated;
     }
 }

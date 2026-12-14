@@ -26,8 +26,8 @@ for (const operation of ["writeFileSync", "renameSync", "unlinkSync"]) {
 }
 syncBuiltinESMExports();
 if (stopAt === 0) process.exit(77);
-if (edge === "release") store.transition(store.find("pin"), "todo", "Which color?", true);
-else store.claim("pin");
+if (edge === "release") store.transition(store.find("pin"), "todo", { summary: "Which color?", question: true });
+else store.claim("pin", "agent");
 for (const operation of Object.keys(original)) fs[operation] = original[operation];
 syncBuiltinESMExports();
 store.close();
@@ -36,8 +36,9 @@ store.close();
 function seed(path, edge) {
     const store = new AnnotationStore(path);
     store.create({ id: "pin", comment: "Clarify the color" });
-    const claimed = store.claim();
-    if (edge === "claim") store.transition(claimed, "todo", "Which color?", true);
+    const claimed = store.claim("pin", "agent");
+    if (edge === "claim")
+        store.transition(claimed, "todo", { summary: "Which color?", question: true });
     store.close();
 }
 function run(path, edge, stopAt) {
@@ -76,6 +77,7 @@ try {
                 );
                 const record = records[0];
                 const question = edge === "release" ? committed : !committed;
+                assert.equal(record.claimedBy, question ? undefined : "agent");
                 assert.equal(
                     record.status,
                     question ? "todo" : "in_progress",

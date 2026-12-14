@@ -275,7 +275,8 @@ try {
     await waitForLog(first, "#1 in progress: Change button");
     assert.equal((await post(`${first.url}/one/status`, { status: "wrong" })).status, 422);
     assert.equal((await post(`${first.url}/missing/status`, { status: "resolved" })).status, 404);
-    await post(`${first.url}/one/status`, { status: "resolved", summary: "Done" });
+    assert.equal((await post(`${first.url}/one/status`, { status: "resolved" })).status, 409);
+    assert.equal((await post(`${first.url}/complete`, { id: "one", summary: "Done" })).status, 200);
     assert.equal(
         JSON.parse(await readFile(join(file, "done", "one.json"), "utf8")).summary,
         "Done",

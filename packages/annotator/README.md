@@ -89,9 +89,13 @@ curl "$ANNOTATIONS_URL"
 curl -N "$ANNOTATIONS_URL/events"
 ```
 
-`POST /claim`, `/complete`, and `/release` also work at the server root. A bodyless claim takes the oldest non-question todo annotation, moves it into `in-progress/`, and returns `{data: annotation}` with status `in_progress`. It returns `204` when empty. Concurrent monitors receive different annotations. Completion accepts an in-progress ID and optional summary, moves the file into `done/`, and sets status `done`. Repeating completion succeeds without changing the record. Release moves an in-progress annotation back to `todo/` with status `todo`. Invalid transitions return `409`; unknown IDs return `404`.
+`POST /claim`, `/complete`, and `/release` also work at the server root. A bodyless claim takes the oldest unreserved todo annotation without a question, moves it into `in-progress/`, and returns `{data: annotation}` with status `in_progress`. It returns `204` when empty. Concurrent monitors receive different annotations. Completion accepts an in-progress ID and optional summary, moves the file into `done/`, and sets status `done`. Repeating completion succeeds without changing the record. Release moves an in-progress annotation back to `todo/` with status `todo`. Invalid transitions return `409`; unknown IDs return `404`.
 
-`GET /annotations` returns `{data: [...]}`, including completed records; `GET /annotations?screenshots=0` leaves the `screenshot` fields out, and `GET /annotations/{id}` returns one full record as `{data: {...}}`. `POST /annotations` creates work. A repeated ID with the same comment returns the existing record without resetting it, so a retry is safe. A repeated ID with a new comment edits the record while it is still todo, and returns 409 once it is claimed or finished. The server sets `number`, `status`, `createdAt`, `revision`, `claimedAt`, `completedAt`, `summary` and `question`; it ignores them in a request. The existing `POST /annotations/:id/status` endpoint remains available and accepts both `todo`/`done` and the older `pending`/`resolved` names. Cancelled annotations are kept in `done/` with status `cancelled`. The toolbar translates these states to its existing pending, in-progress, and resolved markers.
+`GET /annotations` returns `{data: [...]}`, including completed records; `GET /annotations?screenshots=0` leaves the `screenshot` fields out, and `GET /annotations/{id}` returns one full record as `{data: {...}}`. `POST /annotations` creates work. A retry with the same ID and comment returns the existing record. A new comment edits an unreserved todo record. Edits to claimed, reserved or finished work return 409. The server sets the number, status, timestamps, revision, ownership, summary and question fields. `POST /annotations/:id/status` accepts both `todo`/`done` and the older `pending`/`resolved` names. On claimed or reserved records, this endpoint and attempts to set status or ownership through `POST /annotations` return 409. Cancelled annotations are kept in `done/` with status `cancelled`. The toolbar translates these states to its existing pending, in-progress, and resolved markers.
+
+Pass a nonempty `claimHolder` string to `/claim` to record the owner as `claimedBy`. Use the same `claimHolder` on `/complete` or `/release`. A missing or different owner returns 409. Release clears the owner. For recovery, an HTTP client can send `"force": true` on either action. Holders coordinate clients and do not authenticate them. Claims without a holder still work.
+
+External processors can reserve a todo record with `POST /annotations/reserve` and `{"id":"ID","reservedBy":"orbit"}`. Send the same body to `POST /annotations/unreserve` to free it. Both routes also work at the server root. The record stays todo with `reservedBy` and `reservedAt`. Automatic claims skip it and claims by ID return 409.
 
 One server owns a store directory at a time. Claims run without yielding between selecting and moving the file. Writes finish before HTTP acknowledgement. State transitions commit the complete new record to an atomic intent journal before changing directories. After a process stop, the next read recovers that record and removes the old one, keeping question markers and summaries consistent with the transition. A stop before the intent commits leaves the old record unchanged. In-progress work survives restarts and stays claimed until completed or released; there is no automatic lease expiry. Old single-file stores passed to `--store` are migrated, preserving the original as a `.legacy` backup. The server watches the three directories, and file changes trigger browser updates. An unreadable annotation file is logged and preserved for repair while valid records remain available. It is not treated as deleted. Repair it before reusing its ID. Write external JSON edits atomically; moving a record between the directories also updates its status when the server reads it.
 
@@ -102,6 +106,29 @@ In Local server mode, deleting a pin removes its JSON file and logs `#1 deleted:
 The local server does not launch agents or deliver messages. A host that stores annotations elsewhere registers a [transport](#transports).
 
 When the browser runs on a different machine, its loopback address does not reach the server. Use `--host` to bind to all addresses, or `--host <private-IP>` to bind to one private network address. An HTTPS page also requires an HTTPS endpoint for a remote server; a reverse proxy can forward it to the local annotation process. The proxy changes the network path only: annotations remain in the local store.
+
+## Use an MCP client
+
+Start the local server first. For automatic discovery, run `npx @nckrtl/annotator serve --state "$HOME/.annotator/server-local.json"`. Configure your MCP client to launch the installed `annotator-mcp` command over stdio. To select a specific queue, pass the printed URL:
+
+```json
+{
+    "mcpServers": {
+        "annotator": {
+            "command": "annotator-mcp",
+            "args": ["--url", "http://127.0.0.1:29703/annotations"]
+        }
+    }
+}
+```
+
+The adapter uses `--url`, then `ANNOTATOR_SERVER_URL`, then the single live loopback server in `~/.annotator/server-*.json`. It only calls the server over HTTP. Use the same package version for both processes.
+
+- `annotations_list` filters by `status` and `project`. `annotations_get` takes an `id`. Screenshots are omitted unless you set `includeScreenshots` on list or `includeScreenshot` on get.
+- `annotations_claim` accepts an optional `id` or takes the next eligible record. An optional `project` must match the record’s `project` or, if absent, `metadata.project`. An empty queue returns `null`.
+- `annotations_complete` and `annotations_release` take `id` and `summary`. Release with `question: true` to pause automatic claims until you claim by ID.
+
+Each MCP process uses one holder. To resume a claim in a different process, supply the original `holder` on the claim and subsequent calls.
 
 ## Browsers on another machine
 
@@ -178,4 +205,4 @@ A host can call `mountAnnotation({ serverUrl: "/__annotate/annotations" })` or s
 
 `GET /skill` keeps the watch instructions. `GET /skill?mode=queue` serves instructions for an orchestrating agent thread: claim until the queue is empty, delegate independent annotations to sub-agents, keep related work together, complete with a summary, and end the turn. It does not run an endless event-stream loop. Refer to annotations by `number` (for example, #3), never by their internal `id`.
 
-When a comment needs clarification, release the claimed annotation with `POST /annotations/release` and `{"id":"CLAIMED_ID","question":true,"summary":"The question for the user"}`, then ask the user in the thread. The record stays `todo` with `question: true` and its summary; live clients and pins show that it needs an answer. A bodyless `POST /annotations/claim` skips questions, so Watch mode never re-sends them. After the user answers, claim that annotation with `{"id":"CLAIMED_ID"}`. An explicit claim accepts any todo annotation, clears the question marker and its summary, and marks it in progress. Plain releases keep their existing behavior.
+When a comment needs clarification, release the claimed annotation with `POST /annotations/release` and `{"id":"CLAIMED_ID","question":true,"summary":"The question for the user"}`, then ask the user in the thread. The record stays `todo` with `question: true` and its summary; live clients and pins show that it needs an answer. A bodyless `POST /annotations/claim` skips questions, so Watch mode never re-sends them. After the user answers, claim that annotation with `{"id":"CLAIMED_ID"}`. An explicit claim accepts any unreserved todo annotation, clears the question marker and its summary, and marks it in progress. Plain releases keep their existing behavior.

@@ -23,6 +23,18 @@ import AnnotatorCore
         didSet { if error != nil { showWindow?(); window?.makeKeyAndOrderFront(nil); NSApp.activate() } }
     }
     var comment = ""
+    var excludeScreenshot = false
+    var externalProcessor: Bool { state["delivery"]["external"].bool }
+    var batches: [JSON] {
+        guard externalProcessor, page != "done" else { return [] }
+        return state["delivery"]["projects"].array.filter {
+            !page.hasPrefix("project:") || page == "project:" + $0["projectId"].string
+        }
+    }
+    func batchControl(_ action: String, projectID: JSON, paused: Bool = false, timing: JSON = .null) {
+        act("batch_control", ["action": .string(action), "projectId": projectID, "paused": .bool(paused),
+                              "destination": state["delivery"]["destination"], "timing": timing])
+    }
     var target: JSON = .null
     var voice = Dictation()
     var demoDictation: String?
@@ -136,7 +148,7 @@ import AnnotatorCore
             DictationLog.write("overlay-release core-stopped")
             error = value.string
         case "hide-menu": panels?.menu?.orderOut(nil)
-        case "comment-opened": voice.cancel(); target = value; hideLibraryForAnnotation(); comment = ""; commentError = value["captureError"] == .null ? nil : value["captureError"].string
+        case "comment-opened": excludeScreenshot = false; voice.cancel(); target = value; hideLibraryForAnnotation(); comment = ""; commentError = value["captureError"] == .null ? nil : value["captureError"].string
         case "show-comment": panels?.showComment(value)
         case "hide-comment": panels?.hideComment()
         case "comment-cancel": cancelDictation(); panels?.hideComment()
@@ -163,8 +175,8 @@ import AnnotatorCore
         guard !commentBusy else { return }; commentBusy = true; defer { commentBusy = false }
         do {
             try await finishDictation()
-            if moving { _ = try await call("comment_finish_done", ["submit": .bool(!comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty), "text": .string(comment), "keep": .bool(false)]) }
-            else { _ = try await call("submit_comment", ["text": .string(comment)]) }
+            if moving { _ = try await call("comment_finish_done", ["submit": .bool(!comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty), "text": .string(comment), "excludeScreenshot": .bool(excludeScreenshot), "keep": .bool(false)]) }
+            else { _ = try await call("submit_comment", ["text": .string(comment), "excludeScreenshot": .bool(excludeScreenshot)]) }
         } catch is CancellationError {
             releaseOverlay(); return
         } catch {

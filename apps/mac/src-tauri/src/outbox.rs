@@ -1,0 +1,767 @@
+//! One writer and one scheduler. Only metadata is rewritten on a transition. The
+//! immutable capture files live outside the legacy retry directory, so no recovery
+//! path can mistake a remote pin for work intended for a local agent.
+use crate::annotations::{is_valid_id, without_screenshot, Item};
+use crate::pending::{durable_write, PendingStore};
+use crate::processor::*;
+use crate::settings::Settings;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use tokio::sync::Notify;
+use uuid::Uuid;
+
+const DONE_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+pub fn now() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+impl Settings {
+    pub fn destination(&self) -> Destination {
+        Destination {
+            selection: self.processor.clone(),
+            queue_url: self.server().map(|u| u.to_string()).unwrap_or_else(|| self.server_url.clone()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Timing {
+    initial_seconds: u32,
+    follow_up_seconds: u32,
+    max_age_seconds: u32,
+}
+impl Default for Timing {
+    fn default() -> Self {
+        Self { initial_seconds: 300, follow_up_seconds: 45, max_age_seconds: 900 }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct Project {
+    destination: Destination,
+    id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Policy {
+    project: Project,
+    paused: bool,
+    timing: Timing,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Saved,
+    Resolving,
+    HeldBatching,
+    Uploading,
+    Accepted,
+    Retryable,
+    NeedsAttention,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Pin {
+    id: String,
+    revision: u64,
+    captured_at: i64,
+    exclude_screenshot: bool,
+    has_screenshot: bool,
+    upload_ref: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Batch {
+    id: String,
+    project: Project,
+    name: String,
+    pins: Vec<Pin>,
+    phase: Phase,
+    resume: Option<Phase>,
+    active_interactive: bool,
+    deadline: Option<i64>,
+    attempts: u32,
+    retry_at: Option<i64>,
+    error: Option<String>,
+    remote: Option<Status>,
+    done_at: Option<i64>,
+    #[serde(default)]
+    releasing: bool,
+}
+
+impl Batch {
+    fn new(destination: Destination, project: &str, record: &Value, exclude: bool, at: i64) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            project: Project { destination, id: project.to_owned() },
+            name: record["native"]["project"].as_str().unwrap_or(crate::projects::INBOX).to_string(),
+            pins: vec![Pin {
+                id: record.id().to_owned(),
+                revision: record["revision"].as_u64().unwrap_or(1),
+                captured_at: at,
+                exclude_screenshot: exclude,
+                has_screenshot: record["screenshot"].is_string(),
+                upload_ref: None,
+            }],
+            phase: Phase::Saved,
+            resume: None,
+            active_interactive: false,
+            deadline: None,
+            attempts: 0,
+            retry_at: None,
+            error: None,
+            remote: None,
+            done_at: None,
+            releasing: false,
+        }
+    }
+
+    fn held_for(&self, project: &Project) -> bool {
+        !self.releasing && self.phase == Phase::HeldBatching && &self.project == project
+    }
+
+    fn follows_queue(&self, destination: &Destination) -> bool {
+        self.project.destination.local()
+            && destination.local()
+            && self.project.destination != *destination
+            && matches!(self.phase, Phase::Saved | Phase::Retryable)
+    }
+
+    fn done(&self) -> bool {
+        self.remote.as_ref().is_some_and(|s| s.state == RemoteState::Done)
+    }
+
+    fn schedule(&mut self, timing: &Timing) {
+        let delay = if self.active_interactive { timing.follow_up_seconds } else { timing.initial_seconds };
+        let first = self.pins.iter().map(|p| p.captured_at).min().unwrap();
+        let last = self.pins.iter().map(|p| p.captured_at).max().unwrap();
+        self.deadline = Some((last + i64::from(delay) * 1000).min(first + i64::from(timing.max_age_seconds) * 1000));
+    }
+
+    fn freeze(&mut self) {
+        self.phase = Phase::Uploading;
+        self.deadline = None;
+    }
+
+    fn backoff(&mut self, message: String, after: Option<u64>, at: i64) {
+        self.error = Some(message);
+        let backoff = (5u64 << self.attempts.min(10)).min(3600);
+        self.attempts = self.attempts.saturating_add(1);
+        let delay = after.unwrap_or_default().max(backoff).min(i64::MAX as u64 / 1000);
+        self.retry_at = Some(at.saturating_add(delay as i64 * 1000));
+    }
+
+    fn fail(&mut self, error: Failure, at: i64) {
+        match error {
+            Failure::Permanent(message) | Failure::Capture(message) => {
+                self.error = Some(message);
+                self.retry_at = None;
+                if self.remote.is_none() {
+                    self.phase = Phase::NeedsAttention;
+                }
+            }
+            Failure::Unconfirmed(message) => {
+                // Stay in Uploading, just as on restart after a lost reply.
+                self.backoff(message, None, at);
+            }
+            Failure::Retry(message, after) => {
+                self.backoff(message, after, at);
+                if self.remote.is_none() {
+                    self.resume = Some(self.phase);
+                    self.phase = Phase::Retryable;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct Journal {
+    batches: Vec<Batch>,
+    policies: Vec<Policy>,
+    last_external: Option<Selection>,
+}
+
+impl Journal {
+    fn policy(&self, project: &Project) -> Policy {
+        self.policies.iter().find(|p| &p.project == project).cloned().unwrap_or_else(|| Policy {
+            project: project.clone(),
+            paused: false,
+            timing: Timing::default(),
+        })
+    }
+
+    fn hold(&mut self, index: usize, target: Target) {
+        let mut batch = self.batches.remove(index);
+        batch.project.id = target.project_id;
+        let timing = self.policy(&batch.project).timing;
+        // A late resolution may run after sleep or a slow upload. Never extend a
+        // batch whose deadline had already passed when this pin was captured.
+        let captured = batch.pins[0].captured_at;
+        for held in self.batches.iter_mut().filter(|b| b.held_for(&batch.project)) {
+            if held.deadline.is_some_and(|deadline| deadline <= captured) {
+                held.freeze();
+            }
+        }
+        if let Some(held) = self.batches.iter_mut().find(|b| b.held_for(&batch.project)) {
+            held.pins.append(&mut batch.pins);
+            held.active_interactive = target.active_interactive;
+            held.schedule(&timing);
+        } else {
+            batch.phase = Phase::HeldBatching;
+            batch.active_interactive = target.active_interactive;
+            batch.schedule(&timing);
+            self.batches.push(batch);
+        }
+    }
+}
+
+pub struct Outbox {
+    pub store: PendingStore,
+    files: PendingStore,
+    registry: Registry,
+    journal: Mutex<Result<Journal, String>>,
+    pub wake: Notify,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase")]
+pub enum Control {
+    SendNow,
+    Pause { paused: bool },
+    Configure { timing: Timing },
+}
+
+impl Outbox {
+    pub fn open(store: PendingStore, registry: Registry, destination: &Destination) -> Self {
+        let files = PendingStore { root: store.root.join("outbox") };
+        let path = files.root.join("journal.json");
+        let journal: Result<Journal, String> = match std::fs::read(path) {
+            Ok(data) => serde_json::from_slice(&data).map_err(|e| format!("Cannot read the outbox: {e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Journal::default()),
+            Err(e) => Err(format!("Cannot open the outbox: {e}")),
+        };
+        let journal = journal.and_then(|j| {
+            if j.batches.iter().any(|b| {
+                b.pins.is_empty()
+                    || b.pins.iter().any(|p| !is_valid_id(&p.id))
+                    || (b.phase == Phase::Accepted) != b.remote.is_some()
+                    || b.releasing && (b.remote.is_some() || b.project.destination.local())
+                    || b.phase == Phase::Retryable
+                        && !matches!(b.resume, Some(Phase::Saved | Phase::Resolving | Phase::Uploading))
+                        && !(b.releasing && b.resume == Some(Phase::HeldBatching))
+            }) {
+                return Err("The outbox has an invalid batch. Its files have been kept.".into());
+            }
+            // A crash after committing the receipt can leave a redundant image.
+            for b in j.batches.iter().filter(|b| {
+                b.phase == Phase::Accepted && registry.contains(&b.project.destination.selection.processor_id)
+            }) {
+                for p in &b.pins {
+                    files.remove(&p.id);
+                }
+            }
+            Ok(j)
+        });
+        let outbox = Self { store, files, registry, journal: Mutex::new(journal), wake: Notify::new() };
+        // Pre-outbox pending files were always Local and follow the configured queue.
+        let local = Destination { selection: Selection::default(), queue_url: destination.queue_url.clone() };
+        for (id, body) in outbox.store.pending() {
+            let Ok(record) = serde_json::from_slice::<Value>(&body) else { continue };
+            if record.id() != id {
+                continue;
+            }
+            if outbox.contains(&id) || outbox.save(&local, "legacy", &record, false, now()).is_ok() {
+                outbox.store.remove(&id);
+            }
+        }
+        outbox
+    }
+
+    pub fn validate(&self, selection: &Selection) -> Result<(), String> {
+        self.registry.get(selection).map(|_| ())
+    }
+
+    /// The in-memory view must never get ahead of a failed commit.
+    fn edit<T>(&self, change: impl FnOnce(&mut Journal) -> Result<T, String>) -> Result<T, String> {
+        let mut guard = self.journal.lock().unwrap();
+        let mut next = guard.as_ref().map_err(Clone::clone)?.clone();
+        let result = change(&mut next)?;
+        let bytes = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
+        durable_write(&self.files.root.join("journal.json"), &bytes)?;
+        *guard = Ok(next);
+        Ok(result)
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.journal.lock().unwrap().as_ref().is_ok_and(|j| j.batches.iter().any(|b| b.pins.iter().any(|p| p.id == id)))
+    }
+
+    pub fn check_delete(&self, queue_url: &str, id: &str) -> Result<(), String> {
+        let guard = self.journal.lock().unwrap();
+        let journal = guard.as_ref().map_err(Clone::clone)?;
+        if journal.batches.iter().any(|b| {
+            b.project.destination.queue_url == queue_url
+                && !b.project.destination.local()
+                && b.phase != Phase::Accepted
+                && b.pins.iter().any(|p| p.id == id)
+        }) {
+            return Err("This annotation is still in the processor outbox.".into());
+        }
+        Ok(())
+    }
+
+    pub fn save(
+        &self,
+        destination: &Destination,
+        project: &str,
+        record: &Value,
+        exclude: bool,
+        at: i64,
+    ) -> Result<(), String> {
+        self.validate(&destination.selection)?;
+        if !is_valid_id(record.id()) {
+            return Err("Invalid capture id.".into());
+        }
+        let batch = Batch::new(destination.clone(), project, record, exclude, at);
+        self.edit(|journal| {
+            if journal.batches.iter().any(|b| b.pins.iter().any(|p| p.id == record.id())) {
+                return Err("This capture was already saved.".into());
+            }
+            self.files.save(record.id(), &serde_json::to_vec(record).map_err(|e| e.to_string())?)?;
+            if !destination.local() {
+                journal.last_external = Some(destination.selection.clone());
+            }
+            journal.batches.push(batch);
+            Ok(())
+        })?;
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    pub fn control(&self, destination: Destination, id: String, action: Control) -> Result<(), String> {
+        if destination.local() {
+            return Err("No external processor is active.".into());
+        }
+        let project = Project { destination, id };
+        self.edit(|journal| {
+            let mut policy = journal.policy(&project);
+            match action {
+                Control::SendNow => {
+                    if policy.paused {
+                        return Err("Resume this project before sending.".into());
+                    }
+                    let batch = journal
+                        .batches
+                        .iter_mut()
+                        .find(|b| b.held_for(&project))
+                        .ok_or("There is no pending batch.")?;
+                    batch.freeze();
+                    return Ok(());
+                }
+                Control::Pause { paused } => policy.paused = paused,
+                Control::Configure { timing } => {
+                    if [timing.initial_seconds, timing.follow_up_seconds, timing.max_age_seconds].contains(&0) {
+                        return Err("Delivery times must be positive.".into());
+                    }
+                    policy.timing = timing;
+                    for batch in journal.batches.iter_mut().filter(|b| b.held_for(&project)) {
+                        batch.schedule(&policy.timing);
+                    }
+                }
+            }
+            journal.policies.retain(|p| p.project != project);
+            journal.policies.push(policy);
+            Ok(())
+        })?;
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    pub fn retry_local(&self, destination: &Destination) -> Result<(), String> {
+        let retry = |b: &Batch| {
+            b.phase == Phase::Retryable
+                && b.retry_at.is_some()
+                && (b.releasing && self.registry.contains(&b.project.destination.selection.processor_id)
+                    || destination.local() && b.project.destination == *destination)
+        };
+        if self.journal.lock().unwrap().as_ref().is_ok_and(|j| j.batches.iter().any(retry)) {
+            self.edit(|j| {
+                for b in j.batches.iter_mut().filter(|b| retry(b)) {
+                    b.retry_at = None;
+                }
+                Ok(())
+            })?;
+        }
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// Reconcile between requests, so a response already in flight commits
+    /// before a switch to Local can release any reservations. Persist release
+    /// intent before the first HTTP request, including across restart.
+    fn reconcile(&self, destination: &Destination, at: i64) -> Result<bool, String> {
+        let active = (!destination.local()).then_some(&destination.selection);
+        let cutoff = at.saturating_sub(DONE_RETENTION_MS);
+        let terminal = |b: &Batch| b.done() && self.registry.contains(&b.project.destination.selection.processor_id);
+        {
+            let guard = self.journal.lock().unwrap();
+            let j = guard.as_ref().map_err(Clone::clone)?;
+            let previous = j.last_external.as_ref().filter(|s| self.registry.contains(&s.processor_id));
+            if previous == active
+                && !j
+                    .batches
+                    .iter()
+                    .any(|b| b.follows_queue(destination) || terminal(b) && b.done_at.is_none_or(|done| done < cutoff))
+            {
+                return Ok(false);
+            }
+        }
+        self.edit(|j| {
+            let previous = std::mem::replace(&mut j.last_external, active.cloned());
+            let disabled = previous.filter(|s| destination.local() && self.registry.contains(&s.processor_id));
+            j.batches.retain_mut(|b| {
+                if terminal(b) {
+                    // Older journals have no completion timestamp. Start their
+                    // retention clock when first seen, never at capture time.
+                    return *b.done_at.get_or_insert(at) >= cutoff;
+                }
+                if b.follows_queue(destination) {
+                    b.project.destination = destination.clone();
+                    b.retry_at = None;
+                    b.attempts = 0;
+                    b.error = None;
+                } else if disabled.as_ref() == Some(&b.project.destination.selection)
+                    && b.remote.is_none()
+                    && !b.releasing
+                    && matches!(b.phase, Phase::Saved | Phase::Resolving | Phase::HeldBatching | Phase::Retryable)
+                {
+                    b.releasing = true;
+                    b.deadline = None;
+                    b.retry_at = None;
+                    b.attempts = 0;
+                }
+                true
+            });
+            Ok(true)
+        })
+    }
+
+    /// Bridge projection. The queue retains sole ownership of the local status.
+    pub fn view(&self, destination: &Destination) -> Value {
+        let guard = self.journal.lock().unwrap();
+        let journal = match guard.as_ref() {
+            Ok(j) => j,
+            Err(error) => return json!({"error":error}),
+        };
+        let mut projects = BTreeMap::new();
+        let mut pins = BTreeMap::new();
+        let policies: BTreeMap<_, _> = journal
+            .policies
+            .iter()
+            .filter(|p| p.project.destination == *destination)
+            .map(|p| (&p.project.id, json!({"paused":p.paused, "timing":p.timing})))
+            .collect();
+        let mut pending = 0;
+        let mut error = None;
+        let mut attention = None;
+        for batch in &journal.batches {
+            if batch.releasing && !self.registry.contains(&batch.project.destination.selection.processor_id) {
+                continue;
+            }
+            if batch.releasing || destination.local() && batch.project.destination.local() {
+                if batch.phase == Phase::NeedsAttention {
+                    attention = batch.error.clone();
+                } else {
+                    pending += batch.pins.len();
+                    if batch.error.is_some() {
+                        error = batch.error.clone();
+                    }
+                }
+                continue;
+            }
+            if batch.project.destination != *destination {
+                continue;
+            }
+            let policy = journal.policy(&batch.project);
+            let row = projects.entry(&batch.project.id).or_insert_with(|| {
+                json!({
+                    "projectId":batch.project.id,"name":batch.name,"paused":policy.paused,
+                    "timing":policy.timing,"pending":0,"ready":0,"attention":0
+                })
+            });
+            if batch.phase != Phase::Accepted {
+                row["pending"] = json!(row["pending"].as_u64().unwrap() + batch.pins.len() as u64);
+            }
+            match batch.phase {
+                Phase::HeldBatching => {
+                    row["deadline"] = json!(batch.deadline);
+                    row["ready"] = json!(batch.pins.len());
+                }
+                Phase::NeedsAttention => row["attention"] = json!(row["attention"].as_u64().unwrap() + 1),
+                Phase::Retryable => row["retryAt"] = json!(batch.retry_at),
+                Phase::Uploading => row["uploading"] = json!(true),
+                _ => {}
+            }
+            if let Some(message) = &batch.error {
+                row["error"] = json!(message);
+            }
+            for pin in &batch.pins {
+                pins.insert(
+                    &pin.id,
+                    json!({"phase":batch.phase,"remote":batch.remote,
+                    "excludeScreenshot":pin.exclude_screenshot,"projectId":batch.project.id}),
+                );
+            }
+        }
+        let visible: Vec<_> =
+            projects.into_values().filter(|row| row["pending"] != 0 || row["paused"] == true).collect();
+        json!({"external":!destination.local(),"projects":visible,"pins":pins,"pending":pending,
+            "destination":destination,"policies":policies,"defaults":Timing::default(),
+            "failed":self.store.failed_count(),"lastError":error,"error":attention})
+    }
+
+    /// The scheduler is the only caller. Freeze under the journal lock before
+    /// reading payloads or awaiting any I/O. A concurrent capture gets a new id.
+    fn next(&self, destination: &Destination, at: i64) -> Result<Option<Batch>, String> {
+        let guard = self.journal.lock().unwrap();
+        let j = guard.as_ref().map_err(Clone::clone)?;
+        let Some(batch) = j
+            .batches
+            .iter()
+            .filter(|b| {
+                if b.retry_at.is_some_and(|time| time > at) {
+                    return false;
+                }
+                if b.releasing {
+                    return b.phase != Phase::NeedsAttention
+                        && self.registry.contains(&b.project.destination.selection.processor_id);
+                }
+                if b.project.destination != *destination {
+                    return false;
+                }
+                if b.phase == Phase::Accepted {
+                    return b.retry_at.is_some();
+                }
+                if b.phase == Phase::NeedsAttention {
+                    return false;
+                }
+                // Paused pins still belong in the reserved local queue.
+                if b.phase != Phase::Saved && b.resume != Some(Phase::Saved) && j.policy(&b.project).paused {
+                    return false;
+                }
+                !b.deadline.is_some_and(|time| time > at)
+            })
+            .min_by_key(|b| match b.phase {
+                Phase::Uploading => i64::MIN,
+                Phase::Accepted => i64::MAX,
+                Phase::HeldBatching => b.deadline.unwrap_or(at),
+                _ => b.retry_at.unwrap_or(b.pins[0].captured_at),
+            })
+        else {
+            return Ok(None);
+        };
+        let mut job = batch.clone();
+        drop(guard);
+        if !job.releasing && job.phase == Phase::HeldBatching {
+            let frozen = self.edit(|j| {
+                if j.policy(&job.project).paused {
+                    return Ok(false);
+                }
+                let b = j.batches.iter_mut().find(|b| b.id == job.id).ok_or("Missing batch.")?;
+                if b.deadline.is_some_and(|time| time > at) {
+                    return Ok(false);
+                }
+                b.freeze();
+                job = b.clone();
+                Ok(true)
+            })?;
+            if !frozen {
+                return Ok(None);
+            }
+        }
+        if job.phase == Phase::Retryable {
+            job.phase = job.resume.take().ok_or("Missing retry phase.")?;
+        }
+        Ok(Some(job))
+    }
+
+    fn capture(&self, pin: &Pin, screenshot: bool) -> Result<Capture, Failure> {
+        let invalid = |reason: String| Failure::Capture(format!("Cannot read capture {}: {reason}", pin.id));
+        let bytes = self.files.read(&pin.id).map_err(invalid)?;
+        let mut record: Value = serde_json::from_slice(&bytes).map_err(|e| invalid(e.to_string()))?;
+        if record.id() != pin.id || !record["comment"].is_string() {
+            return Err(invalid("Invalid capture data.".into()));
+        }
+        if !screenshot || pin.exclude_screenshot {
+            record = without_screenshot(&record);
+        }
+        Ok(Capture {
+            id: pin.id.clone(),
+            revision: pin.revision,
+            record,
+            exclude_screenshot: pin.exclude_screenshot,
+            upload_ref: pin.upload_ref.clone(),
+        })
+    }
+
+    async fn perform(&self, batch: &Batch) -> Result<Progress, Failure> {
+        let dest = &batch.project.destination;
+        let first = &batch.pins[0];
+        if batch.releasing {
+            // Saved may have crashed after create or reserve. Idempotently make
+            // sure the original queue has the record, then release only our owner.
+            if batch.phase == Phase::Saved || batch.resume == Some(Phase::Saved) {
+                Local::post(dest, &self.capture(first, true)?.record).await?;
+            }
+            Local::unreserve(dest, &first.id).await?;
+            return Ok(Progress::Released);
+        }
+        let processor = self.registry.get(&dest.selection).map_err(Failure::Permanent)?;
+        if batch.phase != Phase::Saved || dest.local() {
+            processor.health(dest)?;
+        }
+        match batch.phase {
+            Phase::Saved if !dest.local() => {
+                let capture = self.capture(first, true)?;
+                Local::post(dest, &capture.record).await?;
+                Local::reserve(dest, &first.id).await?;
+                Ok(Progress::Reserved)
+            }
+            Phase::Resolving => {
+                let capture = self.capture(first, false)?;
+                let target = processor.resolve_target(dest, &batch.project.id, &capture.record).await?;
+                if target.project_id.is_empty() {
+                    return Err(Failure::Permanent("No matching project.".into()));
+                }
+                Ok(Progress::Resolved(target))
+            }
+            Phase::Uploading | Phase::Saved => {
+                if !dest.local() {
+                    if let Some(pin) =
+                        batch.pins.iter().find(|p| p.has_screenshot && !p.exclude_screenshot && p.upload_ref.is_none())
+                    {
+                        let capture = self.capture(pin, true)?;
+                        let reference = processor.upload(dest, &capture).await?;
+                        return Ok(Progress::Uploaded(pin.id.clone(), reference));
+                    }
+                }
+                let submission = Submission {
+                    id: batch.id.clone(),
+                    destination: dest.clone(),
+                    project_id: batch.project.id.clone(),
+                    captures: batch.pins.iter().map(|p| self.capture(p, dest.local())).collect::<Result<_, _>>()?,
+                };
+                match processor.submit_batch(&submission).await? {
+                    Accepted::Local if dest.local() => Ok(Progress::Local),
+                    Accepted::Remote(status) if !dest.local() => Ok(Progress::Status(status)),
+                    _ => Err(Failure::Permanent("Unexpected processor receipt.".into())),
+                }
+            }
+            Phase::Accepted => {
+                let status = processor.subscribe_status(dest, batch.remote.as_ref().unwrap()).await?;
+                Ok(Progress::Status(status))
+            }
+            _ => unreachable!("only runnable batches reach the processor"),
+        }
+    }
+
+    pub async fn step(&self, destination: &Destination, at: i64) -> Result<bool, String> {
+        let changed = self.reconcile(destination, at)?;
+        let Some(job) = self.next(destination, at)? else { return Ok(changed) };
+        let started = std::time::Instant::now();
+        let result = match tokio::time::timeout(std::time::Duration::from_secs(60), self.perform(&job)).await {
+            Ok(result) => result,
+            Err(_) if !job.releasing && job.phase == Phase::Uploading => {
+                Err(Failure::Unconfirmed("The processor did not confirm delivery.".into()))
+            }
+            Err(_) => Err(Failure::Retry("The processor timed out.".into(), None)),
+        };
+        let completed = at.saturating_add(started.elapsed().as_secs() as i64 * 1000);
+        let remove = self.edit(|j| {
+            let index = j.batches.iter().position(|b| b.id == job.id).ok_or("Missing batch.")?;
+            let b = &mut j.batches[index];
+            b.phase = job.phase;
+            b.resume = None;
+            b.retry_at = None;
+            b.error = None;
+            if let Err(failure) = result {
+                if job.project.destination.local() && matches!(failure, Failure::Permanent(_)) {
+                    let id = &job.pins[0].id;
+                    let file = self.store.failed_directory().join(format!("{id}.json"));
+                    match self.files.read(id).and_then(|bytes| durable_write(&file, &bytes)) {
+                        Ok(()) => {
+                            j.batches.remove(index);
+                            return Ok(true);
+                        }
+                        Err(error) => {
+                            b.fail(Failure::Capture(format!("Cannot archive capture {id}: {error}")), completed);
+                            return Ok(false);
+                        }
+                    }
+                }
+                b.fail(failure, completed);
+                return Ok(false);
+            }
+            b.attempts = 0;
+            match result.unwrap() {
+                Progress::Released => {
+                    // Commit one unreserve at a time. A retry never replays a
+                    // different pin or returns a released batch to dispatch.
+                    b.pins.remove(0);
+                    if b.pins.is_empty() {
+                        j.batches.remove(index);
+                    }
+                    return Ok(true);
+                }
+                Progress::Local => {
+                    j.batches.remove(index);
+                    return Ok(true);
+                }
+                Progress::Reserved => b.phase = Phase::Resolving,
+                Progress::Resolved(target) => j.hold(index, target),
+                Progress::Uploaded(id, reference) => {
+                    b.pins.iter_mut().find(|p| p.id == id).unwrap().upload_ref = Some(reference);
+                }
+                Progress::Status(status) => {
+                    b.phase = Phase::Accepted;
+                    if status.state == RemoteState::Done {
+                        b.done_at = Some(completed);
+                    } else {
+                        b.retry_at = Some(completed + 30_000);
+                    }
+                    b.remote = Some(status);
+                    return Ok(job.phase != Phase::Accepted);
+                }
+            }
+            Ok(false)
+        })?;
+        if remove {
+            let count = if job.releasing { 1 } else { job.pins.len() };
+            for pin in &job.pins[..count] {
+                self.files.remove(&pin.id);
+            }
+        }
+        Ok(true)
+    }
+}
+
+enum Progress {
+    Local,
+    Released,
+    Reserved,
+    Resolved(Target),
+    Uploaded(String, String),
+    Status(Status),
+}
+
+#[cfg(test)]
+mod tests;

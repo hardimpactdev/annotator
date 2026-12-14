@@ -35,6 +35,10 @@ struct AnnotationDetail: View {
                             KitFieldRow("Comment", value: item["comment"].string, lines: 30)
                             if !item["summary"].string.isEmpty { KitFieldRow(item["question"].bool ? "Agent asks" : "Agent", value: item["summary"].string, lines: 30) }
                         }
+                        if model.externalProcessor {
+                            let pin = model.state["delivery"]["pins"][item["id"].string]
+                            if pin != .null { DeliveryDetails(pin: pin) }
+                        }
                         KitGroup("Context") {
                             ForEach(properties(item), id: \.0) { label, value in KitFieldRow(label, value: value, lines: 4) }
                         }

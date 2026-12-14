@@ -55,7 +55,7 @@ pub fn retry_now(app: AppHandle) {
 
 pub fn show_failed(app: AppHandle) -> Result<(), String> {
     panels::hide_menu(&app);
-    let folder = shared(&app).submitter.store.failed_directory();
+    let folder = shared(&app).outbox.store.failed_directory();
     let _ = std::fs::create_dir_all(&folder);
     app::open(&folder.to_string_lossy())
 }
@@ -90,16 +90,16 @@ pub fn resize_menu(app: AppHandle, height: f64) {
 
 // MARK: - Comment
 
-pub fn submit_comment(app: AppHandle, text: String) -> Result<(), String> {
-    app::submit_comment(&app, &text)
+pub fn submit_comment(app: AppHandle, text: String, exclude: bool) -> Result<(), String> {
+    app::submit_comment(&app, &text, exclude)
 }
 
 pub fn cancel_comment(app: AppHandle) {
     app::cancel_comment(&app);
 }
 
-pub fn comment_finish_done(app: AppHandle, submit: bool, text: String, keep: Option<bool>) {
-    app::comment_finish_done(&app, submit, &text, keep.unwrap_or(false));
+pub fn comment_finish_done(app: AppHandle, submit: bool, text: String, keep: Option<bool>, exclude: bool) -> Result<(), String> {
+    app::comment_finish_done(&app, submit, &text, keep.unwrap_or(false), exclude)
 }
 
 pub fn resize_comment(app: AppHandle, height: f64) {
@@ -196,6 +196,7 @@ pub async fn get_screenshot(app: AppHandle, id: String) -> Option<String> {
 
 pub async fn delete_annotation(app: AppHandle, id: String) -> Result<(), String> {
     let client = app::client(&app).ok_or("The server URL in Settings is not valid")?;
+    shared(&app).outbox.check_delete(client.base.as_str(), &id)?;
     let deleted = client.delete(&id).await;
     shared(&app).queue.refresh_now(Some(client));
     if deleted {
@@ -217,6 +218,15 @@ pub fn log_message(message: String) {
 
 pub async fn dispatch(app: AppHandle, command: &str, args: Value) -> Result<Value, String> {
  match command {
+"batch_control" => {
+    let project = args["projectId"].as_str().ok_or("Missing project id.")?.to_owned();
+    let destination = app::settings(&app).destination();
+    if args["destination"] != json!(destination) { return Err("The processor destination changed.".into()); }
+    let action = serde_json::from_value(args).map_err(|e| e.to_string())?;
+    shared(&app).outbox.control(destination, project, action)?;
+    app::emit_state(&app);
+    Ok(Value::Null)
+},
 "get_state" => {  serde_json::to_value(get_state(app.clone())).map_err(|e| e.to_string()) },
 "toggle_annotating" => {  serde_json::to_value(toggle_annotating(app.clone())).map_err(|e| e.to_string()) },
 "server_control" => { let action: String = serde_json::from_value(args["action"].clone()).map_err(|e| format!("action: {e}"))?; serde_json::to_value(server_control(app.clone(), action).await?).map_err(|e| e.to_string()) },
@@ -232,11 +242,11 @@ pub async fn dispatch(app: AppHandle, command: &str, args: Value) -> Result<Valu
 "hide_menu" => {  serde_json::to_value(hide_menu(app.clone())).map_err(|e| e.to_string()) },
 "quit_app" => {  serde_json::to_value(quit_app(app.clone())).map_err(|e| e.to_string()) },
 "resize_menu" => { let height: f64 = serde_json::from_value(args["height"].clone()).map_err(|e| format!("height: {e}"))?; serde_json::to_value(resize_menu(app.clone(), height)).map_err(|e| e.to_string()) },
-"submit_comment" => { let text: String = serde_json::from_value(args["text"].clone()).map_err(|e| format!("text: {e}"))?; serde_json::to_value(submit_comment(app.clone(), text)?).map_err(|e| e.to_string()) },
+"submit_comment" => { let text: String = serde_json::from_value(args["text"].clone()).map_err(|e| format!("text: {e}"))?; serde_json::to_value(submit_comment(app.clone(), text, args["excludeScreenshot"].as_bool().unwrap_or(false))?).map_err(|e| e.to_string()) },
 "release_overlay" => { app::release_overlay(&app); Ok(Value::Null) },
 "stop_annotating" => { app::stop_annotating(&app); Ok(Value::Null) },
 "cancel_comment" => {  serde_json::to_value(cancel_comment(app.clone())).map_err(|e| e.to_string()) },
-"comment_finish_done" => { let submit: bool = serde_json::from_value(args["submit"].clone()).map_err(|e| format!("submit: {e}"))?; let text: String = serde_json::from_value(args["text"].clone()).map_err(|e| format!("text: {e}"))?; let keep: Option<bool> = serde_json::from_value(args["keep"].clone()).map_err(|e| format!("keep: {e}"))?; serde_json::to_value(comment_finish_done(app.clone(), submit, text, keep)).map_err(|e| e.to_string()) },
+"comment_finish_done" => { let submit: bool = serde_json::from_value(args["submit"].clone()).map_err(|e| format!("submit: {e}"))?; let text: String = serde_json::from_value(args["text"].clone()).map_err(|e| format!("text: {e}"))?; let keep: Option<bool> = serde_json::from_value(args["keep"].clone()).map_err(|e| format!("keep: {e}"))?; serde_json::to_value(comment_finish_done(app.clone(), submit, text, keep, args["excludeScreenshot"].as_bool().unwrap_or(false))?).map_err(|e| e.to_string()) },
 "resize_comment" => { let height: f64 = serde_json::from_value(args["height"].clone()).map_err(|e| format!("height: {e}"))?; serde_json::to_value(resize_comment(app.clone(), height)).map_err(|e| e.to_string()) },
 "operator" => { let action: String = serde_json::from_value(args["action"].clone()).map_err(|e| format!("action: {e}"))?; serde_json::to_value(operator(app.clone(), action).await?).map_err(|e| e.to_string()) },
 "alert" => { let title: String = serde_json::from_value(args["title"].clone()).map_err(|e| format!("title: {e}"))?; let message: String = serde_json::from_value(args["message"].clone()).map_err(|e| format!("message: {e}"))?; serde_json::to_value(alert(app.clone(), title, message)).map_err(|e| e.to_string()) },

@@ -10,6 +10,8 @@ mod local_server;
 mod operator;
 mod panels;
 mod pending;
+pub mod processor;
+mod outbox;
 mod projects;
 mod queue;
 mod retention;

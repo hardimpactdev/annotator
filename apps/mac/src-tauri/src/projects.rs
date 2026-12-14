@@ -86,7 +86,18 @@ impl Routes {
     /// A missing file is an empty list. A broken file is an error, so it is never overwritten silently.
     pub fn load(file: &Path) -> Result<Routes, String> {
         match std::fs::read(file) {
-            Ok(data) => serde_json::from_slice(&data).map_err(|e| format!("The data isn’t in the correct format. ({e})")),
+            Ok(data) => {
+                // Older hand-written routes omit ids. Give those the same key on every reload.
+                let mut value: Value = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+                if let Some(projects) = value.get_mut("projects").and_then(Value::as_array_mut) {
+                    for project in projects {
+                        if project.is_object() && (project["id"].is_null() || project["id"] == "") {
+                            project["id"] = Value::String(format!("legacy:{}", project["name"].as_str().unwrap_or_default()));
+                        }
+                    }
+                }
+                serde_json::from_value(value).map_err(|e| format!("The data isn’t in the correct format. ({e})"))
+            },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Routes::default()),
             Err(error) => Err(error.to_string()),
         }
@@ -318,6 +329,22 @@ mod tests {
             serde_json::from_str(r#"{"projects":[{"name":"Shop","urlPrefixes":["http://localhost:8000/"]}]}"#).unwrap();
         assert_eq!(routes.projects[0].root, "");
         assert!(!routes.projects[0].id.is_empty());
+    }
+
+    #[test]
+    fn legacy_route_ids_survive_reload_and_a_saved_rename() {
+        let folder = temp_dir("routes");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("routes.json");
+        std::fs::write(&file, r#"{"projects":[{"name":"Shop","bundleIds":["com.example.shop"]}]}"#).unwrap();
+        let mut routes = Routes::load(&file).unwrap();
+        let id = routes.projects[0].id.clone();
+        assert_eq!(Routes::load(&file).unwrap().projects[0].id, id);
+        routes.projects[0].name = "Store".into();
+        routes.save(&file).unwrap();
+        assert_eq!(Routes::load(&file).unwrap().projects[0].id, id);
+        std::fs::write(&file, "[]").unwrap();
+        assert!(Routes::load(&file).is_err());
     }
 
     #[test]

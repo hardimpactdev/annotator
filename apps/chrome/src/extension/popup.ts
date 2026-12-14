@@ -7,6 +7,7 @@ type PopupState = {
     lastError: string | null;
     extensionId: string;
     activeSurface: { origin: string; pathname: string; generation: number } | null;
+    declineReason?: string | null;
     currentOriginAllowed: boolean;
 };
 
@@ -98,7 +99,9 @@ async function refresh(): Promise<void> {
         statusBadge.textContent = "Connected";
         statusText.textContent = state.activeSurface
             ? `Active on ${state.activeSurface.origin}${state.activeSurface.pathname}`
-            : "Companion ready. Allow a site to enable DOM anchors.";
+            : state.declineReason === "ambiguous_viewport"
+              ? "Side panel or docked DevTools active; using macOS Accessibility."
+              : "Companion ready. Allow a site to enable DOM anchors.";
     } else {
         statusBadge.dataset.state = "disconnected";
         statusBadge.textContent = "Disconnected";

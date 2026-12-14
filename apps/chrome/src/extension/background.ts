@@ -16,6 +16,7 @@ import {
     sanitizeDocumentUrl,
     type Rect,
 } from "../shared/sanitize";
+import { validateViewportGeometry, viewportFramesMatch } from "../shared/viewport";
 import { runDomHitTest } from "./probe-runner";
 
 const STORAGE_KEYS = {
@@ -47,6 +48,37 @@ let documentGeneration = 0;
 let syncSequence = 0;
 let currentSurface: SurfaceStateDescriptor | null = null;
 let lastBoundWindowId: number | null = null;
+let lastDeclineReason: string | null = null;
+let recoveryTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearRecoveryTimer(): void {
+    if (recoveryTimer !== null) {
+        clearTimeout(recoveryTimer);
+        recoveryTimer = null;
+    }
+}
+
+function scheduleViewportRecovery(): void {
+    clearRecoveryTimer();
+    if (!bridgeEnabled || allowedOrigins.length === 0) return;
+    recoveryTimer = setTimeout(() => {
+        recoveryTimer = null;
+        void syncActiveSurface("viewport-recovery");
+    }, 500);
+}
+
+function extractWindowBounds(win: chrome.windows.Window): Rect | undefined {
+    if (
+        typeof win.left === "number" &&
+        typeof win.top === "number" &&
+        typeof win.width === "number" &&
+        typeof win.height === "number"
+    ) {
+        const rect: Rect = { x: win.left, y: win.top, width: win.width, height: win.height };
+        return isUsableRect(rect) ? rect : undefined;
+    }
+    return undefined;
+}
 
 async function loadState(): Promise<void> {
     if (initialized) return;
@@ -173,6 +205,10 @@ function ensureCompanionConnected(forceForStatus = false): boolean {
 function clearActiveSurface(reason: string, bumpDocument = false): void {
     const hadSurface = currentSurface !== null;
     currentSurface = null;
+    lastDeclineReason = reason;
+    if (reason !== "ambiguous_viewport") {
+        clearRecoveryTimer();
+    }
     if (hadSurface) {
         generation += 1;
         if (bumpDocument) documentGeneration += 1;
@@ -271,41 +307,41 @@ async function syncActiveSurface(reason: string, bumpDocument = false): Promise<
     }
     if (seq !== syncSequence) return;
 
+    const outerWindowBounds = extractWindowBounds(win);
     const measured = await runIsolatedProbe(tab.id, {
         mode: "measure",
         expectedOrigin: cleanUrl.origin,
         zoom,
+        ...(outerWindowBounds ? { windowBounds: outerWindowBounds } : {}),
     });
     if (seq !== syncSequence) return;
     if (!measured || !measured.ok || measured.kind !== "measure") {
-        clearActiveSurface(measured && !measured.ok ? measured.reason : "measure-failed", bumpDocument);
+        const decline = measured && !measured.ok ? measured.reason : "measure-failed";
+        clearActiveSurface(decline, bumpDocument);
+        if (decline === "ambiguous_viewport") {
+            scheduleViewportRecovery();
+        }
         return;
     }
 
-    const winLeft = typeof win.left === "number" ? win.left : measured.windowBounds.x;
-    const winTop = typeof win.top === "number" ? win.top : measured.windowBounds.y;
-    const winWidth = typeof win.width === "number" ? win.width : measured.windowBounds.width;
-    const winHeight = typeof win.height === "number" ? win.height : measured.windowBounds.height;
-
-    const viewportWidth = measured.innerWidth * zoom;
-    const viewportHeight = measured.innerHeight * zoom;
-    const chromeTop = Math.max(0, winHeight - viewportHeight);
-    const frame: Rect = {
-        x: winLeft,
-        y: winTop + chromeTop,
-        width: viewportWidth,
-        height: viewportHeight,
-    };
-    const windowBounds: Rect = {
-        x: winLeft,
-        y: winTop,
-        width: winWidth,
-        height: winHeight,
-    };
-    if (!isUsableRect(frame)) {
-        clearActiveSurface("unusable-viewport", bumpDocument);
+    const windowBounds = outerWindowBounds ?? measured.windowBounds;
+    const validated = validateViewportGeometry({
+        windowBounds,
+        innerWidth: measured.innerWidth,
+        innerHeight: measured.innerHeight,
+        zoom,
+        visualViewportScale: measured.visualViewportScale,
+    });
+    if (!validated.ok) {
+        clearActiveSurface(validated.reason, bumpDocument);
+        if (validated.reason === "ambiguous_viewport") {
+            scheduleViewportRecovery();
+        }
         return;
     }
+    clearRecoveryTimer();
+    lastDeclineReason = null;
+    const frame = validated.frame;
 
     const prev = currentSurface;
     const sameDocument =
@@ -417,13 +453,36 @@ async function handleHitTestRequest(
         return;
     }
 
+    let liveZoom = expected.zoom;
+    try {
+        const z = await chrome.tabs.getZoom(expected.tabId);
+        if (Number.isFinite(z) && z > 0) liveZoom = z;
+    } catch {
+        liveZoom = expected.zoom;
+    }
+    if (Math.abs(liveZoom - expected.zoom) > 0.001) {
+        clearActiveSurface("zoom-changed");
+        void syncActiveSurface("zoom-changed");
+        replyError("stale");
+        return;
+    }
+
+    const liveWindowBounds = extractWindowBounds(win);
+    if (liveWindowBounds && !viewportFramesMatch(liveWindowBounds, expected.windowBounds)) {
+        clearActiveSurface("window-bounds-changed");
+        void syncActiveSurface("window-bounds-changed");
+        replyError("stale");
+        return;
+    }
+
     const result = await runIsolatedProbe(expected.tabId, {
         mode: "hit",
         expectedOrigin: expected.origin,
         expectedPathname: expected.pathname,
-        zoom: expected.zoom,
+        zoom: liveZoom,
         localX: req.localX,
         localY: req.localY,
+        windowBounds: liveWindowBounds ?? expected.windowBounds,
         expectedFrame: expected.frame,
         documentGeneration: expected.documentGeneration,
     });
@@ -442,7 +501,10 @@ async function handleHitTestRequest(
         return;
     }
     if (!result.ok) {
-        if (result.reason === "stale") {
+        if (result.reason === "ambiguous_viewport") {
+            clearActiveSurface("ambiguous_viewport");
+            scheduleViewportRecovery();
+        } else if (result.reason === "stale") {
             clearActiveSurface("probe-stale", true);
             void syncActiveSurface("probe-stale", true);
         }
@@ -537,6 +599,7 @@ async function handlePopupMessage(request: PopupRequest): Promise<unknown> {
                           generation: currentSurface.generation,
                       }
                     : null,
+                declineReason: lastDeclineReason,
                 currentOriginAllowed,
             };
         }

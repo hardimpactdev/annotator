@@ -2,11 +2,14 @@ import assert from "node:assert/strict";
 import {
     cpSync,
     existsSync,
+    mkdirSync,
     mkdtempSync,
     readdirSync,
     readFileSync,
     rmSync,
     statSync,
+    symlinkSync,
+    unlinkSync,
     writeFileSync,
 } from "node:fs";
 import http from "node:http";
@@ -18,6 +21,7 @@ import { chromium } from "../../../../packages/annotator/node_modules/playwright
 import {
     computeExtensionIdFromPath,
     installBridge,
+    uninstallBridge,
 } from "../../dist/companion/cli.mjs";
 
 function resolveChromiumExecutable() {
@@ -137,9 +141,13 @@ function readChromeSurfaceManifest(surfacesDir) {
     const files = readdirSync(surfacesDir).filter((f) => /^\d+\.json$/.test(f));
     if (files.length === 0) return null;
     const filePath = join(surfacesDir, files[0]);
-    const st = statSync(filePath);
-    const data = JSON.parse(readFileSync(filePath, "utf8"));
-    return { filePath, mode: st.mode & 0o777, data };
+    try {
+        const st = statSync(filePath);
+        const data = JSON.parse(readFileSync(filePath, "utf8"));
+        return { filePath, mode: st.mode & 0o777, data };
+    } catch {
+        return null;
+    }
 }
 
 async function waitFor(predicate, { timeoutMs = 8000, intervalMs = 50, label = "condition" } = {}) {
@@ -214,8 +222,24 @@ async function run() {
     const userDataDir = join(tempRoot, "chrome-profile");
     const installDir = join(tempRoot, "chrome-bridge");
     const manifestDir = join(userDataDir, "NativeMessagingHosts");
-    const linuxManifestDir = join(tempHome, ".config", "chromium", "NativeMessagingHosts");
+    const linuxManifestDirs = [
+        join(tempHome, ".config", "chromium", "NativeMessagingHosts"),
+        join(tempHome, ".config", "google-chrome", "NativeMessagingHosts"),
+        join(tempHome, ".config", "google-chrome-for-testing", "NativeMessagingHosts"),
+    ];
     const surfacesDir = join(tempRoot, "surfaces");
+
+    // Simulate a Homebrew Cellar Node layout (24.1.0 -> upgraded to 24.2.0 and 24.1.0 deleted)
+    // to prove Chrome Native Messaging survives routine Node runtime upgrades.
+    const fakeCellarV1 = join(tempRoot, "runtime", "Cellar", "node", "24.1.0", "bin");
+    const fakeCellarV2 = join(tempRoot, "runtime", "Cellar", "node", "24.2.0", "bin");
+    const fakeStableBin = join(tempRoot, "runtime", "bin");
+    mkdirSync(fakeCellarV1, { recursive: true });
+    mkdirSync(fakeCellarV2, { recursive: true });
+    mkdirSync(fakeStableBin, { recursive: true });
+    symlinkSync(process.execPath, join(fakeCellarV1, "node"));
+    symlinkSync(process.execPath, join(fakeCellarV2, "node"));
+    symlinkSync(join(fakeCellarV1, "node"), join(fakeStableBin, "node"));
 
     const allowedServer = await startSyntheticServer({
         "/pricing": pricingHtml,
@@ -234,20 +258,32 @@ async function run() {
             installDir,
             manifestDir,
             surfacesDir,
+            nodePath: join(fakeCellarV1, "node"),
         });
+        assert.equal(
+            readFileSync(installed.launcherPath, "utf8").includes("24.1.0"),
+            false,
+            "Launcher must record stable bin/node rather than Cellar/node/24.1.0",
+        );
         if (process.platform === "linux") {
-            installBridge({
-                sourceDir: join(chromeAppDir, "dist"),
-                installDir,
-                manifestDir: linuxManifestDir,
-                extensionPath: installed.extensionPath,
-                surfacesDir,
-            });
+            for (const dir of linuxManifestDirs) {
+                installBridge({
+                    sourceDir: join(chromeAppDir, "dist"),
+                    installDir,
+                    manifestDir: dir,
+                    extensionPath: installed.extensionPath,
+                    surfacesDir,
+                    nodePath: join(fakeCellarV1, "node"),
+                });
+            }
         }
+
+        const linuxSandboxArgs = process.platform === "linux" ? ["--no-sandbox"] : [];
 
         // Verify computed extension ID matches the actual ID Chromium assigns for the unpacked path.
         const launchArgs = [
             "--headless=new",
+            ...linuxSandboxArgs,
             `--disable-extensions-except=${installed.extensionPath}`,
             `--load-extension=${installed.extensionPath}`,
             "--no-first-run",
@@ -323,30 +359,46 @@ async function run() {
 
         const userDataDir2 = join(tempRoot, "chrome-profile-granted");
         const manifestDir2 = join(userDataDir2, "NativeMessagingHosts");
+        const installDir2 = join(tempRoot, "chrome-bridge-granted");
         const installed2 = installBridge({
             sourceDir: join(chromeAppDir, "dist"),
-            installDir: join(tempRoot, "chrome-bridge-granted"),
+            installDir: installDir2,
             manifestDir: manifestDir2,
             extensionPath: grantedExtDir,
             surfacesDir,
+            nodePath: join(fakeCellarV1, "node"),
         });
         if (process.platform === "linux") {
-            installBridge({
-                sourceDir: join(chromeAppDir, "dist"),
-                installDir: join(tempRoot, "chrome-bridge-granted"),
-                manifestDir: linuxManifestDir,
-                extensionPath: grantedExtDir,
-                surfacesDir,
-            });
+            for (const dir of linuxManifestDirs) {
+                installBridge({
+                    sourceDir: join(chromeAppDir, "dist"),
+                    installDir: installDir2,
+                    manifestDir: dir,
+                    extensionPath: grantedExtDir,
+                    surfacesDir,
+                    nodePath: join(fakeCellarV1, "node"),
+                });
+            }
         }
+
+        // Simulate routine Node upgrade BEFORE launching Chrome: repoint stable bin/node to 24.2.0 and DELETE 24.1.0!
+        unlinkSync(join(fakeStableBin, "node"));
+        symlinkSync(join(fakeCellarV2, "node"), join(fakeStableBin, "node"));
+        rmSync(join(tempRoot, "runtime", "Cellar", "node", "24.1.0"), {
+            recursive: true,
+            force: true,
+        });
+        assert.equal(existsSync(join(fakeCellarV1, "node")), false);
 
         context = await chromium.launchPersistentContext(userDataDir2, {
             executablePath,
             headless: false,
-            viewport: { width: 1000, height: 700 },
+            viewport: { width: 1000, height: 612 }, // 88 pt realistic macOS browser top chrome inside 1000x700 window!
             env: launchEnv,
             args: [
                 "--headless=new",
+                ...linuxSandboxArgs,
+                "--window-size=1000,700",
                 `--disable-extensions-except=${installed2.extensionPath}`,
                 `--load-extension=${installed2.extensionPath}`,
                 "--no-first-run",
@@ -389,7 +441,8 @@ async function run() {
 
         await allowedPage.bringToFront();
 
-        // Wait for the REAL Native Messaging companion to start and publish the 0600 surface manifest!
+        // Wait for the REAL Native Messaging companion (launched via upgraded stable Node after 24.1.0 deletion!)
+        // to publish the 0600 surface manifest!
         const published = await waitFor(
             () => {
                 const m = readChromeSurfaceManifest(surfacesDir);
@@ -405,8 +458,25 @@ async function run() {
         assert.ok(surface.generation >= 1);
         assert.match(surface.hitTestUrl, /^http:\/\/127\.0\.0\.1:\d+\/hit-test$/);
 
+        // Verify realistic 88 pt top browser chrome geometry and screen -> local coordinate mapping.
+        const winGeometry = await sw.evaluate(async () => {
+            const w = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
+            return { left: w.left, top: w.top, width: w.width, height: w.height };
+        });
+        assert.equal(surface.frame.x, winGeometry.left);
+        assert.equal(surface.frame.width, 1000);
+        assert.equal(surface.frame.height, 612);
+        const expectedChromeTop = winGeometry.height - 612;
+        assert.ok(
+            expectedChromeTop >= 0 && expectedChromeTop <= 152,
+            `Unexpected top chrome inset: ${expectedChromeTop}`,
+        );
+        assert.equal(surface.frame.y, winGeometry.top + expectedChromeTop);
+
         const postHit = async (localX, localY, overrideSurface = surface) => {
             const url = new URL(overrideSurface.hitTestUrl);
+            const screenX = overrideSurface.frame.x + localX;
+            const screenY = overrideSurface.frame.y + localY;
             return await httpPostRaw({
                 url: overrideSurface.hitTestUrl,
                 headers: {
@@ -416,12 +486,12 @@ async function run() {
                 },
                 body: JSON.stringify({
                     surfaceId: overrideSurface.id,
-                    x: overrideSurface.frame.x + localX,
-                    y: overrideSurface.frame.y + localY,
-                    screenX: overrideSurface.frame.x + localX,
-                    screenY: overrideSurface.frame.y + localY,
-                    localX,
-                    localY,
+                    x: screenX,
+                    y: screenY,
+                    screenX,
+                    screenY,
+                    localX: screenX - overrideSurface.frame.x,
+                    localY: screenY - overrideSurface.frame.y,
                 }),
             });
         };
@@ -554,7 +624,7 @@ async function run() {
             const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
             if (tab?.id !== undefined) await chrome.tabs.setZoom(tab.id, 1.0);
         });
-        await waitFor(
+        const afterZoomReset = await waitFor(
             () => {
                 const m = readChromeSurfaceManifest(surfacesDir);
                 return m && m.data.surfaces[0]?.generation > zoomedSurface.generation ? m : null;
@@ -562,8 +632,28 @@ async function run() {
             { label: "manifest update after zoom reset" },
         );
 
-        // Phase 7: Reflow proof — mutate layout, resize viewport, scroll, and resolve the SAME captured webAnchor!
-        await allowedPage.setViewportSize({ width: 780, height: 520 });
+        // Phase 7: Reflow proof — real window resize + DOM layout mutation + scroll,
+        // verified by BOTH resolveWebAnchor replay AND a REAL SECOND BRIDGE HIT after reflow!
+        const genBeforeReflowResize = afterZoomReset.data.surfaces[0].generation;
+        await sw.evaluate(async () => {
+            const w = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
+            if (w?.id !== undefined) {
+                await chrome.windows.update(w.id, { width: 820, height: 640 });
+            }
+        });
+        await allowedPage.setViewportSize({ width: 820, height: 552 }); // 88 pt realistic top browser chrome
+        const reflowSurfaceManifest = await waitFor(
+            () => {
+                const m = readChromeSurfaceManifest(surfacesDir);
+                const s = m?.data?.surfaces?.[0];
+                return s && s.generation > genBeforeReflowResize && Math.abs(s.frame.width - 820) <= 2
+                    ? m
+                    : null;
+            },
+            { label: "refreshed manifest after window resize" },
+        );
+        const reflowSurface = reflowSurfaceManifest.data.surfaces[0];
+
         const reflowResult = await allowedPage.evaluate(
             async ({ bundle, capturedAnchor }) => {
                 document.getElementById("spacer").style.height = "340px";
@@ -589,6 +679,12 @@ async function run() {
                     resolvedY: resolved.y,
                     expectedX: liveRect.x + capturedAnchor.fx * liveRect.width,
                     expectedY: liveRect.y + capturedAnchor.fy * liveRect.height,
+                    liveRect: {
+                        x: liveRect.x,
+                        y: liveRect.y,
+                        width: liveRect.width,
+                        height: liveRect.height,
+                    },
                     movedDeltaY: Math.abs(liveRect.y - capturedAnchor.boundingBox.y),
                     movedDeltaX: Math.abs(liveRect.x - capturedAnchor.boundingBox.x),
                 };
@@ -602,11 +698,124 @@ async function run() {
         assert.ok(Math.abs(reflowResult.resolvedX - reflowResult.expectedX) < 0.01);
         assert.ok(Math.abs(reflowResult.resolvedY - reflowResult.expectedY) < 0.01);
 
-        // Phase 8: Unauthorized caller denial against the LIVE companion!
-        const liveManifest = await waitFor(() => readChromeSurfaceManifest(surfacesDir), {
-            label: "refreshed manifest after resize",
+        // REAL SECOND BRIDGE HIT after reflow (proving live screen -> local -> CSS mapping on the moved element!).
+        const secondHitRes = await postHit(
+            reflowResult.resolvedX,
+            reflowResult.resolvedY,
+            reflowSurface,
+        );
+        assert.equal(
+            secondHitRes.status,
+            200,
+            `Expected 200 second bridge hit after reflow, got ${secondHitRes.status}: ${secondHitRes.body}`,
+        );
+        const secondHit = JSON.parse(secondHitRes.body);
+        assert.equal(secondHit.tag, "button");
+        assert.equal(secondHit.selector, "#buy-plan");
+        assert.equal(secondHit.webAnchor.selector, anchor.selector);
+        assert.equal(secondHit.webAnchor.pathname, "/pricing");
+        assert.ok(Math.abs(secondHit.webAnchor.fx - anchor.fx) < 0.01);
+        assert.ok(Math.abs(secondHit.webAnchor.fy - anchor.fy) < 0.01);
+        assert.ok(Math.abs(secondHit.webAnchor.boundingBox.x - reflowResult.liveRect.x) < 0.5);
+        assert.ok(Math.abs(secondHit.webAnchor.boundingBox.y - reflowResult.liveRect.y) < 0.5);
+        assert.ok(Math.abs(secondHit.frame.x - reflowResult.liveRect.x) < 0.5);
+        assert.ok(Math.abs(secondHit.frame.y - reflowResult.liveRect.y) < 0.5);
+
+        // Phase 7b: Ambiguous viewport opened AFTER publication (left side panel & bottom-docked DevTools)
+        // must reject hits immediately (409), clear manifest to AX fallback, and recover when closed!
+        const activeBeforeDock = reflowSurface;
+
+        // 1) Simulate a 300 pt left side panel opened AFTER publication (outer window stays 820x640).
+        await allowedPage.setViewportSize({ width: 520, height: 552 });
+        const sidePanelHitRes = await postHit(
+            reflowResult.resolvedX,
+            reflowResult.resolvedY,
+            activeBeforeDock,
+        );
+        assert.equal(
+            sidePanelHitRes.status,
+            409,
+            "Hit after left side panel opened must be rejected as 409",
+        );
+        await waitFor(() => readChromeSurfaceManifest(surfacesDir) === null, {
+            label: "manifest cleared when left side panel makes viewport ambiguous",
         });
-        const liveSurface = liveManifest.data.surfaces[0];
+
+        // Recover when side panel closes (no outer window resize!).
+        await allowedPage.setViewportSize({ width: 820, height: 552 });
+        const afterSidePanelRecovery = await waitFor(
+            () => {
+                const m = readChromeSurfaceManifest(surfacesDir);
+                return m && m.data.surfaces[0]?.generation > activeBeforeDock.generation ? m : null;
+            },
+            { label: "automatic recovery after left side panel closes" },
+        );
+        const recoveredSideSurface = afterSidePanelRecovery.data.surfaces[0];
+        const sideRecoverHit = await postHit(
+            reflowResult.resolvedX,
+            reflowResult.resolvedY,
+            recoveredSideSurface,
+        );
+        assert.equal(sideRecoverHit.status, 200);
+        assert.equal(JSON.parse(sideRecoverHit.body).selector, "#buy-plan");
+
+        // 2) Simulate bottom-docked DevTools opened AFTER publication (outer window stays 820x640, verticalInset = 300 > 152).
+        await allowedPage.setViewportSize({ width: 820, height: 340 });
+        const bottomDockHitRes = await postHit(
+            reflowResult.resolvedX,
+            reflowResult.resolvedY,
+            recoveredSideSurface,
+        );
+        assert.equal(
+            bottomDockHitRes.status,
+            409,
+            "Hit after bottom-docked DevTools opened must be rejected as 409",
+        );
+        await waitFor(() => readChromeSurfaceManifest(surfacesDir) === null, {
+            label: "manifest cleared when bottom-docked DevTools makes viewport ambiguous",
+        });
+
+        // Recover when bottom-docked DevTools closes!
+        await allowedPage.setViewportSize({ width: 820, height: 552 });
+        const afterBottomRecovery = await waitFor(
+            () => {
+                const m = readChromeSurfaceManifest(surfacesDir);
+                return m && m.data.surfaces[0]?.generation > recoveredSideSurface.generation
+                    ? m
+                    : null;
+            },
+            { label: "automatic recovery after bottom-docked DevTools closes" },
+        );
+        const recoveredBottomSurface = afterBottomRecovery.data.surfaces[0];
+        const bottomRecoverHit = await postHit(
+            reflowResult.resolvedX,
+            reflowResult.resolvedY,
+            recoveredBottomSurface,
+        );
+        assert.equal(bottomRecoverHit.status, 200);
+        assert.equal(JSON.parse(bottomRecoverHit.body).selector, "#buy-plan");
+
+        // Restore window & viewport to context default (1000x700 / 1000x612) before opening additional tabs.
+        await sw.evaluate(async () => {
+            const w = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
+            if (w?.id !== undefined) {
+                await chrome.windows.update(w.id, { width: 1000, height: 700 });
+            }
+        });
+        await allowedPage.setViewportSize({ width: 1000, height: 612 });
+        const afterRestoreDefault = await waitFor(
+            () => {
+                const m = readChromeSurfaceManifest(surfacesDir);
+                const s = m?.data?.surfaces?.[0];
+                return s && s.generation > recoveredBottomSurface.generation && Math.abs(s.frame.width - 1000) <= 2
+                    ? m
+                    : null;
+            },
+            { label: "manifest after restoring default window size" },
+        );
+
+        // Phase 8: Unauthorized caller denial against the LIVE companion!
+        const liveSurface = afterRestoreDefault.data.surfaces[0];
         const liveUrl = new URL(liveSurface.hitTestUrl);
         const samplePayload = JSON.stringify({
             surfaceId: liveSurface.id,
@@ -789,8 +998,18 @@ async function run() {
             label: "manifest cleaned up on Chrome exit",
         });
 
+        // Verify stable extension ID and clean uninstall after Node runtime upgrade.
+        assert.equal(computeExtensionIdFromPath(installed2.extensionPath), grantedExtId);
+        const uninstalled = uninstallBridge({
+            installDir: installDir2,
+            manifestDir: manifestDir2,
+            surfacesDir,
+        });
+        assert.equal(uninstalled.removedManifest, true);
+        assert.equal(uninstalled.removedInstallDir, true);
+
         console.log(
-            `Chrome bridge E2E passed (hit latency: ${latencyMs} ms, reflow: exact, shadow/iframe/form-privacy/nav-invalidation/ungranted-fallback/auth-denial/teardown verified)`,
+            `Chrome bridge E2E passed (hit latency: ${latencyMs} ms, upgraded-node/88pt-chrome/zoom/reflow+2nd-hit/left-panel+bottom-dock+recovery/shadow/iframe/form-privacy/nav-invalidation/ungranted-fallback/auth-denial/uninstall verified)`,
         );
     } finally {
         if (context) await context.close().catch(() => {});

@@ -11,6 +11,7 @@ import {
     sanitizeDocumentUrl,
     type Rect,
 } from "../shared/sanitize";
+import { validateViewportGeometry, viewportFramesMatch } from "../shared/viewport";
 
 const IGNORED_ANNOTATION_UI = [
     "[data-feedback-toolbar]",
@@ -174,31 +175,33 @@ export function probeDocument(input: ProbeInput): ProbeResult {
     const outerHeight = window.outerHeight;
     const screenX = window.screenX;
     const screenY = window.screenY;
+    const visualViewportScale =
+        typeof window.visualViewport?.scale === "number" &&
+        Number.isFinite(window.visualViewport.scale)
+            ? window.visualViewport.scale
+            : 1;
 
-    if (
-        !Number.isFinite(innerWidth) ||
-        !Number.isFinite(innerHeight) ||
-        innerWidth < 2 ||
-        innerHeight < 2
-    ) {
-        return { ok: false, reason: "unsupported" };
-    }
-
-    const viewportWidth = innerWidth * zoom;
-    const viewportHeight = innerHeight * zoom;
-    const chromeTop = Math.max(0, outerHeight - viewportHeight);
-    const viewportFrame: Rect = {
-        x: screenX,
-        y: screenY + chromeTop,
-        width: viewportWidth,
-        height: viewportHeight,
-    };
-    const windowBounds: Rect = {
+    const windowBounds: Rect = input.windowBounds ?? {
         x: screenX,
         y: screenY,
         width: outerWidth,
         height: outerHeight,
     };
+
+    const validated = validateViewportGeometry({
+        windowBounds,
+        innerWidth,
+        innerHeight,
+        zoom,
+        visualViewportScale,
+    });
+    if (!validated.ok) {
+        return { ok: false, reason: validated.reason, detail: validated.detail };
+    }
+
+    const viewportFrame = validated.frame;
+    const viewportWidth = viewportFrame.width;
+    const viewportHeight = viewportFrame.height;
 
     if (input.mode === "measure") {
         return {
@@ -208,9 +211,11 @@ export function probeDocument(input: ProbeInput): ProbeResult {
             pathname: cleanUrl.pathname,
             documentUrl: cleanUrl.documentUrl,
             viewportFrame,
-            windowBounds,
+            windowBounds: validated.windowBounds,
             innerWidth,
             innerHeight,
+            visualViewportScale,
+            chromeTop: validated.chromeTop,
             zoom,
         };
     }
@@ -219,14 +224,8 @@ export function probeDocument(input: ProbeInput): ProbeResult {
         return { ok: false, reason: "stale", viewportFrame };
     }
 
-    if (input.expectedFrame) {
-        const dx = Math.abs(viewportFrame.x - input.expectedFrame.x);
-        const dy = Math.abs(viewportFrame.y - input.expectedFrame.y);
-        const dw = Math.abs(viewportFrame.width - input.expectedFrame.width);
-        const dh = Math.abs(viewportFrame.height - input.expectedFrame.height);
-        if (dx > 4 || dy > 4 || dw > 4 || dh > 4) {
-            return { ok: false, reason: "stale", viewportFrame };
-        }
+    if (input.expectedFrame && !viewportFramesMatch(viewportFrame, input.expectedFrame)) {
+        return { ok: false, reason: "stale", viewportFrame };
     }
 
     const { localX, localY } = input;

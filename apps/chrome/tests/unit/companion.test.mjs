@@ -1,5 +1,17 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import {
+    chmodSync,
+    existsSync,
+    mkdirSync,
+    mkdtempSync,
+    readFileSync,
+    rmSync,
+    statSync,
+    symlinkSync,
+    unlinkSync,
+    writeFileSync,
+} from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -21,9 +33,11 @@ import { SurfaceManifestWriter } from "../../src/companion/surface-manifest.ts";
 import { LoopbackHitTestServer, sanitizeCompanionHit } from "../../src/companion/server.ts";
 import { NativeCompanionHost } from "../../src/companion/host.ts";
 import {
+    buildTrustedNodeCandidates,
     computeExtensionIdFromPath,
     installBridge,
     readBridgeStatus,
+    resolveStableNodePath,
     uninstallBridge,
 } from "../../src/companion/cli.ts";
 
@@ -591,6 +605,157 @@ describe("Install, status, uninstall, and versioned packaging", () => {
             assert.equal(removed.removedInstallDir, true);
             assert.equal(removed.removedSurfaceFiles.length, 1);
             assert.equal(existsSync(nonChromePath), true, "Must preserve non-Chrome surfaces");
+        } finally {
+            rmSync(tempRoot, { recursive: true, force: true });
+        }
+    });
+
+    it("resolves stable upgrade-resilient Node paths, survives original version removal, resists shell injection, and ignores untrusted PATH", async () => {
+        const tempRoot = mkdtempSync(join(tmpdir(), "annotator-chrome-upgrade-"));
+        const realNode = process.execPath;
+        try {
+            // 1. Simulate Homebrew Cellar layout + Vite+ js_runtime layout.
+            const cellarV1 = join(tempRoot, "Cellar", "node", "24.1.0", "bin");
+            const cellarV2 = join(tempRoot, "Cellar", "node", "24.2.0", "bin");
+            const stableBin = join(tempRoot, "bin");
+            mkdirSync(cellarV1, { recursive: true });
+            mkdirSync(cellarV2, { recursive: true });
+            mkdirSync(stableBin, { recursive: true });
+            symlinkSync(realNode, join(cellarV1, "node"));
+            symlinkSync(realNode, join(cellarV2, "node"));
+            symlinkSync(join(cellarV1, "node"), join(stableBin, "node"));
+
+            const viteRuntimeV1 = join(tempRoot, ".vite-plus", "js_runtime", "node", "24.22.1", "bin");
+            const viteStableBin = join(tempRoot, ".vite-plus", "bin");
+            mkdirSync(viteRuntimeV1, { recursive: true });
+            mkdirSync(viteStableBin, { recursive: true });
+            symlinkSync(realNode, join(viteRuntimeV1, "node"));
+            symlinkSync(realNode, join(viteStableBin, "node"));
+
+            assert.equal(
+                resolveStableNodePath(join(cellarV1, "node")),
+                join(stableBin, "node"),
+            );
+            assert.equal(
+                resolveStableNodePath(join(viteRuntimeV1, "node")),
+                join(viteStableBin, "node"),
+            );
+
+            // Install into a path containing spaces, single quotes, and shell metacharacters.
+            const markerFile = join(tempRoot, "pwned");
+            const trickyInstallDir = join(
+                tempRoot,
+                `bridge 'dir' $(touch ${markerFile})`,
+            );
+            const manifestDir = join(tempRoot, "NativeMessagingHosts");
+            const surfacesDir = join(tempRoot, "surfaces");
+
+            // Also seed a fake Node 18 candidate to verify version check skips <22 cleanly.
+            const oldNodePath = join(tempRoot, "old-node-18");
+            writeFileSync(oldNodePath, "#!/bin/sh\nprintf '18\\n'\n", { mode: 0o755 });
+            chmodSync(oldNodePath, 0o755);
+
+            const installed = installBridge({
+                sourceDir: join(chromeAppDir, "dist"),
+                installDir: trickyInstallDir,
+                manifestDir,
+                surfacesDir,
+                nodePath: join(cellarV1, "node"),
+                fallbackNodePaths: [oldNodePath, join(viteStableBin, "node")],
+            });
+
+            const launcherText = readFileSync(installed.launcherPath, "utf8");
+            assert.equal(
+                launcherText.includes("24.1.0"),
+                false,
+                "Launcher must not hardcode version-specific Cellar path",
+            );
+            assert.equal(
+                launcherText.includes(join(stableBin, "node")),
+                true,
+                "Launcher must record stable symlink path",
+            );
+
+            // Simulate routine Node upgrade: repoint stable bin/node -> 24.2.0 and DELETE 24.1.0!
+            unlinkSync(join(stableBin, "node"));
+            symlinkSync(join(cellarV2, "node"), join(stableBin, "node"));
+            rmSync(join(tempRoot, "Cellar", "node", "24.1.0"), { recursive: true, force: true });
+            assert.equal(existsSync(join(cellarV1, "node")), false);
+
+            // Create a poisoned PATH directory with a malicious `node` binary to prove PATH is ignored.
+            const poisonedPathDir = join(tempRoot, "evil-path");
+            mkdirSync(poisonedPathDir, { recursive: true });
+            writeFileSync(
+                join(poisonedPathDir, "node"),
+                `#!/bin/sh\ntouch '${markerFile}'\nexit 99\n`,
+                { mode: 0o755 },
+            );
+            chmodSync(join(poisonedPathDir, "node"), 0o755);
+
+            const runLauncherCheck = (extraEnv = {}) =>
+                new Promise((resolvePromise, rejectPromise) => {
+                    const child = spawn(installed.launcherPath, [], {
+                        stdio: ["pipe", "pipe", "pipe"],
+                        env: {
+                            HOME: tempRoot,
+                            PATH: `${poisonedPathDir}:/usr/bin:/bin`,
+                            ANNOTATOR_CHROME_PID: "55111",
+                            ANNOTATOR_DISABLE_CGWINDOW_LOOKUP: "1",
+                            ...extraEnv,
+                        },
+                    });
+                    let gotReady = null;
+                    attachNativeReader(child.stdout, {
+                        onMessage: (msg) => {
+                            if (msg.type === "ready") {
+                                gotReady = msg;
+                                child.stdin.end();
+                            }
+                        },
+                        onError: rejectPromise,
+                        onEnd: () => {},
+                    });
+                    let stderr = "";
+                    child.stderr.on("data", (d) => {
+                        stderr += d.toString("utf8");
+                    });
+                    child.on("exit", (code) => {
+                        resolvePromise({ code, gotReady, stderr });
+                    });
+                });
+
+            // Run 1: Original 24.1.0 deleted, upgraded 24.2.0 behind stable bin/node works!
+            const r1 = await runLauncherCheck();
+            assert.equal(r1.code, 0, `Expected clean exit, stderr: ${r1.stderr}`);
+            assert.equal(r1.gotReady?.type, "ready");
+            assert.equal(existsSync(markerFile), false, "Must not execute shell injection or poisoned PATH node");
+
+            // Run 2: Even if stable bin/node is also removed, skips oldNode18 and falls back to viteStableBin!
+            unlinkSync(join(stableBin, "node"));
+            const r2 = await runLauncherCheck();
+            assert.equal(r2.code, 0, `Expected fallback exit 0, stderr: ${r2.stderr}`);
+            assert.equal(r2.gotReady?.type, "ready");
+            assert.equal(existsSync(markerFile), false);
+
+            // Extension ID stays stable and uninstall cleans up completely.
+            const idBeforeUninstall = computeExtensionIdFromPath(installed.extensionPath);
+            assert.equal(idBeforeUninstall, installed.extensionId);
+            const removed = uninstallBridge({
+                installDir: trickyInstallDir,
+                manifestDir,
+                surfacesDir,
+            });
+            assert.equal(removed.removedManifest, true);
+            assert.equal(removed.removedInstallDir, true);
+
+            // buildTrustedNodeCandidates excludes control chars and relative paths.
+            const cands = buildTrustedNodeCandidates({
+                nodePath: "/opt/homebrew/bin/node",
+                fallbackNodePaths: ["relative/node", "/tmp/bad\nnode"],
+                home: "/Users/test",
+            });
+            assert.equal(cands.includes("relative/node"), false);
+            assert.equal(cands.some((c) => c.includes("\n")), false);
         } finally {
             rmSync(tempRoot, { recursive: true, force: true });
         }

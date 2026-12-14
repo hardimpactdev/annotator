@@ -254,7 +254,8 @@ final class OverlayController {
         let surface = await surfaces.surface(
             at: point, pid: app.pid, window: window, windowIsMenu: frozenWindow?.menu ?? false,
             snapshot: stills.isEmpty ? nil : frozenSurfaces)
-        if let surface {
+        let browserViewport = mappedTarget?.outerWebArea ?? mappedTarget?.webArea
+        if let surface, surface.matchesBrowserViewport(browserViewport) {
             if let hit = await surfaces.hitTest(
                 at: point, app: app, window: window, surface: surface,
                 axFallback: mappedTarget, allowCooldown: lookup == .hover)

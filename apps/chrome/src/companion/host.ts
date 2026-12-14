@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import type { Readable, Writable } from "node:stream";
 import {
     PROTOCOL_VERSION,
@@ -9,6 +10,7 @@ import {
     type SurfaceStateDescriptor,
 } from "../shared/protocol";
 import { isUsableRect, sanitizeDocumentUrl } from "../shared/sanitize";
+import { MAX_NORMAL_TOP_CHROME_PT } from "../shared/viewport";
 import { attachNativeReader, writeNativeMessage } from "./framing";
 import {
     LoopbackHitTestServer,
@@ -22,7 +24,7 @@ import { resolveChromeWindowId, type WindowIdResolver } from "./window-id";
 const HIT_TEST_TIMEOUT_MS = 120;
 
 const BROWSER_PROCESS_RE =
-    /(?:Google Chrome(?: Canary| Beta| Dev)?|Chromium|Brave Browser|Arc|Vivaldi|Microsoft Edge)$/;
+    /(?:Google Chrome(?: for Testing| Canary| Beta| Dev)?|Chromium|Brave Browser|Arc|Vivaldi|Microsoft Edge)$/;
 
 export function resolveChromeBrowserPid(startPid = process.ppid): number {
     const override = process.env.ANNOTATOR_CHROME_PID;
@@ -31,11 +33,12 @@ export function resolveChromeBrowserPid(startPid = process.ppid): number {
         if (Number.isInteger(parsed) && parsed > 0) return parsed;
     }
 
+    const psBin = existsSync("/bin/ps") ? "/bin/ps" : "/usr/bin/ps";
     let current = startPid;
     let candidate = startPid;
     for (let depth = 0; depth < 6 && current > 1; depth += 1) {
         try {
-            const output = execFileSync("/bin/ps", ["-o", "ppid=,comm=", "-p", String(current)], {
+            const output = execFileSync(psBin, ["-o", "ppid=,comm=", "-p", String(current)], {
                 encoding: "utf8",
                 timeout: 300,
             }).trim();
@@ -254,6 +257,16 @@ export class NativeCompanionHost {
     private async applySurfaceUpdate(descriptor: SurfaceStateDescriptor): Promise<void> {
         const seq = ++this.updateSequence;
         const cleanUrl = sanitizeDocumentUrl(descriptor?.documentUrl);
+        const dimTol = Math.max(4, Math.ceil(descriptor?.zoom || 1) + 2);
+        const horizontalGap =
+            descriptor && isUsableRect(descriptor.windowBounds) && isUsableRect(descriptor.frame)
+                ? Math.abs(descriptor.windowBounds.width - descriptor.frame.width)
+                : Infinity;
+        const verticalGap =
+            descriptor && isUsableRect(descriptor.windowBounds) && isUsableRect(descriptor.frame)
+                ? descriptor.windowBounds.height - descriptor.frame.height
+                : Infinity;
+
         if (
             !descriptor ||
             !cleanUrl ||
@@ -266,7 +279,10 @@ export class NativeCompanionHost {
             !Number.isInteger(descriptor.documentGeneration) ||
             descriptor.documentGeneration < 0 ||
             !isUsableRect(descriptor.frame) ||
-            !isUsableRect(descriptor.windowBounds)
+            !isUsableRect(descriptor.windowBounds) ||
+            horizontalGap > dimTol ||
+            verticalGap < -dimTol ||
+            verticalGap > MAX_NORMAL_TOP_CHROME_PT
         ) {
             this.activeSurface = null;
             this.cancelAllPending("stale");

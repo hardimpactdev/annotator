@@ -95,6 +95,19 @@ public struct ValidatedSurface: Sendable, Equatable {
     public var label: String? { info.label }
     public var frame: CGRect { info.frame }
 
+    /// Cross-checks a `"browser"` surface's advertised viewport frame against Accessibility's
+    /// exact outer `AXWebArea` when mapped. If they disagree (e.g. a side panel or docked DevTools
+    /// shifted the viewport), decline the browser surface so Annotator falls back safely to AX.
+    public func matchesBrowserViewport(_ axWebArea: CGRect?, tolerance: CGFloat = 6) -> Bool {
+        guard info.surfaceKind == "browser", let axWebArea, Geometry.isUsable(axWebArea) else {
+            return true
+        }
+        return abs(frame.minX - axWebArea.minX) <= tolerance
+            && abs(frame.minY - axWebArea.minY) <= tolerance
+            && abs(frame.width - axWebArea.width) <= tolerance
+            && abs(frame.height - axWebArea.height) <= tolerance
+    }
+
     /// A v2 publisher must echo every identity field it advertised.
     func verifiedInfo(for hit: SurfaceHit) -> SurfaceInfo? {
         guard sessionId == nil || sessionId == hit.sessionId,

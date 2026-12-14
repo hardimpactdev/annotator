@@ -198,6 +198,10 @@ const rewrittenBg = readFileSync(join(rootDir, "src/extension/background.ts"), "
     .replaceAll(
         'from "../shared/sanitize"',
         `from ${JSON.stringify(join(rootDir, "src/shared/sanitize.ts"))}`,
+    )
+    .replaceAll(
+        'from "../shared/viewport"',
+        `from ${JSON.stringify(join(rootDir, "src/shared/viewport.ts"))}`,
     );
 writeFileSync(tmpBgPath, rewrittenBg, "utf8");
 

@@ -338,7 +338,11 @@ export class LoopbackHitTestServer {
                 sendNoContent(res);
             } else if (result.reason === "timeout") {
                 sendJson(res, 504, { error: "timeout" });
-            } else if (result.reason === "stale" || result.reason === "unauthorized") {
+            } else if (
+                result.reason === "stale" ||
+                result.reason === "ambiguous_viewport" ||
+                result.reason === "unauthorized"
+            ) {
                 sendJson(res, 409, { error: result.reason });
             } else {
                 sendNoContent(res);

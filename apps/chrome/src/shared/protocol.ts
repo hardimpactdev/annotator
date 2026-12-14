@@ -43,7 +43,13 @@ export type ChromeSurfaceHit = {
     surfaceKind: "browser";
 };
 
-export type HitFailureReason = "stale" | "miss" | "unauthorized" | "unsupported" | "error";
+export type HitFailureReason =
+    | "stale"
+    | "ambiguous_viewport"
+    | "miss"
+    | "unauthorized"
+    | "unsupported"
+    | "error";
 
 export type ExtensionToCompanionMessage =
     | {
@@ -111,6 +117,7 @@ export type ProbeInput =
           mode: "measure";
           expectedOrigin: string;
           zoom: number;
+          windowBounds?: Rect;
       }
     | {
           mode: "hit";
@@ -119,6 +126,7 @@ export type ProbeInput =
           zoom: number;
           localX: number;
           localY: number;
+          windowBounds?: Rect;
           expectedFrame?: Rect;
           documentGeneration: number;
       };
@@ -134,6 +142,8 @@ export type ProbeResult =
           windowBounds: Rect;
           innerWidth: number;
           innerHeight: number;
+          visualViewportScale: number;
+          chromeTop: number;
           zoom: number;
       }
     | {
@@ -144,5 +154,6 @@ export type ProbeResult =
     | {
           ok: false;
           reason: HitFailureReason;
+          detail?: string;
           viewportFrame?: Rect;
       };

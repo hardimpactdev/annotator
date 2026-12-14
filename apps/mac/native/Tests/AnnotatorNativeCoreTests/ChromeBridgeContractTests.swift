@@ -161,18 +161,59 @@ final class ChromeBridgeContractTests: XCTestCase {
         )
     }
 
-    /// Runs a live round-trip from Swift `SurfaceClient` -> real Node `apps/chrome/dist/companion/host.mjs`
-    /// over loopback HTTP + Native Messaging stdio whenever the built companion and Node are present.
+    func testBrowserViewportCrossCheckDeclinesLeftSidePanelAndBottomDockedDevTools() throws {
+        var browserEntry = SurfaceDescriptor(
+            id: "chrome-win-1-tab-1",
+            label: "Chrome",
+            windowId: 7001,
+            frame: SurfaceFrame(x: 100, y: 128, width: 1000, height: 700),
+            hitTestUrl: "http://127.0.0.1:49999/hit-test",
+            token: "synthetic-bearer"
+        )
+        browserEntry.sessionId = "s1"
+        browserEntry.generation = 1
+        browserEntry.surfaceKind = "browser"
+        let browser = try XCTUnwrap(browserEntry.validated)
+
+        // Exact or within-tolerance AXWebArea matches.
+        XCTAssertTrue(browser.matchesBrowserViewport(CGRect(x: 100, y: 128, width: 1000, height: 700)))
+        XCTAssertTrue(browser.matchesBrowserViewport(CGRect(x: 102, y: 129, width: 998, height: 699)))
+        XCTAssertTrue(browser.matchesBrowserViewport(nil))
+
+        // Left side panel shifted AXWebArea right by 320 pt -> decline browser surface to AX fallback.
+        XCTAssertFalse(browser.matchesBrowserViewport(CGRect(x: 420, y: 128, width: 680, height: 700)))
+
+        // Bottom-docked DevTools shrank AXWebArea height from 700 to 420 -> decline browser surface.
+        XCTAssertFalse(browser.matchesBrowserViewport(CGRect(x: 100, y: 128, width: 1000, height: 420)))
+
+        // Non-browser offscreen surfaces (e.g. CEF web-panel) are unaffected.
+        var panelEntry = browserEntry
+        panelEntry.surfaceKind = "web-panel"
+        let panel = try XCTUnwrap(panelEntry.validated)
+        XCTAssertTrue(panel.matchesBrowserViewport(CGRect(x: 420, y: 128, width: 680, height: 420)))
+    }
+
+    /// Runs a live round-trip from Swift `SurfaceClient` (using production 150 ms timeout budget)
+    /// to the real built Node `apps/chrome/dist/companion/host.mjs` over loopback HTTP + Native Messaging.
     func testLiveCompanionProcessRoundTripWithSwiftSurfaceClient() async throws {
+        let required = ProcessInfo.processInfo.environment["ANNOTATOR_REQUIRE_CHROME_COMPANION_TEST"] == "1"
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .appendingPathComponent("../../../../..")
             .standardizedFileURL
         let hostScript = repoRoot.appendingPathComponent("apps/chrome/dist/companion/host.mjs")
-        guard FileManager.default.fileExists(atPath: hostScript.path) else {
+        if !FileManager.default.fileExists(atPath: hostScript.path) {
+            if required {
+                XCTFail("ANNOTATOR_REQUIRE_CHROME_COMPANION_TEST=1 but missing \(hostScript.path)")
+                return
+            }
             throw XCTSkip("apps/chrome/dist/companion/host.mjs not built in this standalone Mac test job")
         }
         guard let nodeURL = Self.findNodeExecutable() else {
+            if required {
+                XCTFail("ANNOTATOR_REQUIRE_CHROME_COMPANION_TEST=1 but Node.js not found on PATH")
+                return
+            }
             throw XCTSkip("Node.js not found on PATH")
         }
 
@@ -206,7 +247,7 @@ final class ChromeBridgeContractTests: XCTestCase {
         XCTAssertEqual(ready["type"] as? String, "ready")
         XCTAssertNil(ready["token"], "Bearer token must never be sent to extension")
 
-        // Send active surface_update from simulated extension.
+        // Send active surface_update with realistic 88 pt top browser chrome inside 1000x788 window.
         try Self.writeNativeFrame([
             "type": "surface_update",
             "active": true,
@@ -230,58 +271,74 @@ final class ChromeBridgeContractTests: XCTestCase {
         XCTAssertEqual(ack["type"] as? String, "surface_ack")
         XCTAssertEqual(ack["active"] as? Bool, true)
 
-        // Spawn a background reader that replies to the companion's hit_test_request over Native Messaging.
+        // Responder handles 2 live hits (before reflow and after reflow) within the 150 ms production timeout.
         let responder = Task.detached {
-            let req = try Self.readNativeFrame(from: stdoutPipe.fileHandleForReading)
-            guard req["type"] as? String == "hit_test_request",
-                  let requestId = req["requestId"] as? String else { return }
-            try Self.writeNativeFrame([
-                "type": "hit_test_response",
-                "requestId": requestId,
-                "ok": true,
-                "hit": [
-                    "tag": "button",
-                    "selector": "#buy-plan",
-                    "id": "buy-plan",
-                    "text": "Buy Pro",
-                    "documentUrl": "https://user:pass@example.test/pricing?token=secret#frag",
-                    "webAnchor": [
-                        "version": 1,
-                        "pathname": "/pricing",
-                        "selector": "#buy-plan",
-                        "boundingBox": ["x": 40, "y": 50, "width": 200, "height": 40],
-                        "x": 9,
-                        "y": 80,
-                        "fx": 0.25,
-                        "fy": 0.75,
-                        "scrollX": 0,
-                        "scrollY": 0,
-                        "viewportWidth": 1000,
-                        "viewportHeight": 700,
-                        "isFixed": false,
+            for hitIndex in 0..<2 {
+                let req = try Self.readNativeFrame(from: stdoutPipe.fileHandleForReading)
+                guard req["type"] as? String == "hit_test_request",
+                      let requestId = req["requestId"] as? String else { return }
+                let boxX = hitIndex == 0 ? 40.0 : 220.0
+                let boxY = hitIndex == 0 ? 50.0 : 290.0
+                let boxW = hitIndex == 0 ? 200.0 : 320.0
+                let boxH = hitIndex == 0 ? 40.0 : 60.0
+                try Self.writeNativeFrame([
+                    "type": "hit_test_response",
+                    "requestId": requestId,
+                    "ok": true,
+                    "hit": [
                         "tag": "button",
+                        "selector": "#buy-plan",
+                        "id": "buy-plan",
+                        "text": "Buy Pro",
+                        "documentUrl": "https://user:pass@example.test/pricing?token=secret#frag",
+                        "webAnchor": [
+                            "version": 1,
+                            "pathname": "/pricing",
+                            "selector": "#buy-plan",
+                            "boundingBox": ["x": boxX, "y": boxY, "width": boxW, "height": boxH],
+                            "x": (boxX + 0.25 * boxW) / 10.0,
+                            "y": boxY + 0.75 * boxH,
+                            "fx": 0.25,
+                            "fy": 0.75,
+                            "scrollX": 0,
+                            "scrollY": 0,
+                            "viewportWidth": 1000,
+                            "viewportHeight": 700,
+                            "isFixed": false,
+                            "tag": "button",
+                        ],
+                        "frame": ["x": boxX, "y": boxY, "width": boxW, "height": boxH],
+                        "frameCoordinateSpace": "surface",
+                        "surfaceKind": "browser",
                     ],
-                    "frame": ["x": 40, "y": 50, "width": 200, "height": 40],
-                    "frameCoordinateSpace": "surface",
-                    "surfaceKind": "browser",
-                ],
-            ], to: stdinPipe.fileHandleForWriting)
+                ], to: stdinPipe.fileHandleForWriting)
+            }
         }
 
         let registry = SurfaceRegistry(directory: surfacesDir)
-        let client = SurfaceClient(registry: registry, timeout: 1.0)
+        // Production timeout budget (0.15 s = 150 ms).
+        let client = SurfaceClient(registry: registry, timeout: SurfaceClient.defaultTimeout)
         let app = AppInfo(name: "Google Chrome", bundleId: "com.google.Chrome", pid: fakeChromePid)
         let window = WindowInfo(title: "Pricing", id: 7001, frame: CGRect(x: 100, y: 40, width: 1000, height: 788))
-        let hitResult = await client.hitTest(at: CGPoint(x: 190, y: 208), app: app, window: window)
-        let target = try XCTUnwrap(hitResult)
-        try await responder.value
 
-        XCTAssertEqual(target.webUrl, "https://example.test/pricing")
-        XCTAssertEqual(target.dom?.selector, "#buy-plan")
-        XCTAssertEqual(target.webAnchor?.fx, 0.25)
-        XCTAssertEqual(target.webAnchor?.fy, 0.75)
-        XCTAssertEqual(target.surface?.surfaceKind, "browser")
-        XCTAssertEqual(target.frame, CGRect(x: 140, y: 178, width: 200, height: 40))
+        // Hit 1 (pre-reflow).
+        let hitResult1 = await client.hitTest(at: CGPoint(x: 190, y: 208), app: app, window: window)
+        let target1 = try XCTUnwrap(hitResult1)
+        XCTAssertEqual(target1.webUrl, "https://example.test/pricing")
+        XCTAssertEqual(target1.dom?.selector, "#buy-plan")
+        XCTAssertEqual(target1.webAnchor?.fx, 0.25)
+        XCTAssertEqual(target1.webAnchor?.fy, 0.75)
+        XCTAssertEqual(target1.surface?.surfaceKind, "browser")
+        XCTAssertEqual(target1.frame, CGRect(x: 140, y: 178, width: 200, height: 40))
+
+        // Hit 2 (post-reflow: moved + resized button, same fractional anchor).
+        let hitResult2 = await client.hitTest(at: CGPoint(x: 400, y: 463), app: app, window: window)
+        let target2 = try XCTUnwrap(hitResult2)
+        try await responder.value
+        XCTAssertEqual(target2.dom?.selector, "#buy-plan")
+        XCTAssertEqual(target2.webAnchor?.fx, 0.25)
+        XCTAssertEqual(target2.webAnchor?.fy, 0.75)
+        XCTAssertEqual(target2.frame, CGRect(x: 320, y: 418, width: 320, height: 60))
 
         // Close stdin -> companion deletes manifest -> subsequent lookup falls back cleanly to nil.
         try stdinPipe.fileHandleForWriting.close()

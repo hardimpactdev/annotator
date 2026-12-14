@@ -13,12 +13,99 @@ import {
     writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { NATIVE_HOST_NAME, SURFACE_ID_PREFIX } from "../shared/protocol";
 import { defaultSurfacesDirectory, type SurfaceManifestFile } from "./surface-manifest";
 
 const EXTENSION_ID_RE = /^[a-p]{32}$/;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+/**
+ * Maps version-specific Node executable paths (Homebrew Cellar, Vite+ js_runtime, Volta,
+ * nvm, asdf, mise) to their stable upgrade-resilient shim or symlink path when available.
+ */
+export function resolveStableNodePath(rawNodePath: string): string {
+    const resolved = resolve(rawNodePath);
+
+    // Vite+: <prefix>/.vite-plus/js_runtime/node/<ver>/bin/node -> <prefix>/.vite-plus/bin/node
+    const vitePlus = resolved.match(/^(.+\/\.vite-plus)\/js_runtime\/node\/[^/]+\/bin\/node$/);
+    if (vitePlus) {
+        const stable = join(vitePlus[1], "bin", "node");
+        if (existsSync(stable)) return stable;
+    }
+
+    // Homebrew Cellar: <prefix>/Cellar/node[@ver]/<ver>/bin/node -> <prefix>/bin/node
+    const cellar = resolved.match(/^(.+)\/Cellar\/node(?:@[^/]+)?\/[^/]+\/bin\/node$/);
+    if (cellar) {
+        const stable = join(cellar[1], "bin", "node");
+        if (existsSync(stable)) return stable;
+    }
+
+    // Volta: <prefix>/.volta/tools/image/node/<ver>/bin/node -> <prefix>/.volta/bin/node
+    const volta = resolved.match(/^(.+\/\.volta)\/tools\/image\/node\/[^/]+\/bin\/node$/);
+    if (volta) {
+        const stable = join(volta[1], "bin", "node");
+        if (existsSync(stable)) return stable;
+    }
+
+    // nvm: <prefix>/.nvm/versions/node/<ver>/bin/node -> <prefix>/.nvm/current/bin/node
+    const nvm = resolved.match(/^(.+\/\.nvm)\/versions\/node\/[^/]+\/bin\/node$/);
+    if (nvm) {
+        const stable = join(nvm[1], "current", "bin", "node");
+        if (existsSync(stable)) return stable;
+    }
+
+    // mise / asdf shims
+    const mise = resolved.match(/^(.+\/\.local\/share\/mise)\/installs\/node\/[^/]+\/bin\/node$/);
+    if (mise) {
+        const stable = join(mise[1], "shims", "node");
+        if (existsSync(stable)) return stable;
+    }
+    const asdf = resolved.match(/^(.+\/\.asdf)\/installs\/nodejs\/[^/]+\/bin\/node$/);
+    if (asdf) {
+        const stable = join(asdf[1], "shims", "node");
+        if (existsSync(stable)) return stable;
+    }
+
+    return resolved;
+}
+
+/**
+ * Returns an ordered, deduplicated list of absolute trusted Node.js executable paths.
+ * Never scans untrusted PATH entries or relative paths.
+ */
+export function buildTrustedNodeCandidates(options: {
+    nodePath?: string;
+    fallbackNodePaths?: string[];
+    home?: string;
+} = {}): string[] {
+    const home = options.home ?? homedir();
+    const rawPreferred = options.nodePath ?? process.execPath;
+    const preferredStable = resolveStableNodePath(rawPreferred);
+
+    const ordered = [
+        preferredStable,
+        ...(options.fallbackNodePaths ?? []).map((p) => resolveStableNodePath(p)),
+        join(home, ".vite-plus", "bin", "node"),
+        join(home, ".volta", "bin", "node"),
+        join(home, ".local", "share", "mise", "shims", "node"),
+        join(home, ".asdf", "shims", "node"),
+        "/opt/homebrew/bin/node",
+        "/usr/local/bin/node",
+        "/usr/bin/node",
+    ];
+
+    const seen = new Set<string>();
+    const result: string[] = [];
+    for (const candidate of ordered) {
+        if (!candidate || !isAbsolute(candidate) || CONTROL_CHAR_RE.test(candidate)) continue;
+        if (seen.has(candidate)) continue;
+        seen.add(candidate);
+        result.push(candidate);
+    }
+    return result;
+}
 
 /**
  * Matches Chromium's `crx_file::id_util::GenerateIdForPath` for unpacked extensions:
@@ -52,6 +139,9 @@ export function defaultChromeManifestDir(home = homedir()): string {
 }
 
 function shellQuote(value: string): string {
+    if (CONTROL_CHAR_RE.test(value)) {
+        throw new Error("Refusing to quote path containing control characters");
+    }
     return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
@@ -71,6 +161,7 @@ export type InstallOptions = {
     extensionPath?: string;
     extensionId?: string;
     nodePath?: string;
+    fallbackNodePaths?: string[];
     surfacesDir?: string;
 };
 
@@ -81,6 +172,7 @@ export type InstallResult = {
     extensionPath: string;
     extensionId: string;
     manifestPath: string;
+    nodeCandidates: string[];
 };
 
 export function installBridge(options: InstallOptions): InstallResult {
@@ -93,7 +185,13 @@ export function installBridge(options: InstallOptions): InstallResult {
 
     const installDir = resolve(options.installDir ?? defaultInstallDir());
     const manifestDir = resolve(options.manifestDir ?? defaultChromeManifestDir());
-    const nodePath = resolve(options.nodePath ?? process.execPath);
+    const nodeCandidates = buildTrustedNodeCandidates({
+        nodePath: options.nodePath,
+        fallbackNodePaths: options.fallbackNodePaths,
+    });
+    if (nodeCandidates.length === 0) {
+        throw new Error("No valid trusted Node.js runtime candidates found.");
+    }
 
     const companionDir = join(installDir, "companion");
     const binDir = join(installDir, "bin");
@@ -126,14 +224,43 @@ export function installBridge(options: InstallOptions): InstallResult {
     }
 
     const launcherPath = join(binDir, "annotator-chrome-host");
+    const quotedCandidates = nodeCandidates.map((c) => `  ${shellQuote(c)} \\`).join("\n");
     const launcherBody = [
         "#!/bin/sh",
         "# Annotator Chrome Native Messaging Host launcher.",
-        "# Uses exec so process.ppid remains Chrome's browser process.",
+        "# Resolves Node.js >=22 from explicit trusted upgrade-stable paths (never scanning PATH)",
+        "# and uses exec so process.ppid stays Chrome's browser process.",
+        "set -eu",
+        "",
+        `HOST_SCRIPT=${shellQuote(hostScriptPath)}`,
         ...(options.surfacesDir
             ? [`export ANNOTATOR_SURFACES_DIR=${shellQuote(resolve(options.surfacesDir))}`]
             : []),
-        `exec ${shellQuote(nodePath)} ${shellQuote(hostScriptPath)} "$@"`,
+        "",
+        "try_exec_node() {",
+        '  candidate="$1"',
+        '  [ -n "$candidate" ] || return 1',
+        '  [ -f "$candidate" ] || return 1',
+        '  [ -x "$candidate" ] || return 1',
+        '  major="$("$candidate" -p \'parseInt(process.versions.node, 10)\' 2>/dev/null || printf \'0\')"',
+        '  case "$major" in',
+        "    ''|*[!0-9]*) return 1 ;;",
+        "  esac",
+        '  if [ "$major" -ge 22 ]; then',
+        "    shift",
+        '    exec "$candidate" "$HOST_SCRIPT" "$@"',
+        "  fi",
+        "  return 1",
+        "}",
+        "",
+        "for candidate in \\",
+        quotedCandidates.replace(/\s*\\$/, ""),
+        "do",
+        '  try_exec_node "$candidate" "$@" || true',
+        "done",
+        "",
+        "printf '%s\\n' 'annotator-chrome-host: no trusted Node.js >=22 runtime found' >&2",
+        "exit 127",
         "",
     ].join("\n");
     writeAtomic(launcherPath, launcherBody, 0o755);
@@ -159,6 +286,7 @@ export function installBridge(options: InstallOptions): InstallResult {
         extensionPath: canonicalExtensionPath,
         extensionId,
         manifestPath,
+        nodeCandidates,
     };
 }
 

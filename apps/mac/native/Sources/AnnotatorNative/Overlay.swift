@@ -251,11 +251,12 @@ final class OverlayController {
             owner = await reader.window(at: point)
         }
         guard let (app, window) = owner else { return nil }
-        let surface = await surfaces.surface(
+        let candidateSurface = await surfaces.surface(
             at: point, pid: app.pid, window: window, windowIsMenu: frozenWindow?.menu ?? false,
             snapshot: stills.isEmpty ? nil : frozenSurfaces)
         let browserViewport = mappedTarget?.outerWebArea ?? mappedTarget?.webArea
-        if let surface, surface.matchesBrowserViewport(browserViewport) {
+        let surface = candidateSurface?.accepted(forBrowserViewport: browserViewport)
+        if let surface {
             if let hit = await surfaces.hitTest(
                 at: point, app: app, window: window, surface: surface,
                 axFallback: mappedTarget, allowCooldown: lookup == .hover)
@@ -285,8 +286,9 @@ final class OverlayController {
         } else {
             target = mappedTarget ?? Target(mode: .window, app: app, window: window, frame: window.frame)
         }
-        // A v1 miss still bounds the AX fallback to the advertised viewport.
-        if let surface { target.surface = surface.info }
+        // A v1 miss still bounds the AX fallback to the advertised viewport,
+        // while a rejected browser surface is dropped completely so AX webArea stays authoritative.
+        target = target.applyingFallbackSurface(surface)
         guard lookup == .click else { return target }
         let appKitPoint = Geometry.appKit(fromTopLeft: CGRect(origin: point, size: .zero), mainScreenHeight: NSScreen.mainHeight).origin
         let scale = NSScreen.screens.first { $0.frame.contains(appKitPoint) }?.backingScaleFactor ?? 2

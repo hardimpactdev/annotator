@@ -393,7 +393,7 @@ async function run() {
         context = await chromium.launchPersistentContext(userDataDir2, {
             executablePath,
             headless: false,
-            viewport: { width: 1000, height: 612 }, // 88 pt realistic macOS browser top chrome inside 1000x700 window!
+            viewport: null, // Managed explicitly via chrome.windows.update + CDP Emulation.setDeviceMetricsOverride so outer window bounds stay deterministic on both Linux and macOS.
             env: launchEnv,
             args: [
                 "--headless=new",
@@ -417,6 +417,52 @@ async function run() {
         assert.deepEqual(grantedCheck, { ok: true, bad: false });
 
         const allowedPage = context.pages()[0] ?? (await context.newPage());
+        const cdp = await context.newCDPSession(allowedPage);
+        const getFocusedWindowBounds = () =>
+            sw.evaluate(async () => {
+                const w = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
+                return { id: w.id, left: w.left, top: w.top, width: w.width, height: w.height };
+            });
+        const setOuterWindowSize = async (width, height) => {
+            await sw.evaluate(
+                async ({ width: w, height: h }) => {
+                    const win = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
+                    if (win?.id !== undefined) {
+                        await chrome.windows.update(win.id, { width: w, height: h });
+                    }
+                },
+                { width, height },
+            );
+            await waitFor(
+                async () => {
+                    const b = await getFocusedWindowBounds();
+                    return b.width === width && b.height === height ? b : null;
+                },
+                { label: `outer Chrome window resized to ${width}x${height}` },
+            );
+        };
+        const setViewportOnly = async (width, height) => {
+            // Uses CDP Emulation directly so Linux --headless=new does NOT resize the real outer Chrome window.
+            await cdp.send("Emulation.setDeviceMetricsOverride", {
+                width,
+                height,
+                deviceScaleFactor: 1,
+                mobile: false,
+            });
+            await waitFor(
+                async () => {
+                    const dims = await allowedPage.evaluate(() => ({
+                        w: window.innerWidth,
+                        h: window.innerHeight,
+                    }));
+                    return dims.w === width && dims.h === height ? dims : null;
+                },
+                { label: `viewport override ${width}x${height}` },
+            );
+        };
+
+        await setOuterWindowSize(1000, 700);
+        await setViewportOnly(1000, 612); // 88 pt realistic top browser chrome inside fixed 1000x700 window.
         await allowedPage.goto(
             `${allowedServer.origin}/pricing?token=supersecret&code=oauth123&page=2#private-hash`,
             { waitUntil: "networkidle" },
@@ -459,19 +505,13 @@ async function run() {
         assert.match(surface.hitTestUrl, /^http:\/\/127\.0\.0\.1:\d+\/hit-test$/);
 
         // Verify realistic 88 pt top browser chrome geometry and screen -> local coordinate mapping.
-        const winGeometry = await sw.evaluate(async () => {
-            const w = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
-            return { left: w.left, top: w.top, width: w.width, height: w.height };
-        });
+        const winGeometry = await getFocusedWindowBounds();
+        assert.equal(winGeometry.width, 1000);
+        assert.equal(winGeometry.height, 700);
         assert.equal(surface.frame.x, winGeometry.left);
         assert.equal(surface.frame.width, 1000);
         assert.equal(surface.frame.height, 612);
-        const expectedChromeTop = winGeometry.height - 612;
-        assert.ok(
-            expectedChromeTop >= 0 && expectedChromeTop <= 152,
-            `Unexpected top chrome inset: ${expectedChromeTop}`,
-        );
-        assert.equal(surface.frame.y, winGeometry.top + expectedChromeTop);
+        assert.equal(surface.frame.y, winGeometry.top + 88);
 
         const postHit = async (localX, localY, overrideSurface = surface) => {
             const url = new URL(overrideSurface.hitTestUrl);
@@ -635,13 +675,8 @@ async function run() {
         // Phase 7: Reflow proof — real window resize + DOM layout mutation + scroll,
         // verified by BOTH resolveWebAnchor replay AND a REAL SECOND BRIDGE HIT after reflow!
         const genBeforeReflowResize = afterZoomReset.data.surfaces[0].generation;
-        await sw.evaluate(async () => {
-            const w = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
-            if (w?.id !== undefined) {
-                await chrome.windows.update(w.id, { width: 820, height: 640 });
-            }
-        });
-        await allowedPage.setViewportSize({ width: 820, height: 552 }); // 88 pt realistic top browser chrome
+        await setOuterWindowSize(820, 640);
+        await setViewportOnly(820, 552); // 88 pt realistic top browser chrome inside fixed 820x640 window.
         const reflowSurfaceManifest = await waitFor(
             () => {
                 const m = readChromeSurfaceManifest(surfacesDir);
@@ -722,11 +757,15 @@ async function run() {
         assert.ok(Math.abs(secondHit.frame.y - reflowResult.liveRect.y) < 0.5);
 
         // Phase 7b: Ambiguous viewport opened AFTER publication (left side panel & bottom-docked DevTools)
-        // must reject hits immediately (409), clear manifest to AX fallback, and recover when closed!
+        // with strictly fixed outer window bounds (820x640) must reject hits immediately (409 ambiguous_viewport),
+        // clear manifest to AX fallback, and recover automatically when closed!
         const activeBeforeDock = reflowSurface;
 
-        // 1) Simulate a 300 pt left side panel opened AFTER publication (outer window stays 820x640).
-        await allowedPage.setViewportSize({ width: 520, height: 552 });
+        // 1) Simulate a 300 pt left side panel opened AFTER publication while outer window stays fixed at 820x640.
+        await setViewportOnly(520, 552);
+        const boundsDuringSidePanel = await getFocusedWindowBounds();
+        assert.equal(boundsDuringSidePanel.width, 820, "Outer window width must remain fixed");
+        assert.equal(boundsDuringSidePanel.height, 640, "Outer window height must remain fixed");
         const sidePanelHitRes = await postHit(
             reflowResult.resolvedX,
             reflowResult.resolvedY,
@@ -735,14 +774,19 @@ async function run() {
         assert.equal(
             sidePanelHitRes.status,
             409,
-            "Hit after left side panel opened must be rejected as 409",
+            `Hit after left side panel opened must be rejected as 409, got ${sidePanelHitRes.status}: ${sidePanelHitRes.body}`,
+        );
+        assert.equal(
+            JSON.parse(sidePanelHitRes.body).error,
+            "ambiguous_viewport",
+            "Left side panel hit must fail specifically with ambiguous_viewport",
         );
         await waitFor(() => readChromeSurfaceManifest(surfacesDir) === null, {
             label: "manifest cleared when left side panel makes viewport ambiguous",
         });
 
         // Recover when side panel closes (no outer window resize!).
-        await allowedPage.setViewportSize({ width: 820, height: 552 });
+        await setViewportOnly(820, 552);
         const afterSidePanelRecovery = await waitFor(
             () => {
                 const m = readChromeSurfaceManifest(surfacesDir);
@@ -759,8 +803,11 @@ async function run() {
         assert.equal(sideRecoverHit.status, 200);
         assert.equal(JSON.parse(sideRecoverHit.body).selector, "#buy-plan");
 
-        // 2) Simulate bottom-docked DevTools opened AFTER publication (outer window stays 820x640, verticalInset = 300 > 152).
-        await allowedPage.setViewportSize({ width: 820, height: 340 });
+        // 2) Simulate bottom-docked DevTools opened AFTER publication while outer window stays fixed at 820x640 (verticalInset = 300 > 152).
+        await setViewportOnly(820, 340);
+        const boundsDuringBottomDock = await getFocusedWindowBounds();
+        assert.equal(boundsDuringBottomDock.width, 820, "Outer window width must remain fixed");
+        assert.equal(boundsDuringBottomDock.height, 640, "Outer window height must remain fixed");
         const bottomDockHitRes = await postHit(
             reflowResult.resolvedX,
             reflowResult.resolvedY,
@@ -769,14 +816,19 @@ async function run() {
         assert.equal(
             bottomDockHitRes.status,
             409,
-            "Hit after bottom-docked DevTools opened must be rejected as 409",
+            `Hit after bottom-docked DevTools opened must be rejected as 409, got ${bottomDockHitRes.status}: ${bottomDockHitRes.body}`,
+        );
+        assert.equal(
+            JSON.parse(bottomDockHitRes.body).error,
+            "ambiguous_viewport",
+            "Bottom-docked DevTools hit must fail specifically with ambiguous_viewport",
         );
         await waitFor(() => readChromeSurfaceManifest(surfacesDir) === null, {
             label: "manifest cleared when bottom-docked DevTools makes viewport ambiguous",
         });
 
         // Recover when bottom-docked DevTools closes!
-        await allowedPage.setViewportSize({ width: 820, height: 552 });
+        await setViewportOnly(820, 552);
         const afterBottomRecovery = await waitFor(
             () => {
                 const m = readChromeSurfaceManifest(surfacesDir);
@@ -795,14 +847,9 @@ async function run() {
         assert.equal(bottomRecoverHit.status, 200);
         assert.equal(JSON.parse(bottomRecoverHit.body).selector, "#buy-plan");
 
-        // Restore window & viewport to context default (1000x700 / 1000x612) before opening additional tabs.
-        await sw.evaluate(async () => {
-            const w = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
-            if (w?.id !== undefined) {
-                await chrome.windows.update(w.id, { width: 1000, height: 700 });
-            }
-        });
-        await allowedPage.setViewportSize({ width: 1000, height: 612 });
+        // Restore window & viewport to default (1000x700 / 1000x612) before opening additional tabs.
+        await setOuterWindowSize(1000, 700);
+        await setViewportOnly(1000, 612);
         const afterRestoreDefault = await waitFor(
             () => {
                 const m = readChromeSurfaceManifest(surfacesDir);

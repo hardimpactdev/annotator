@@ -193,6 +193,86 @@ final class ChromeBridgeContractTests: XCTestCase {
         XCTAssertTrue(panel.matchesBrowserViewport(CGRect(x: 420, y: 128, width: 680, height: 420)))
     }
 
+    func testRejectedBrowserSurfaceIsDroppedFromAXFallbackWithoutCorruptingCoordinatesOrMetadata() throws {
+        // Stale browser surface still advertises 1000x700 while real AXWebArea shrank to 1000x420 (bottom-docked DevTools).
+        var staleBrowserEntry = SurfaceDescriptor(
+            id: "chrome-win-1-tab-1",
+            label: "Chrome",
+            windowId: 7001,
+            frame: SurfaceFrame(x: 100, y: 128, width: 1000, height: 700),
+            hitTestUrl: "http://127.0.0.1:49999/hit-test",
+            token: "synthetic-bearer"
+        )
+        staleBrowserEntry.sessionId = "s1"
+        staleBrowserEntry.generation = 1
+        staleBrowserEntry.surfaceKind = "browser"
+        let staleBrowser = try XCTUnwrap(staleBrowserEntry.validated)
+
+        let realAxWebArea = CGRect(x: 100, y: 128, width: 1000, height: 420)
+        let axElementFrame = CGRect(x: 200, y: 233, width: 200, height: 42) // y=105..147 inside 420pt viewport
+        let axTarget = Target(
+            mode: .element,
+            app: chromeApp,
+            window: chromeWindow,
+            frame: axElementFrame,
+            element: AXElementInfo(role: "AXButton", title: "Buy Pro"),
+            path: [AXElementInfo(role: "AXWindow", title: "Pricing"), AXElementInfo(role: "AXButton", title: "Buy Pro")],
+            webUrl: "https://example.test/pricing",
+            webArea: realAxWebArea,
+            outerWebArea: realAxWebArea,
+            clickPoint: CGPoint(x: 250, y: 254)
+        )
+
+        // Both accepted(forBrowserViewport:) and applyingFallbackSurface(_:) drop the rejected browser surface completely.
+        XCTAssertNil(staleBrowser.accepted(forBrowserViewport: realAxWebArea))
+        let fallbackElement = axTarget.applyingFallbackSurface(staleBrowser)
+        XCTAssertNil(fallbackElement.surface, "Rejected browser surface must never attach to AX fallback")
+
+        let elementRecord = Annotation(
+            comment: "AX fallback button",
+            target: fallbackElement,
+            screenSize: CGSize(width: 2880, height: 1800),
+            screenshot: nil
+        )
+        XCTAssertNil(elementRecord.native.surface, "Rejected native.surface must not leak into stored annotation")
+        let elementAnchor = try XCTUnwrap(elementRecord.webAnchor)
+        XCTAssertEqual(elementAnchor.viewportHeight, 420, accuracy: 0.001)
+        XCTAssertEqual(elementAnchor.viewportWidth, 1000, accuracy: 0.001)
+        XCTAssertEqual(elementAnchor.boundingBox.y, 105, accuracy: 0.001)
+        XCTAssertEqual(elementAnchor.y, 126, accuracy: 0.001)
+
+        // Region drag fallback also normalizes ry/rh against realAxWebArea (420pt), NOT stale 700pt surface.
+        let dragRect = CGRect(x: 200, y: 233, width: 200, height: 84) // top=105/420=0.25, height=84/420=0.20
+        let regionTarget = fallbackElement.region(dragRect)
+        let regionRecord = Annotation(
+            comment: "AX fallback region",
+            target: regionTarget,
+            screenSize: CGSize(width: 2880, height: 1800),
+            screenshot: nil
+        )
+        XCTAssertNil(regionRecord.native.surface)
+        let regionAnchor = try XCTUnwrap(regionRecord.webAnchor)
+        XCTAssertEqual(regionAnchor.viewportHeight, 420, accuracy: 0.001)
+        let region = try XCTUnwrap(regionAnchor.region)
+        XCTAssertEqual(region.rx, 0.10, accuracy: 0.0001)
+        XCTAssertEqual(region.ry, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(region.rw, 0.20, accuracy: 0.0001)
+        XCTAssertEqual(region.rh, 0.20, accuracy: 0.0001)
+
+        // Valid non-browser v1 offscreen surface (no surfaceKind / web-panel) still attaches on fallback as before.
+        let nonBrowserEntry = SurfaceDescriptor(
+            id: "cef-panel-1",
+            label: "API Panel",
+            windowId: 7001,
+            frame: SurfaceFrame(x: 100, y: 128, width: 1000, height: 700),
+            hitTestUrl: "http://127.0.0.1:49999/hit-test",
+            token: "synthetic-bearer"
+        )
+        let nonBrowser = try XCTUnwrap(nonBrowserEntry.validated)
+        let preserved = axTarget.applyingFallbackSurface(nonBrowser)
+        XCTAssertEqual(preserved.surface?.id, "cef-panel-1")
+    }
+
     /// Runs a live round-trip from Swift `SurfaceClient` (using production 150 ms timeout budget)
     /// to the real built Node `apps/chrome/dist/companion/host.mjs` over loopback HTTP + Native Messaging.
     func testLiveCompanionProcessRoundTripWithSwiftSurfaceClient() async throws {

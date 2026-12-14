@@ -501,6 +501,7 @@ async function handleHitTestRequest(
         return;
     }
     if (!result.ok) {
+        replyError(result.reason);
         if (result.reason === "ambiguous_viewport") {
             clearActiveSurface("ambiguous_viewport");
             scheduleViewportRecovery();
@@ -508,7 +509,6 @@ async function handleHitTestRequest(
             clearActiveSurface("probe-stale", true);
             void syncActiveSurface("probe-stale", true);
         }
-        replyError(result.reason);
         return;
     }
     if (result.kind !== "hit") {

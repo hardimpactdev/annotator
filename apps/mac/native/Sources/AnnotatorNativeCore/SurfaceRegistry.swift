@@ -108,6 +108,12 @@ public struct ValidatedSurface: Sendable, Equatable {
             && abs(frame.height - axWebArea.height) <= tolerance
     }
 
+    /// Returns `self` when valid for `axWebArea`, or `nil` when a `"browser"` surface disagrees
+    /// with Accessibility's exact outer `AXWebArea`. Non-browser surfaces stay unchanged.
+    public func accepted(forBrowserViewport axWebArea: CGRect?, tolerance: CGFloat = 6) -> ValidatedSurface? {
+        matchesBrowserViewport(axWebArea, tolerance: tolerance) ? self : nil
+    }
+
     /// A v2 publisher must echo every identity field it advertised.
     func verifiedInfo(for hit: SurfaceHit) -> SurfaceInfo? {
         guard sessionId == nil || sessionId == hit.sessionId,

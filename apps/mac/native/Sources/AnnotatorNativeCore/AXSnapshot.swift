@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 
 /// The accessibility attributes of one element, read once by `AXReader`.
 public struct AXElementInfo: Sendable, Equatable {
@@ -110,13 +111,36 @@ public struct SurfaceInfo: Sendable, Equatable {
     /// Global top-left screen points.
     public var frame: CGRect
 
-    public init(id: String, label: String? = nil, frame: CGRect) {
+    public var surfaceKind: String?
+    public var panelId: String?
+    public var environmentId: String?
+    public var threadId: String?
+    public var isPreviewRoute: Bool?
+    public var documentGeneration: Int?
+
+    public init(
+        id: String, label: String? = nil, frame: CGRect,
+        surfaceKind: String? = nil, panelId: String? = nil, environmentId: String? = nil,
+        threadId: String? = nil, isPreviewRoute: Bool? = nil, documentGeneration: Int? = nil
+    ) {
         self.id = id
         self.label = label.flatMap {
             let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : AXElementInfo.truncate(trimmed, to: 80)
         }
         self.frame = frame
+        self.surfaceKind = surfaceKind.flatMap { ["browser", "web-panel", "workspace"].contains($0) ? $0 : nil }
+        self.panelId = Self.identifier(panelId)
+        self.environmentId = Self.identifier(environmentId)
+        self.threadId = Self.identifier(threadId)
+        self.isPreviewRoute = isPreviewRoute
+        self.documentGeneration = documentGeneration.flatMap { $0 >= 0 ? $0 : nil }
+    }
+
+    private static func identifier(_ value: String?) -> String? {
+        guard let id = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+            id.wholeMatch(of: /[a-zA-Z0-9._:-]{1,200}/) != nil else { return nil }
+        return id
     }
 }
 
@@ -136,8 +160,10 @@ public struct Target: Sendable, Equatable {
     public var path: [AXElementInfo]
     /// `AXURL` of the enclosing web area, or the URL reported by an offscreen surface.
     public var webUrl: String?
-    /// The enclosing web area on screen, in global top-left points: the page's viewport.
+    /// The innermost viewport, used for element hit testing.
     public var webArea: CGRect?
+    /// A drag can span sibling frames within the outer page.
+    public var outerWebArea: CGRect?
     /// The DOM element, from Chrome DevTools or an offscreen surface hit-test endpoint.
     public var dom: DOMInfo?
     /// The offscreen webview surface that answered the hit test, when any.
@@ -146,7 +172,7 @@ public struct Target: Sendable, Equatable {
     public init(
         mode: AnnotationMode, app: AppInfo, window: WindowInfo, frame: CGRect,
         element: AXElementInfo? = nil, path: [AXElementInfo] = [], webUrl: String? = nil,
-        webArea: CGRect? = nil, dom: DOMInfo? = nil, surface: SurfaceInfo? = nil
+        webArea: CGRect? = nil, outerWebArea: CGRect? = nil, dom: DOMInfo? = nil, surface: SurfaceInfo? = nil
     ) {
         self.mode = mode
         self.app = app
@@ -156,8 +182,15 @@ public struct Target: Sendable, Equatable {
         self.path = path
         self.webUrl = webUrl
         self.webArea = webArea
+        self.outerWebArea = outerWebArea
         self.dom = dom
         self.surface = surface
+    }
+
+    /// Keep the drag, its owner and the viewport, without attaching the element under the midpoint.
+    public func region(_ rect: CGRect) -> Target {
+        Target(mode: .region, app: app, window: window, frame: rect,
+            webUrl: URLSanitizer.sanitize(webUrl), webArea: outerWebArea ?? webArea, surface: surface)
     }
 
     public var pathLabels: [String] { path.map(\.label) }

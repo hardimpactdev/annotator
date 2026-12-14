@@ -20,10 +20,14 @@ public enum Geometry {
         topLeft(fromAppKit: rect, mainScreenHeight: mainScreenHeight)
     }
 
-    /// The capture rectangle: `rect` plus `margin` on each side, clipped to the display.
-    /// Both rectangles are in global top-left points. The result is relative to the display.
-    public static func captureRect(for rect: CGRect, margin: CGFloat, display: CGRect) -> CGRect? {
-        let clipped = rect.insetBy(dx: -margin, dy: -margin).intersection(display)
+    /// Constrain the selection and its margin to the authorized bounds and display.
+    /// Inputs are global top-left points. The result is relative to the display.
+    public static func captureRect(
+        for rect: CGRect, margin: CGFloat, display: CGRect, within bounds: CGRect
+    ) -> CGRect? {
+        let allowed = bounds.intersection(display)
+        guard !rect.intersection(allowed).isEmpty else { return nil }
+        let clipped = rect.insetBy(dx: -margin, dy: -margin).intersection(allowed)
         guard !clipped.isNull, clipped.width >= 1, clipped.height >= 1 else { return nil }
         return clipped.offsetBy(dx: -display.minX, dy: -display.minY)
     }
@@ -37,5 +41,20 @@ public enum Geometry {
     public static func isUsable(_ rect: CGRect?) -> Bool {
         guard let rect, !rect.isNull, !rect.isInfinite else { return false }
         return rect.width >= 2 && rect.height >= 2
+    }
+}
+
+extension Target {
+    /// The window and any narrower web viewport must all authorize the crop.
+    public var captureBounds: CGRect {
+        var bounds = window.frame
+        if let surface { bounds = bounds.intersection(surface.frame) }
+        if let webArea { bounds = bounds.intersection(webArea) }
+        return bounds
+    }
+
+    /// Display-relative points. Only elements get extra context around the selection.
+    public func captureRect(on display: CGRect) -> CGRect? {
+        Geometry.captureRect(for: frame, margin: mode == .element ? 24 : 0, display: display, within: captureBounds)
     }
 }

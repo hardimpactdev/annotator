@@ -31,6 +31,14 @@ public struct SurfaceDescriptor: Codable, Sendable, Equatable {
     public var frame: SurfaceFrame
     public var hitTestUrl: String
     public var token: String
+    public var sessionId: String?
+    public var generation: Int?
+    public var surfaceKind: String?
+    public var panelId: String?
+    public var environmentId: String?
+    public var threadId: String?
+    public var isPreviewRoute: Bool?
+    public var zIndex: Int?
 
     public init(
         id: String,
@@ -53,33 +61,53 @@ public struct SurfaceDescriptor: Codable, Sendable, Equatable {
         let trimmedId = id.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedId.isEmpty, !trimmedToken.isEmpty,
+            sessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != true,
+            (generation ?? 0) >= 0,
             let rect = frame.cgRect,
             let url = ServiceURL.loopbackHTTP(hitTestUrl)
         else { return nil }
-        let cleanLabel = label?.trimmingCharacters(in: .whitespacesAndNewlines)
         return ValidatedSurface(
-            id: AXElementInfo.truncate(trimmedId, to: 120),
-            label: cleanLabel.flatMap { $0.isEmpty ? nil : AXElementInfo.truncate($0, to: 80) },
             windowId: windowId,
-            frame: rect,
             hitTestURL: url,
-            token: trimmedToken
+            token: trimmedToken,
+            sessionId: sessionId,
+            generation: generation,
+            zIndex: zIndex ?? 0,
+            info: SurfaceInfo(
+                id: AXElementInfo.truncate(trimmedId, to: 120), label: label, frame: rect,
+                surfaceKind: surfaceKind, panelId: panelId, environmentId: environmentId,
+                threadId: threadId, isPreviewRoute: isPreviewRoute)
         )
     }
 }
 
 /// A validated entry from a process surface manifest.
 public struct ValidatedSurface: Sendable, Equatable {
-    public var id: String
-    public var label: String?
     public var windowId: UInt32?
-    /// Global top-left screen points.
-    public var frame: CGRect
     public var hitTestURL: URL
     public var token: String
+    public var sessionId: String?
+    public var generation: Int?
+    public var zIndex: Int
+    public var info: SurfaceInfo
 
-    public var info: SurfaceInfo {
-        SurfaceInfo(id: id, label: label, frame: frame)
+    public var id: String { info.id }
+    public var label: String? { info.label }
+    public var frame: CGRect { info.frame }
+
+    /// A v2 publisher must echo every identity field it advertised.
+    func verifiedInfo(for hit: SurfaceHit) -> SurfaceInfo? {
+        guard sessionId == nil || sessionId == hit.sessionId,
+            generation == nil || generation == hit.generation
+        else { return nil }
+        return SurfaceInfo(
+            id: id, label: label, frame: frame,
+            surfaceKind: hit.surfaceKind ?? info.surfaceKind,
+            panelId: hit.panelId ?? info.panelId,
+            environmentId: hit.environmentId ?? info.environmentId,
+            threadId: hit.threadId ?? info.threadId,
+            isPreviewRoute: hit.isPreviewRoute ?? info.isPreviewRoute,
+            documentGeneration: hit.documentGeneration)
     }
 }
 
@@ -131,6 +159,15 @@ public struct SurfaceHit: Codable, Sendable, Equatable {
     public var file: String?
     public var line: Int?
     public var url: String?
+    public var sessionId: String?
+    public var generation: Int?
+    public var surfaceKind: String?
+    public var panelId: String?
+    public var environmentId: String?
+    public var threadId: String?
+    public var isPreviewRoute: Bool?
+    public var documentGeneration: Int?
+    public var documentUrl: String?
     public var frame: SurfaceFrame
     /// `"screen"` (default, global top-left points) or `"surface"` (relative to the surface origin).
     public var frameCoordinateSpace: String?
@@ -184,9 +221,7 @@ public struct SurfaceHit: Codable, Sendable, Equatable {
     }
 
     public var cleanURL: String? {
-        guard let url else { return nil }
-        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : AXElementInfo.truncate(trimmed, to: 1000)
+        URLSanitizer.sanitize(documentUrl ?? url)
     }
 
     /// Converts this hit into `DOMInfo` matching `@nckrtl/annotator` fields.
@@ -382,12 +417,18 @@ public final class SurfaceRegistry: @unchecked Sendable {
     }
 
     /// The matching surface covering `point` for a window owned by `pid`, if any.
-    /// Smallest area wins when surfaces overlap; later entries break ties.
     /// For menu/flyout windows, a surface without a matching `windowId` only matches when it lies inside the menu frame.
     public func surface(
         at point: CGPoint, pid: Int32, windowId: UInt32? = nil, windowFrame: CGRect? = nil, windowIsMenu: Bool = false
     ) -> ValidatedSurface? {
-        let candidates = surfaces(for: pid).enumerated().filter { _, surface in
+        Self.match(in: surfaces(for: pid), at: point, windowId: windowId, windowFrame: windowFrame, windowIsMenu: windowIsMenu)
+    }
+
+    /// Match against the manifest as it was when the screen froze.
+    static func match(
+        in surfaces: [ValidatedSurface], at point: CGPoint, windowId: UInt32?, windowFrame: CGRect?, windowIsMenu: Bool
+    ) -> ValidatedSurface? {
+        let candidates = surfaces.enumerated().filter { _, surface in
             guard surface.frame.contains(point) else { return false }
             if let expectedWindow = surface.windowId, let windowId, expectedWindow != windowId {
                 return false
@@ -398,6 +439,7 @@ public final class SurfaceRegistry: @unchecked Sendable {
             return true
         }
         return candidates.min { lhs, rhs in
+            if lhs.element.zIndex != rhs.element.zIndex { return lhs.element.zIndex > rhs.element.zIndex }
             let a = lhs.element.frame.width * lhs.element.frame.height
             let b = rhs.element.frame.width * rhs.element.frame.height
             return a != b ? a < b : lhs.offset > rhs.offset
@@ -457,6 +499,20 @@ public actor SurfaceClient {
         self.session = URLSession(configuration: configuration, delegate: RefuseRedirects(), delegateQueue: nil)
     }
 
+    public func snapshot(for windows: [FrozenWindow]) -> [Int32: [ValidatedSurface]] {
+        let pids = Set(windows.compactMap { $0.app?.pid })
+        return Dictionary(uniqueKeysWithValues: pids.map { ($0, registry.surfaces(for: $0)) })
+    }
+
+    public func surface(
+        at point: CGPoint, pid: Int32, window: WindowInfo, windowIsMenu: Bool,
+        snapshot: [Int32: [ValidatedSurface]]?
+    ) -> ValidatedSurface? {
+        let candidates = snapshot.map { $0[pid] ?? [] } ?? registry.surfaces(for: pid)
+        return SurfaceRegistry.match(in: candidates, at: point, windowId: window.id,
+            windowFrame: window.frame, windowIsMenu: windowIsMenu)
+    }
+
     /// Queries the matching offscreen webview surface for `(app.pid, window, point)` and returns
     /// an enriched `Target` preserving parent app, window, surface, and optional AX context.
     /// Returns `nil` when no surface covers `point` or the endpoint fails/times out.
@@ -468,10 +524,20 @@ public actor SurfaceClient {
         axFallback: Target? = nil,
         allowCooldown: Bool = false
     ) async -> Target? {
-        guard let surface = registry.surface(
-            at: point, pid: app.pid, windowId: window.id, windowFrame: window.frame, windowIsMenu: windowIsMenu
+        guard let surface = surface(
+            at: point, pid: app.pid, window: window, windowIsMenu: windowIsMenu, snapshot: nil
         ) else { return nil }
 
+        return await hitTest(at: point, app: app, window: window, surface: surface,
+            axFallback: axFallback, allowCooldown: allowCooldown)
+    }
+
+    public func hitTest(
+        at point: CGPoint, app: AppInfo, window: WindowInfo, surface: ValidatedSurface,
+        axFallback: Target? = nil, allowCooldown: Bool = false
+    ) async -> Target? {
+        // A frozen endpoint may have been retired or its port reused. Do not send its bearer again.
+        guard registry.surfaces(for: app.pid).contains(surface) else { return nil }
         let key = "\(app.pid):\(surface.id)"
         let stamp = registry.manifestStamp(for: app.pid)
         if allowCooldown, cooldown > 0, let failure = recentFailures[key],
@@ -481,7 +547,9 @@ public actor SurfaceClient {
             return nil
         }
 
-        guard let hit = await requestHit(surface: surface, point: point) else {
+        guard let hit = await requestHit(surface: surface, point: point),
+            let info = surface.verifiedInfo(for: hit)
+        else {
             recentFailures[key] = FailureRecord(failedAt: Date(), stamp: stamp)
             return nil
         }
@@ -504,7 +572,7 @@ public actor SurfaceClient {
             webUrl: hit.cleanURL,
             webArea: surface.frame,
             dom: dom,
-            surface: surface.info
+            surface: info
         )
     }
 

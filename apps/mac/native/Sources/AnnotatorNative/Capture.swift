@@ -17,36 +17,35 @@ enum CaptureError: Error, CustomStringConvertible {
 }
 
 enum Capture {
-    static let margin: CGFloat = 24
-
     struct Result {
         var dataURL: String
         /// The display size in pixels, for `screenSize`.
         var screenSize: CGSize
     }
 
-    /// Captures `rect` (global top-left points) plus a margin, from the display that holds its center.
+    /// Capture only the authorized part of the display that holds the selection's center.
     /// The helper's windows are excluded, so the overlay is not in the image.
-    static func capture(_ rect: CGRect) async throws -> Result {
+    static func capture(_ target: Target) async throws -> Result {
         let content: SCShareableContent
         do {
             content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         } catch {
             throw CaptureError.failed("Screen Recording is not available: \(error.localizedDescription)")
         }
+        let rect = target.frame
         let center = CGPoint(x: rect.midX, y: rect.midY)
         guard let display = content.displays.first(where: { CGDisplayBounds($0.displayID).contains(center) })
         else { throw CaptureError.noDisplay }
         let bounds = CGDisplayBounds(display.displayID)
-        guard let source = Geometry.captureRect(for: rect, margin: margin, display: bounds)
-        else { throw CaptureError.outsideDisplay }
-
         let filter = SCContentFilter(
             display: display, excludingApplications: content.applications.filter { ourPids.contains($0.processID) },
             exceptingWindows: [])
+        let scale = CGFloat(filter.pointPixelScale)
+        guard let source = target.captureRect(on: bounds),
+            let pixels = Geometry.pixelRect(of: source, scale: scale, imageSize: Geometry.pixelSize(of: bounds, scale: scale))
+        else { throw CaptureError.outsideDisplay }
         let configuration = SCStreamConfiguration()
-        configuration.sourceRect = source
-        let pixels = Geometry.pixelSize(of: source, scale: CGFloat(filter.pointPixelScale))
+        configuration.sourceRect = pixels.applying(CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
         configuration.width = Int(pixels.width)
         configuration.height = Int(pixels.height)
         configuration.showsCursor = false
@@ -103,12 +102,13 @@ enum Capture {
         return stills
     }
 
-    /// `rect` plus a margin, cut from the still of the display that holds its center.
-    static func crop(_ rect: CGRect, from stills: [Still]) throws -> Result {
+    /// Use the same bounds for frozen and live captures.
+    static func crop(_ target: Target, from stills: [Still]) throws -> Result {
+        let rect = target.frame
         let center = CGPoint(x: rect.midX, y: rect.midY)
         guard let still = stills.first(where: { $0.bounds.contains(center) }) else { throw CaptureError.noDisplay }
         let scale = CGFloat(still.image.width) / still.bounds.width
-        guard let source = Geometry.captureRect(for: rect, margin: margin, display: still.bounds),
+        guard let source = target.captureRect(on: still.bounds),
             let pixels = Geometry.pixelRect(
                 of: source, scale: scale, imageSize: CGSize(width: still.image.width, height: still.image.height)),
             let image = still.image.cropping(to: pixels)

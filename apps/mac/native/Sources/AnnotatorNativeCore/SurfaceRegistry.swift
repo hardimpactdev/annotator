@@ -684,6 +684,45 @@ public actor SurfaceClient {
         return Dictionary(uniqueKeysWithValues: pids.map { ($0, registry.surfaces(for: $0)) })
     }
 
+    /// Selects the single activation window hint for `pid` from front-to-back `windows`.
+    /// Requires a positively AX-focused window (`focused == true`). Skips only small unfocused
+    /// transient auxiliary child windows (such as Chrome's link-hover status bubble, tab hover card,
+    /// or download bubble) attached to that focused window; never falls through past an equal-bounds,
+    /// large, or unrelated window to a hidden regular window.
+    public static func activationHint(for pid: Int32, in windows: [FrozenWindow]) -> SurfaceWindowHint? {
+        guard pid > 0 else { return nil }
+        let owned = windows.filter { $0.app?.pid == pid && !$0.menu && Geometry.isUsable($0.frame) }
+        guard let focusedIndex = owned.firstIndex(where: \.focused) else { return nil }
+        let focusedWindow = owned[focusedIndex]
+        for preceding in owned[..<focusedIndex] {
+            guard isTransientAuxiliaryWindow(preceding.frame, of: focusedWindow.frame) else {
+                return nil
+            }
+        }
+        return SurfaceWindowHint(
+            windowId: focusedWindow.id,
+            frame: SurfaceFrame(
+                x: focusedWindow.frame.minX,
+                y: focusedWindow.frame.minY,
+                width: focusedWindow.frame.width,
+                height: focusedWindow.frame.height
+            ),
+            focused: true
+        )
+    }
+
+    private static func isTransientAuxiliaryWindow(_ candidate: CGRect, of focused: CGRect) -> Bool {
+        guard candidate.width < focused.width, candidate.height < focused.height else {
+            return false
+        }
+        let candidateArea = candidate.width * candidate.height
+        let focusedArea = focused.width * focused.height
+        guard focusedArea > 0, candidateArea < focusedArea * 0.5 else {
+            return false
+        }
+        return candidate.intersects(focused.insetBy(dx: -40, dy: -40))
+    }
+
     /// Activates any on-demand surface bridges visible in `windows` (such as Annotator Chrome Bridge),
     /// waits briefly for each bridge to publish its current surface, and returns the frozen manifest map.
     public func beginCapture(for windows: [FrozenWindow]) async -> [Int32: [ValidatedSurface]] {
@@ -691,35 +730,21 @@ public actor SurfaceClient {
             await endCapture()
         }
 
+        var seenPids = Set<Int32>()
         var orderedPids: [Int32] = []
-        var frontHintByPid: [Int32: SurfaceWindowHint] = [:]
         for window in windows {
-            guard let pid = window.app?.pid, pid > 0 else { continue }
-            guard !window.menu, Geometry.isUsable(window.frame) else { continue }
-            if frontHintByPid[pid] == nil {
-                orderedPids.append(pid)
-                frontHintByPid[pid] = SurfaceWindowHint(
-                    windowId: window.id,
-                    frame: SurfaceFrame(
-                        x: window.frame.minX,
-                        y: window.frame.minY,
-                        width: window.frame.width,
-                        height: window.frame.height
-                    ),
-                    focused: window.focused
-                )
-            }
+            guard let pid = window.app?.pid, pid > 0, seenPids.insert(pid).inserted else { continue }
+            orderedPids.append(pid)
         }
 
-        // Only activate a bridge when its frontmost on-screen window is actually the focused OS window;
-        // never silently probe unfocused/background windows or fall through to lower hints.
+        // Only activate a bridge when its AX-focused window is positively identified without a
+        // full-size/unrelated occluding window ahead of it.
         let controllable: [(pid: Int32, control: ValidatedSurfaceControl, hints: [SurfaceWindowHint])] =
             orderedPids.compactMap { pid in
                 guard let control = registry.control(for: pid),
-                    let frontHint = frontHintByPid[pid],
-                    frontHint.focused == true
+                    let hint = Self.activationHint(for: pid, in: windows)
                 else { return nil }
-                return (pid, control, [frontHint])
+                return (pid, control, [hint])
             }
 
         if !controllable.isEmpty {

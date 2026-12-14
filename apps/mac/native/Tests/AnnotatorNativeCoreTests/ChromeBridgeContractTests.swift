@@ -1091,6 +1091,75 @@ final class ChromeBridgeContractTests: XCTestCase {
         XCTAssertEqual(panelFallback.target.frame, panelWindow.frame.intersection(panelFrame))
     }
 
+    func testActivationHintSkipsTransientAuxiliaryBubblesWithoutFallingThroughToHiddenWindows() {
+        let mainFrame = CGRect(x: 100, y: 40, width: 1000, height: 788)
+        let mainWin = FrozenWindow(
+            id: 7001, frame: mainFrame, app: chromeApp,
+            window: WindowInfo(title: "Pricing", id: 7001, frame: mainFrame), focused: true
+        )
+        let hiddenSameBounds = FrozenWindow(
+            id: 7002, frame: mainFrame, app: chromeApp,
+            window: WindowInfo(title: "Hidden", id: 7002, frame: mainFrame), focused: false
+        )
+        // Small transient Chrome link-hover status bubble & tab hover card attached to mainWin.
+        let statusBubble = FrozenWindow(
+            id: 7090, frame: CGRect(x: 100, y: 806, width: 280, height: 22), app: chromeApp,
+            window: WindowInfo(title: nil, id: 7090, frame: CGRect(x: 100, y: 806, width: 280, height: 22)),
+            focused: false
+        )
+        let tabHoverCard = FrozenWindow(
+            id: 7091, frame: CGRect(x: 180, y: 76, width: 240, height: 110), app: chromeApp,
+            window: WindowInfo(title: nil, id: 7091, frame: CGRect(x: 180, y: 76, width: 240, height: 110)),
+            focused: false
+        )
+
+        // 1. Small unfocused auxiliary bubbles before focused main window -> selects focused mainWin.
+        let withBubbles = SurfaceClient.activationHint(
+            for: chromeApp.pid, in: [statusBubble, tabHoverCard, mainWin, hiddenSameBounds]
+        )
+        XCTAssertEqual(withBubbles?.windowId, 7001)
+        XCTAssertEqual(withBubbles?.focused, true)
+
+        // 2. Unfocused identical-bounds window preceding a focused window -> declines (no fallthrough).
+        let occludedSameBounds = SurfaceClient.activationHint(
+            for: chromeApp.pid, in: [hiddenSameBounds, mainWin]
+        )
+        XCTAssertNil(occludedSameBounds)
+
+        // 3. Large unfocused window (>=50% area) preceding focused window -> declines.
+        let largeOccluding = FrozenWindow(
+            id: 7092, frame: CGRect(x: 120, y: 60, width: 850, height: 650), app: chromeApp,
+            window: WindowInfo(title: "Other", id: 7092, frame: CGRect(x: 120, y: 60, width: 850, height: 650)),
+            focused: false
+        )
+        XCTAssertNil(SurfaceClient.activationHint(for: chromeApp.pid, in: [largeOccluding, mainWin]))
+
+        // 4. Separate unrelated small window far from focused window -> declines.
+        let distantSmall = FrozenWindow(
+            id: 7093, frame: CGRect(x: 1600, y: 600, width: 240, height: 140), app: chromeApp,
+            window: WindowInfo(title: "PiP", id: 7093, frame: CGRect(x: 1600, y: 600, width: 240, height: 140)),
+            focused: false
+        )
+        XCTAssertNil(SurfaceClient.activationHint(for: chromeApp.pid, in: [distantSmall, mainWin]))
+
+        // 5. Unfocused Chrome (no focused window at all) -> declines.
+        XCTAssertNil(SurfaceClient.activationHint(for: chromeApp.pid, in: [statusBubble, hiddenSameBounds]))
+
+        // 6. Focused popup or Incognito in front (index 0 focused) -> returns index 0 (not hidden mainWin);
+        //    Chrome extension then rejects non-normal / unfocused normal window.
+        let focusedFrontPopup = FrozenWindow(
+            id: 8001, frame: CGRect(x: 200, y: 120, width: 500, height: 400), app: chromeApp,
+            window: WindowInfo(title: "Popup", id: 8001, frame: CGRect(x: 200, y: 120, width: 500, height: 400)),
+            focused: true
+        )
+        let mainUnfocused = FrozenWindow(
+            id: 7001, frame: mainFrame, app: chromeApp,
+            window: WindowInfo(title: "Pricing", id: 7001, frame: mainFrame), focused: false
+        )
+        let popupHint = SurfaceClient.activationHint(for: chromeApp.pid, in: [focusedFrontPopup, mainUnfocused])
+        XCTAssertEqual(popupHint?.windowId, 8001)
+    }
+
     func testSurfaceControlRejectsNonLoopbackAndEmptyFields() {
         let valid = SurfaceControl(
             sessionId: "sess-1",
@@ -1209,11 +1278,17 @@ final class ChromeBridgeContractTests: XCTestCase {
         XCTAssertTrue(unfocusedMap[fakeChromePid]?.isEmpty ?? true, "Unfocused Chrome window must not activate")
         XCTAssertTrue(registry.surfaces(for: fakeChromePid).isEmpty)
 
-        // Focused frontmost Chrome window activates cleanly, forwarding ONLY the single frontmost hint
-        // even when a lower background window with identical bounds is also present.
+        // Focused frontmost Chrome window activates cleanly even when a small unfocused transient
+        // auxiliary child (e.g. Chrome link-hover status bubble) precedes it in CGWindowList order,
+        // forwarding ONLY the single focused window hint (7001) and never the lower hidden window (7002).
+        let statusBubble = FrozenWindow(
+            id: 7099, frame: CGRect(x: 100, y: 806, width: 260, height: 22), app: app,
+            window: WindowInfo(title: nil, id: 7099, frame: CGRect(x: 100, y: 806, width: 260, height: 22)),
+            focused: false
+        )
         let frozenWindow = FrozenWindow(id: window.id, frame: window.frame, app: app, window: window, focused: true)
         let lowerWindow = FrozenWindow(id: 7002, frame: window.frame, app: app, window: WindowInfo(title: "Hidden", id: 7002, frame: window.frame), focused: false)
-        let activatedMap = await client.beginCapture(for: [frozenWindow, lowerWindow])
+        let activatedMap = await client.beginCapture(for: [statusBubble, frozenWindow, lowerWindow])
         let activatedSurfaces = try XCTUnwrap(activatedMap[fakeChromePid])
         XCTAssertEqual(activatedSurfaces.count, 1)
         XCTAssertEqual(activatedSurfaces[0].windowId, 7001, "Window hint ID must bind without JXA")

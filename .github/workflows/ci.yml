@@ -41,6 +41,10 @@ jobs:
       - name: Run tests
         run: bun run test
 
+      - name: Build and test Chrome bridge
+        working-directory: apps/chrome
+        run: bash scripts/test.sh
+
   mac:
     name: "Mac app: build and test"
     runs-on: macos-latest
@@ -55,6 +59,11 @@ jobs:
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.2
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -75,9 +84,16 @@ jobs:
           persist-credentials: false
           path: design-kit
 
+      - name: Build shared web-anchor and Chrome companion
+        working-directory: .
+        run: |
+          bun run --cwd packages/annotator build
+          bun run --cwd apps/chrome build
+
       - name: Build and test native app
         env:
           DESIGN_KIT_PATH: ${{ github.workspace }}/design-kit/DesignKit
+          ANNOTATOR_REQUIRE_CHROME_COMPANION_TEST: "1"
         run: |
           bun run build
           scripts/test.sh

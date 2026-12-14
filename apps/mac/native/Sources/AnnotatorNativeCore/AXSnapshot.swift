@@ -199,6 +199,17 @@ public struct Target: Sendable, Equatable {
             webAnchor: webAnchor)
     }
 
+    /// Attaches a fallback surface after a non-browser v1 miss.
+    /// Browser surfaces never attach on fallback so Accessibility `webArea` remains authoritative.
+    public func applyingFallbackSurface(_ candidate: ValidatedSurface?) -> Target {
+        guard let candidate, candidate.info.surfaceKind != "browser" else {
+            return self
+        }
+        var copy = self
+        copy.surface = candidate.info
+        return copy
+    }
+
     public var pathLabels: [String] { path.map(\.label) }
 
     public var elementLabel: String {

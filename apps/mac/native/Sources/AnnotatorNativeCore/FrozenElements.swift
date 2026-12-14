@@ -32,7 +32,7 @@ public struct FrozenWindow: Sendable, Equatable {
 /// as they were when annotate mode started. Menus close once the comment panel takes focus;
 /// the map keeps them selectable on the frozen screen.
 public struct FrozenElements: Sendable, Equatable {
-    public enum Lookup: Equatable {
+    public enum Lookup: Sendable, Equatable {
         case live
         case mapped(Target, menu: Bool)
     }

@@ -95,6 +95,25 @@ public struct ValidatedSurface: Sendable, Equatable {
     public var label: String? { info.label }
     public var frame: CGRect { info.frame }
 
+    /// Cross-checks a `"browser"` surface's advertised viewport frame against Accessibility's
+    /// exact outer `AXWebArea` when mapped. If they disagree (e.g. a side panel or docked DevTools
+    /// shifted the viewport), decline the browser surface so Annotator falls back safely to AX.
+    public func matchesBrowserViewport(_ axWebArea: CGRect?, tolerance: CGFloat = 6) -> Bool {
+        guard info.surfaceKind == "browser", let axWebArea, Geometry.isUsable(axWebArea) else {
+            return true
+        }
+        return abs(frame.minX - axWebArea.minX) <= tolerance
+            && abs(frame.minY - axWebArea.minY) <= tolerance
+            && abs(frame.width - axWebArea.width) <= tolerance
+            && abs(frame.height - axWebArea.height) <= tolerance
+    }
+
+    /// Returns `self` when valid for `axWebArea`, or `nil` when a `"browser"` surface disagrees
+    /// with Accessibility's exact outer `AXWebArea`. Non-browser surfaces stay unchanged.
+    public func accepted(forBrowserViewport axWebArea: CGRect?, tolerance: CGFloat = 6) -> ValidatedSurface? {
+        matchesBrowserViewport(axWebArea, tolerance: tolerance) ? self : nil
+    }
+
     /// A v2 publisher must echo every identity field it advertised.
     func verifiedInfo(for hit: SurfaceHit) -> SurfaceInfo? {
         guard sessionId == nil || sessionId == hit.sessionId,
@@ -473,6 +492,23 @@ public final class SurfaceRegistry: @unchecked Sendable {
     }
 }
 
+/// What interaction triggered target resolution in the overlay.
+public enum TargetLookup: Sendable, Equatable {
+    case hover, click, region
+}
+
+/// Output of `SurfaceClient.resolveTarget`: the resolved `Target` and whether live DevTools
+/// enrichment is permitted for a click (disabled for surface hits and frozen v2 fallbacks).
+public struct ResolvedTarget: Sendable, Equatable {
+    public var target: Target
+    public var allowDevToolsInspect: Bool
+
+    public init(target: Target, allowDevToolsInspect: Bool) {
+        self.target = target
+        self.allowDevToolsInspect = allowDevToolsInspect
+    }
+}
+
 /// Calls per-PID offscreen surface hit-test endpoints over loopback HTTP with a short timeout.
 /// Any error, timeout, redirect, or invalid response returns `nil` so callers fall back cleanly to AX.
 public actor SurfaceClient {
@@ -586,6 +622,71 @@ public actor SurfaceClient {
             webAnchor: hit.webAnchor,
             clickPoint: point
         )
+    }
+
+    /// Resolves a target at `point` for `(app, window)`, checking any matching offscreen surface
+    /// first and falling back to Accessibility when the surface is absent, declined, or misses.
+    public func resolveTarget(
+        at point: CGPoint,
+        lookup: TargetLookup,
+        app: AppInfo,
+        window: WindowInfo,
+        frozenLookup: FrozenElements.Lookup,
+        windowIsMenu: Bool = false,
+        snapshot: [Int32: [ValidatedSurface]]? = nil,
+        liveTarget: @Sendable () async -> Target?
+    ) async -> ResolvedTarget {
+        let mappedTarget: Target? = if case .mapped(let target, _) = frozenLookup { target } else { nil }
+        let candidateSurface = surface(
+            at: point, pid: app.pid, window: window, windowIsMenu: windowIsMenu, snapshot: snapshot)
+        let browserViewport = mappedTarget?.outerWebArea ?? mappedTarget?.webArea
+        let acceptedSurface = candidateSurface?.accepted(forBrowserViewport: browserViewport)
+
+        if let acceptedSurface {
+            if let hit = await hitTest(
+                at: point, app: app, window: window, surface: acceptedSurface,
+                axFallback: mappedTarget, allowCooldown: lookup == .hover)
+            {
+                return ResolvedTarget(target: hit, allowDevToolsInspect: false)
+            }
+            if acceptedSurface.sessionId != nil || acceptedSurface.generation != nil {
+                if acceptedSurface.info.surfaceKind == "browser" {
+                    // A failed Chrome/browser hit must never supply frame or metadata to fallback.
+                    // Keep any frozen AX target so we never retarget a different live document;
+                    // when unmapped, fall through to ordinary matching AX capture.
+                    if let mappedTarget {
+                        return ResolvedTarget(target: mappedTarget, allowDevToolsInspect: false)
+                    }
+                } else {
+                    // Non-browser v2 offscreen surfaces (e.g. web-panel, workspace):
+                    // never replace a failed identity check with live data from a different document.
+                    var fallback = mappedTarget ?? Target(mode: .window, app: app, window: window, frame: window.frame)
+                    fallback.surface = acceptedSurface.info
+                    fallback.frame = fallback.frame.intersection(acceptedSurface.frame)
+                    return ResolvedTarget(target: fallback, allowDevToolsInspect: false)
+                }
+            }
+        }
+
+        // Menus can close after freezing. A mapped web area also suffices for a region.
+        var target: Target
+        if case .mapped(let mapped, let menu) = frozenLookup,
+            menu || lookup == .hover || (lookup == .region && mapped.webUrl != nil)
+        {
+            target = mapped
+        } else if let live = await liveTarget(),
+            live.app.pid == app.pid, live.window.id == window.id
+        {
+            target = live
+            target.window.frame = window.frame
+        } else {
+            target = mappedTarget ?? Target(mode: .window, app: app, window: window, frame: window.frame)
+        }
+        // Only non-browser v1 misses attach fallback surface metadata; rejected or failed browser
+        // surfaces are dropped completely so AX webArea remains authoritative.
+        let fallbackSurface = acceptedSurface?.info.surfaceKind == "browser" ? nil : acceptedSurface
+        target = target.applyingFallbackSurface(fallbackSurface)
+        return ResolvedTarget(target: target, allowDevToolsInspect: lookup == .click)
     }
 
     private func requestHit(surface: ValidatedSurface, point: CGPoint) async -> SurfaceHit? {

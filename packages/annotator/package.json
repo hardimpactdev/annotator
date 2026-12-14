@@ -28,6 +28,10 @@
             "import": "./dist/index.js"
         },
         "./inject": "./dist/inject.js",
+        "./web-anchor": {
+            "types": "./dist/web-anchor.d.ts",
+            "import": "./dist/web-anchor.js"
+        },
         "./vite": {
             "types": "./bin/vite.d.mts",
             "import": "./bin/vite.mjs"
@@ -38,7 +42,7 @@
         "registry": "https://registry.npmjs.org/"
     },
     "scripts": {
-        "build": "vp build && ANNOTATION_INJECT=1 vp build && tsc --emitDeclarationOnly",
+        "build": "vp build && ANNOTATION_INJECT=1 vp build && ANNOTATION_TARGET=web-anchor vp build && tsc --emitDeclarationOnly",
         "test": "vp test run && node tests/web-anchor.mjs && node tests/smoke.mjs && node tests/service.mjs && node tests/transport.mjs && node tests/screenshot.mjs && node tests/local-server.mjs && node tests/server-records.mjs && node tests/store-recovery.mjs && node --test tests/queue.mjs && node tests/lifecycle.mjs && node tests/proxy.mjs && node tests/host-controls.mjs",
         "check": "vp check",
         "prepack": "vp run build"

@@ -5,6 +5,7 @@ Two parts share this repository. Each has its own guide; read it before you chan
 ## Layout
 
 - `packages/annotator`: the npm package `@nckrtl/annotator` (TypeScript, Vite+). Guide: its `README.md`.
+- `apps/chrome`: optional Chrome MV3 extension and authenticated native companion bridge (`annotator-chrome`, private). Uses `@nckrtl/annotator/web-anchor` and publishes per-PID Chrome surfaces under `~/.annotator/surfaces/<pid>.json`. Guide: `apps/chrome/README.md`.
 - `apps/mac`: Annotator for macOS (SwiftUI on DesignKit, a Rust core and a Swift capture helper). Guide: `apps/mac/AGENTS.md` and `apps/mac/DEVELOPMENT.md`. Its `package.json` name is `annotator` and stays private.
 - `package.json`: the bun workspace root. One `bun.lock` covers both parts. Bun 1.4.2.
 - `.github/workflows`: `ci.yml` tests both parts; `release.yml` publishes the npm package.

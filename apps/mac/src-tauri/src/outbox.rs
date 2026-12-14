@@ -619,7 +619,7 @@ impl Outbox {
         if batch.releasing {
             // Saved may have crashed after create or reserve. Idempotently make
             // sure the original queue has the record, then release only our owner.
-            if batch.phase == Phase::Saved {
+            if batch.phase == Phase::Saved || batch.resume == Some(Phase::Saved) {
                 Local::post(dest, &self.capture(first, true)?.record).await?;
             }
             Local::unreserve(dest, &first.id).await?;

@@ -572,6 +572,45 @@ async fn downgrade_falls_back_only_for_new_captures() {
 }
 
 #[tokio::test]
+async fn disable_reposts_a_failed_initial_capture_before_unreserving() {
+    let queue = serve(vec![
+        Reply::new(503, "{}"),
+        Reply::new(201, "{}"),
+        Reply::new(200, r#"{"data":{"id":"pin","status":"todo"}}"#),
+    ]);
+    let mut f = Fixture::new();
+    f.dest.queue_url = queue.url("/annotations").to_string();
+    let outbox = f.open();
+    f.pin(&outbox, "p", "pin", true, 0);
+    assert!(outbox.step(&f.dest, 0).await.unwrap());
+    let retry = f.batch(&outbox, "pin");
+    assert_eq!(retry.phase, Phase::Retryable);
+    assert_eq!(retry.resume, Some(Phase::Saved));
+
+    let local = Destination { selection: Selection::default(), ..f.dest.clone() };
+    let outbox = f.open();
+    assert!(outbox.step(&local, 1).await.unwrap());
+    assert_eq!(queue.paths(), ["/annotations", "/annotations", "/annotations/unreserve"]);
+    assert_eq!(queue.request(1).method, "POST");
+    assert_eq!(queue.request(1).body, queue.request(0).body);
+    assert!(!outbox.contains("pin"));
+    assert!(f.mock.submissions.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn release_accepts_the_persisted_retry_before_scheduler_normalization() {
+    let f = Fixture::new();
+    let outbox = f.open();
+    f.pin(&outbox, "p", "pin", true, 0);
+    let mut retry = f.batch(&outbox, "pin");
+    retry.fail(Failure::Retry("Queue offline".into(), None), 0);
+    retry.releasing = true;
+
+    assert!(matches!(outbox.perform(&retry).await, Ok(Progress::Released)));
+    assert_eq!(claim(&f.dest, "pin").await, 200);
+}
+
+#[tokio::test]
 async fn disable_retries_release_on_the_original_queue_after_a_restart() {
     let queue = serve(vec![
         Reply::new(201, "{}"),

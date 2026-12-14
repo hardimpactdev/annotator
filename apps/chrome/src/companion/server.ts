@@ -321,6 +321,16 @@ export class LoopbackHitTestServer {
             activeBefore,
         );
 
+        // Explicit viewport/permission rejections often arrive immediately before a coalesced
+        // surface_update(active: false) frame in the same pipe read; preserve the specific 409 error.
+        if (
+            !result.ok &&
+            (result.reason === "ambiguous_viewport" || result.reason === "unauthorized")
+        ) {
+            sendJson(res, 409, { error: result.reason });
+            return;
+        }
+
         // 7. Re-verify surface identity after round-trip so navigation/tab switch never leaks stale data.
         const activeAfter = this.options.getActiveSurface();
         if (
@@ -338,11 +348,7 @@ export class LoopbackHitTestServer {
                 sendNoContent(res);
             } else if (result.reason === "timeout") {
                 sendJson(res, 504, { error: "timeout" });
-            } else if (
-                result.reason === "stale" ||
-                result.reason === "ambiguous_viewport" ||
-                result.reason === "unauthorized"
-            ) {
+            } else if (result.reason === "stale") {
                 sendJson(res, 409, { error: result.reason });
             } else {
                 sendNoContent(res);

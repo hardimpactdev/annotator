@@ -526,6 +526,99 @@ describe("Native companion stdio round-trip and clean teardown", () => {
             rmSync(surfacesDir, { recursive: true, force: true });
         }
     });
+
+    it("preserves 409 ambiguous_viewport and clears manifest when hit_test_response and surface_update(active:false) coalesce in one chunk", async () => {
+        const surfacesDir = mkdtempSync(join(tmpdir(), "annotator-chrome-coalesce-"));
+        const extToHost = new PassThrough();
+        const hostToExt = new PassThrough();
+        const host = new NativeCompanionHost({
+            stdin: extToHost,
+            stdout: hostToExt,
+            surfacesDir,
+            chromePid: 54322,
+            windowIdResolver: async () => 9002,
+        });
+
+        try {
+            attachNativeReader(hostToExt, {
+                onMessage: (msg) => {
+                    if (msg.type === "hit_test_request") {
+                        // Deliver both frames in a single Buffer write to force synchronous coalescing
+                        // before server.ts's post-await microtask checks activeAfter.
+                        const coalesced = Buffer.concat([
+                            encodeNativeMessage({
+                                type: "hit_test_response",
+                                requestId: msg.requestId,
+                                ok: false,
+                                reason: "ambiguous_viewport",
+                            }),
+                            encodeNativeMessage({
+                                type: "surface_update",
+                                active: false,
+                                reason: "ambiguous_viewport",
+                            }),
+                        ]);
+                        extToHost.write(coalesced);
+                    }
+                },
+                onError: (e) => assert.fail(e.message),
+                onEnd: () => {},
+            });
+
+            await host.start();
+            writeNativeMessage(extToHost, {
+                type: "surface_update",
+                active: true,
+                surface: {
+                    surfaceId: "chrome-win-1-tab-2",
+                    generation: 1,
+                    documentGeneration: 1,
+                    chromeWindowId: 1,
+                    tabId: 2,
+                    origin: "https://example.test",
+                    pathname: "/demo",
+                    documentUrl: "https://example.test/demo",
+                    label: "Chrome",
+                    windowBounds: { x: 0, y: 25, width: 1200, height: 800 },
+                    frame: { x: 0, y: 113, width: 1200, height: 712 },
+                    zoom: 1,
+                },
+            });
+
+            await new Promise((r) => setTimeout(r, 30));
+            assert.equal(existsSync(host.manifestPath), true);
+            const manifest = JSON.parse(readFileSync(host.manifestPath, "utf8"));
+            const url = new URL(manifest.surfaces[0].hitTestUrl);
+
+            const res = await httpRequest({
+                port: Number(url.port),
+                headers: {
+                    Host: url.host,
+                    Authorization: `Bearer ${manifest.surfaces[0].token}`,
+                    "Content-Type": "application/json",
+                },
+                body: JSON.stringify({
+                    surfaceId: "chrome-win-1-tab-2",
+                    x: 40,
+                    y: 150,
+                    screenX: 40,
+                    screenY: 150,
+                    localX: 40,
+                    localY: 37,
+                }),
+            });
+            assert.equal(res.status, 409);
+            assert.equal(JSON.parse(res.body).error, "ambiguous_viewport");
+            assert.equal(
+                existsSync(host.manifestPath),
+                false,
+                "Coalesced surface_update(active:false) must still clear the manifest",
+            );
+        } finally {
+            await host.stop();
+            rmSync(surfacesDir, { recursive: true, force: true });
+        }
+    });
 });
 
 describe("Install, status, uninstall, and versioned packaging", () => {

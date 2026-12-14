@@ -199,14 +199,14 @@ public struct Target: Sendable, Equatable {
             webAnchor: webAnchor)
     }
 
-    /// Attaches a fallback surface after a v1 miss only when it agrees with any AX browser viewport.
-    /// Drops rejected browser surfaces completely so AX `webArea` remains authoritative.
+    /// Attaches a fallback surface after a non-browser v1 miss.
+    /// Browser surfaces never attach on fallback so Accessibility `webArea` remains authoritative.
     public func applyingFallbackSurface(_ candidate: ValidatedSurface?) -> Target {
-        guard let accepted = candidate?.accepted(forBrowserViewport: outerWebArea ?? webArea) else {
+        guard let candidate, candidate.info.surfaceKind != "browser" else {
             return self
         }
         var copy = self
-        copy.surface = accepted.info
+        copy.surface = candidate.info
         return copy
     }
 

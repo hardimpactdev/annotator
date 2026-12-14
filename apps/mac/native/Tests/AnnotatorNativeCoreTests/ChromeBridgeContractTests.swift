@@ -1,7 +1,149 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import XCTest
 @testable import AnnotatorNativeCore
+
+private final class AtomicCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = 0
+    var value: Int { lock.withLock { storage } }
+    func increment() { lock.withLock { storage += 1 } }
+}
+
+private final class StubLoopbackServer: @unchecked Sendable {
+    struct Response: Sendable {
+        var status: Int
+        var body: Data
+        static func json(_ status: Int, _ text: String) -> Response {
+            Response(status: status, body: Data(text.utf8))
+        }
+    }
+
+    let port: UInt16
+    private let listenFD: Int32
+    private let lock = NSLock()
+    private var stopped = false
+    private var requestCount = 0
+    private var responder: @Sendable () -> Response
+
+    init(responder: @escaping @Sendable () -> Response) throws {
+        self.responder = responder
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw POSIXError(.EIO) }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, Darwin.listen(fd, 16) == 0 else {
+            Darwin.close(fd)
+            throw POSIXError(.EADDRINUSE)
+        }
+        var boundAddr = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let gotName = withUnsafeMutablePointer(to: &boundAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &len)
+            }
+        }
+        guard gotName == 0 else {
+            Darwin.close(fd)
+            throw POSIXError(.EIO)
+        }
+        self.listenFD = fd
+        self.port = UInt16(bigEndian: boundAddr.sin_port)
+        Thread.detachNewThread { [weak self] in self?.acceptLoop() }
+    }
+
+    deinit { stop() }
+
+    var urlString: String { "http://127.0.0.1:\(port)/hit-test" }
+    var count: Int { lock.withLock { requestCount } }
+
+    func stop() {
+        let shouldClose = lock.withLock {
+            let was = !stopped
+            stopped = true
+            return was
+        }
+        if shouldClose {
+            Darwin.shutdown(listenFD, SHUT_RDWR)
+            Darwin.close(listenFD)
+        }
+    }
+
+    private func acceptLoop() {
+        while !lock.withLock({ stopped }) {
+            var clientAddr = sockaddr_in()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFD = withUnsafeMutablePointer(to: &clientAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.accept(listenFD, $0, &clientLen)
+                }
+            }
+            if clientFD < 0 { break }
+            Thread.detachNewThread { [weak self] in self?.handle(clientFD) }
+        }
+    }
+
+    private func handle(_ fd: Int32) {
+        defer { Darwin.close(fd) }
+        var buffer = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        let separator = Data("\r\n\r\n".utf8)
+        var headerEnd: Range<Data.Index>?
+        while headerEnd == nil {
+            let n = Darwin.recv(fd, &chunk, chunk.count, 0)
+            if n <= 0 { return }
+            buffer.append(contentsOf: chunk.prefix(n))
+            headerEnd = buffer.range(of: separator)
+            if buffer.count > 65_536 { return }
+        }
+        if let range = headerEnd,
+           let headerText = String(data: buffer[..<range.lowerBound], encoding: .utf8)
+        {
+            var contentLength = 0
+            for line in headerText.components(separatedBy: "\r\n").dropFirst() {
+                if let colon = line.firstIndex(of: ":"),
+                   line[..<colon].trimmingCharacters(in: .whitespaces).lowercased() == "content-length"
+                {
+                    contentLength = Int(line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)) ?? 0
+                }
+            }
+            var bodyCount = buffer.count - range.upperBound
+            while bodyCount < contentLength {
+                let n = Darwin.recv(fd, &chunk, chunk.count, 0)
+                if n <= 0 { break }
+                bodyCount += n
+            }
+        }
+        let response: Response = lock.withLock {
+            requestCount += 1
+            return responder()
+        }
+        let headers = "HTTP/1.1 \(response.status) OK\r\nContent-Type: application/json\r\nContent-Length: \(response.body.count)\r\nConnection: close\r\n\r\n"
+        var wire = Data(headers.utf8)
+        wire.append(response.body)
+        wire.withUnsafeBytes { ptr in
+            guard let base = ptr.baseAddress else { return }
+            var sent = 0
+            while sent < wire.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), wire.count - sent, 0)
+                if n <= 0 { break }
+                sent += n
+            }
+        }
+    }
+}
 
 /// Verifies Annotator macOS's `SurfaceRegistry`, `SurfaceClient`, `WebAnchor`, `Annotation`, and
 /// 8A1 clipping behavior against the Phase 8H Chrome companion bridge wire contract.
@@ -271,6 +413,439 @@ final class ChromeBridgeContractTests: XCTestCase {
         let nonBrowser = try XCTUnwrap(nonBrowserEntry.validated)
         let preserved = axTarget.applyingFallbackSurface(nonBrowser)
         XCTAssertEqual(preserved.surface?.id, "cef-panel-1")
+    }
+
+    private func writeSurfaceManifest(
+        _ entries: [SurfaceDescriptor],
+        pid: Int32,
+        to dir: URL
+    ) throws {
+        let data = try JSONEncoder().encode(SurfaceManifest(pid: pid, surfaces: entries))
+        try data.write(to: dir.appendingPathComponent("\(pid).json"), options: .atomic)
+    }
+
+    private func makeBrowserDescriptor(
+        endpoint: String,
+        frame: CGRect,
+        sessionId: String = "s1",
+        generation: Int = 1
+    ) -> SurfaceDescriptor {
+        var entry = SurfaceDescriptor(
+            id: "chrome-win-1-tab-1",
+            label: "Chrome",
+            windowId: chromeWindow.id,
+            frame: SurfaceFrame(x: frame.minX, y: frame.minY, width: frame.width, height: frame.height),
+            hitTestUrl: endpoint,
+            token: "synthetic-bearer"
+        )
+        entry.sessionId = sessionId
+        entry.generation = generation
+        entry.surfaceKind = "browser"
+        return entry
+    }
+
+    func testResolveTargetDropsStaleBrowserSurfaceWhenMappedAXViewportDisagrees() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("annotator-resolve-mapped-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let server = try StubLoopbackServer {
+            .json(200, #"{"tag":"div","frame":{"x":10,"y":10,"width":50,"height":50},"sessionId":"s1","generation":1,"surfaceKind":"browser"}"#)
+        }
+        defer { server.stop() }
+
+        let entry = makeBrowserDescriptor(endpoint: server.urlString, frame: viewportFrame)
+        try writeSurfaceManifest([entry], pid: chromeApp.pid, to: dir)
+        let registry = SurfaceRegistry(directory: dir)
+        let client = SurfaceClient(registry: registry, timeout: 0.5)
+        let snapshot = await client.snapshot(for: [
+            FrozenWindow(id: chromeWindow.id, frame: chromeWindow.frame, app: chromeApp, window: chromeWindow)
+        ])
+
+        let realAxWebArea = CGRect(x: 100, y: 128, width: 1000, height: 420)
+        let axElementFrame = CGRect(x: 200, y: 233, width: 200, height: 42)
+        let mappedAX = Target(
+            mode: .element,
+            app: chromeApp,
+            window: chromeWindow,
+            frame: axElementFrame,
+            element: AXElementInfo(role: "AXButton", title: "Buy Pro"),
+            path: [AXElementInfo(role: "AXWindow", title: "Pricing"), AXElementInfo(role: "AXButton", title: "Buy Pro")],
+            webUrl: "https://example.test/pricing",
+            webArea: realAxWebArea,
+            outerWebArea: realAxWebArea
+        )
+        let point = CGPoint(x: 250, y: 254)
+
+        let hover = await client.resolveTarget(
+            at: point, lookup: .hover, app: chromeApp, window: chromeWindow,
+            frozenLookup: .mapped(mappedAX, menu: false), snapshot: snapshot
+        ) { mappedAX }
+        XCTAssertEqual(server.count, 0, "Stale browser surface must be declined before hit-testing")
+        XCTAssertNil(hover.target.surface)
+        XCTAssertEqual(hover.target.webArea, realAxWebArea)
+        XCTAssertEqual(hover.target.element?.title, "Buy Pro")
+        XCTAssertFalse(hover.allowDevToolsInspect)
+
+        let click = await client.resolveTarget(
+            at: point, lookup: .click, app: chromeApp, window: chromeWindow,
+            frozenLookup: .mapped(mappedAX, menu: false), snapshot: snapshot
+        ) { mappedAX }
+        XCTAssertEqual(server.count, 0)
+        XCTAssertNil(click.target.surface)
+        XCTAssertTrue(click.allowDevToolsInspect)
+        var clickedTarget = click.target
+        clickedTarget.clickPoint = point
+        let clickRecord = Annotation(
+            comment: "Mapped click fallback",
+            target: clickedTarget,
+            screenSize: CGSize(width: 2880, height: 1800),
+            screenshot: nil
+        )
+        XCTAssertNil(clickRecord.native.surface)
+        XCTAssertEqual(clickRecord.webAnchor?.viewportHeight ?? 0, 420, accuracy: 0.001)
+
+        let dragRect = CGRect(x: 200, y: 233, width: 200, height: 84)
+        let regionResolved = await client.resolveTarget(
+            at: CGPoint(x: dragRect.midX, y: dragRect.midY), lookup: .region, app: chromeApp, window: chromeWindow,
+            frozenLookup: .mapped(mappedAX, menu: false), snapshot: snapshot
+        ) { mappedAX }
+        XCTAssertEqual(server.count, 0)
+        XCTAssertNil(regionResolved.target.surface)
+        let regionRecord = Annotation(
+            comment: "Mapped drag fallback",
+            target: regionResolved.target.region(dragRect),
+            screenSize: CGSize(width: 2880, height: 1800),
+            screenshot: nil
+        )
+        XCTAssertNil(regionRecord.native.surface)
+        let region = try XCTUnwrap(regionRecord.webAnchor?.region)
+        XCTAssertEqual(regionRecord.webAnchor?.viewportHeight ?? 0, 420, accuracy: 0.001)
+        XCTAssertEqual(region.ry, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(region.rh, 0.20, accuracy: 0.0001)
+    }
+
+    func testResolveTargetUnmappedRejectedBrowserHitFallsBackToLiveAXAcrossRepeatedLookups() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("annotator-resolve-unmapped-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let server = try StubLoopbackServer {
+            .json(409, #"{"error":"ambiguous_viewport"}"#)
+        }
+        defer { server.stop() }
+
+        let entry = makeBrowserDescriptor(endpoint: server.urlString, frame: viewportFrame)
+        try writeSurfaceManifest([entry], pid: chromeApp.pid, to: dir)
+        let registry = SurfaceRegistry(directory: dir)
+        let client = SurfaceClient(registry: registry, timeout: 0.5, cooldown: 60)
+        // Frozen session captured the stale 1000x700 browser surface, while initial AX map was absent (.live).
+        let snapshot = await client.snapshot(for: [
+            FrozenWindow(id: chromeWindow.id, frame: chromeWindow.frame, app: chromeApp, window: chromeWindow)
+        ])
+
+        let realAxWebArea = CGRect(x: 100, y: 128, width: 1000, height: 420)
+        let axElementFrame = CGRect(x: 200, y: 233, width: 200, height: 42)
+        let liveAX = Target(
+            mode: .element,
+            app: chromeApp,
+            window: chromeWindow,
+            frame: axElementFrame,
+            element: AXElementInfo(role: "AXButton", title: "Buy Pro"),
+            path: [AXElementInfo(role: "AXWindow", title: "Pricing"), AXElementInfo(role: "AXButton", title: "Buy Pro")],
+            webUrl: "https://example.test/pricing",
+            webArea: realAxWebArea,
+            outerWebArea: realAxWebArea
+        )
+        let point = CGPoint(x: 250, y: 254)
+
+        // 1) First hover hits 409 ambiguous_viewport -> drops stale browser surface and falls back to live AX.
+        let hover1 = await client.resolveTarget(
+            at: point, lookup: .hover, app: chromeApp, window: chromeWindow,
+            frozenLookup: .live, snapshot: snapshot
+        ) { liveAX }
+        XCTAssertEqual(server.count, 1)
+        XCTAssertNil(hover1.target.surface)
+        XCTAssertEqual(hover1.target.mode, .element)
+        XCTAssertEqual(hover1.target.element?.title, "Buy Pro")
+        XCTAssertEqual(hover1.target.frame, axElementFrame)
+
+        // 2) Repeated hover during cooldown -> skips HTTP and still returns live AX without stale surface.
+        let hover2 = await client.resolveTarget(
+            at: point, lookup: .hover, app: chromeApp, window: chromeWindow,
+            frozenLookup: .live, snapshot: snapshot
+        ) { liveAX }
+        XCTAssertEqual(server.count, 1, "Hover cooldown should avoid redundant HTTP traffic")
+        XCTAssertNil(hover2.target.surface)
+        XCTAssertEqual(hover2.target.element?.title, "Buy Pro")
+
+        // 3) Click after 409 keeps real AX element (not cropped window) and real 420pt webArea.
+        let click = await client.resolveTarget(
+            at: point, lookup: .click, app: chromeApp, window: chromeWindow,
+            frozenLookup: .live, snapshot: snapshot
+        ) { liveAX }
+        XCTAssertEqual(server.count, 2)
+        XCTAssertNil(click.target.surface)
+        XCTAssertEqual(click.target.mode, .element)
+        XCTAssertEqual(click.target.element?.title, "Buy Pro")
+        XCTAssertEqual(click.target.frame, axElementFrame)
+        XCTAssertTrue(click.allowDevToolsInspect)
+        var clickedTarget = click.target
+        clickedTarget.clickPoint = point
+        let clickRecord = Annotation(
+            comment: "Unmapped click fallback",
+            target: clickedTarget,
+            screenSize: CGSize(width: 2880, height: 1800),
+            screenshot: nil
+        )
+        XCTAssertNil(clickRecord.native.surface)
+        XCTAssertEqual(clickRecord.webAnchor?.viewportHeight ?? 0, 420, accuracy: 0.001)
+        XCTAssertEqual(clickRecord.native.ax?.title, "Buy Pro")
+
+        // 4) Drag (region) after manifest cleared by companion -> snapshot still holds stale surface,
+        //    registry no longer contains it -> 0 extra HTTP requests, normalizes against 420pt AX webArea.
+        try FileManager.default.removeItem(at: registry.manifestURL(for: chromeApp.pid))
+        let dragRect = CGRect(x: 200, y: 233, width: 200, height: 84)
+        let regionResolved = await client.resolveTarget(
+            at: CGPoint(x: dragRect.midX, y: dragRect.midY), lookup: .region, app: chromeApp, window: chromeWindow,
+            frozenLookup: .live, snapshot: snapshot
+        ) { liveAX }
+        XCTAssertEqual(server.count, 2, "Cleared manifest must short-circuit before HTTP")
+        XCTAssertNil(regionResolved.target.surface)
+        let regionRecord = Annotation(
+            comment: "Unmapped drag fallback after manifest clear",
+            target: regionResolved.target.region(dragRect),
+            screenSize: CGSize(width: 2880, height: 1800),
+            screenshot: nil
+        )
+        XCTAssertNil(regionRecord.native.surface)
+        let region = try XCTUnwrap(regionRecord.webAnchor?.region)
+        XCTAssertEqual(regionRecord.webAnchor?.viewportHeight ?? 0, 420, accuracy: 0.001)
+        XCTAssertEqual(region.ry, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(region.rh, 0.20, accuracy: 0.0001)
+
+        // 5) Mismatched live window (another window popped in front) falls back to uncropped chromeWindow, no surface.
+        let otherWindowTarget = Target(
+            mode: .element,
+            app: chromeApp,
+            window: WindowInfo(title: "Other", id: 9999, frame: chromeWindow.frame),
+            frame: axElementFrame,
+            element: AXElementInfo(role: "AXButton", title: "Wrong Window")
+        )
+        let mismatched = await client.resolveTarget(
+            at: point, lookup: .click, app: chromeApp, window: chromeWindow,
+            frozenLookup: .live, snapshot: snapshot
+        ) { otherWindowTarget }
+        XCTAssertNil(mismatched.target.surface)
+        XCTAssertEqual(mismatched.target.mode, .window)
+        XCTAssertEqual(mismatched.target.frame, chromeWindow.frame, "Window fallback must not be cropped to rejected surface")
+    }
+
+    func testResolveTargetUnmappedRejectedBrowserHitWithNoWebAreaDropsSurfaceCompletely() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("annotator-resolve-noarea-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let server = try StubLoopbackServer {
+            .json(409, #"{"error":"ambiguous_viewport"}"#)
+        }
+        defer { server.stop() }
+
+        let entry = makeBrowserDescriptor(endpoint: server.urlString, frame: viewportFrame)
+        try writeSurfaceManifest([entry], pid: chromeApp.pid, to: dir)
+        let registry = SurfaceRegistry(directory: dir)
+        let client = SurfaceClient(registry: registry, timeout: 0.5, cooldown: 0)
+        let snapshot = await client.snapshot(for: [
+            FrozenWindow(id: chromeWindow.id, frame: chromeWindow.frame, app: chromeApp, window: chromeWindow)
+        ])
+
+        // Live AX target has NO webArea / outerWebArea at all.
+        let elementFrame = CGRect(x: 160, y: 180, width: 180, height: 36)
+        let liveNoArea = Target(
+            mode: .element,
+            app: chromeApp,
+            window: chromeWindow,
+            frame: elementFrame,
+            element: AXElementInfo(role: "AXButton", title: "Native Control"),
+            webUrl: "https://example.test/pricing",
+            webArea: nil,
+            outerWebArea: nil
+        )
+        let point = CGPoint(x: 200, y: 198)
+
+        let click = await client.resolveTarget(
+            at: point, lookup: .click, app: chromeApp, window: chromeWindow,
+            frozenLookup: .live, snapshot: snapshot
+        ) { liveNoArea }
+        XCTAssertNil(click.target.surface, "Failed browser hit must never attach even when live webArea is nil")
+        XCTAssertEqual(click.target.frame, elementFrame)
+        let clickRecord = Annotation(
+            comment: "No webArea click",
+            target: click.target,
+            screenSize: CGSize(width: 2880, height: 1800),
+            screenshot: nil
+        )
+        XCTAssertNil(clickRecord.native.surface)
+        XCTAssertNil(clickRecord.webAnchor)
+
+        let dragRect = CGRect(x: 160, y: 180, width: 200, height: 80)
+        let dragResolved = await client.resolveTarget(
+            at: CGPoint(x: dragRect.midX, y: dragRect.midY), lookup: .region, app: chromeApp, window: chromeWindow,
+            frozenLookup: .live, snapshot: snapshot
+        ) { liveNoArea }
+        XCTAssertNil(dragResolved.target.surface)
+        let dragRecord = Annotation(
+            comment: "No webArea drag",
+            target: dragResolved.target.region(dragRect),
+            screenSize: CGSize(width: 2880, height: 1800),
+            screenshot: nil
+        )
+        XCTAssertNil(dragRecord.native.surface)
+        XCTAssertNil(dragRecord.webAnchor)
+
+        // When live AX also returns nil -> uncropped window target with nil surface.
+        let windowFallback = await client.resolveTarget(
+            at: point, lookup: .click, app: chromeApp, window: chromeWindow,
+            frozenLookup: .live, snapshot: snapshot
+        ) { nil }
+        XCTAssertNil(windowFallback.target.surface)
+        XCTAssertEqual(windowFallback.target.mode, .window)
+        XCTAssertEqual(windowFallback.target.frame, chromeWindow.frame)
+    }
+
+    func testResolveTargetMappedFrozenBrowserV2FailureAvoidsCrossDocumentRetargeting() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("annotator-resolve-frozen-doc-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let server = try StubLoopbackServer {
+            .json(409, #"{"error":"stale_surface"}"#)
+        }
+        defer { server.stop() }
+
+        let entry = makeBrowserDescriptor(endpoint: server.urlString, frame: viewportFrame)
+        try writeSurfaceManifest([entry], pid: chromeApp.pid, to: dir)
+        let registry = SurfaceRegistry(directory: dir)
+        let client = SurfaceClient(registry: registry, timeout: 0.5, cooldown: 0)
+        let snapshot = await client.snapshot(for: [
+            FrozenWindow(id: chromeWindow.id, frame: chromeWindow.frame, app: chromeApp, window: chromeWindow)
+        ])
+
+        let frozenOldPage = Target(
+            mode: .element,
+            app: chromeApp,
+            window: chromeWindow,
+            frame: CGRect(x: 150, y: 200, width: 180, height: 40),
+            element: AXElementInfo(role: "AXButton", title: "Old Page CTA"),
+            webUrl: "https://example.test/old",
+            webArea: viewportFrame,
+            outerWebArea: viewportFrame
+        )
+        let liveCalls = AtomicCounter()
+        let liveNewPage = Target(
+            mode: .element,
+            app: chromeApp,
+            window: chromeWindow,
+            frame: CGRect(x: 150, y: 200, width: 180, height: 40),
+            element: AXElementInfo(role: "AXButton", title: "New Page Secret"),
+            webUrl: "https://example.test/new",
+            webArea: viewportFrame,
+            outerWebArea: viewportFrame
+        )
+
+        let click = await client.resolveTarget(
+            at: CGPoint(x: 200, y: 220), lookup: .click, app: chromeApp, window: chromeWindow,
+            frozenLookup: .mapped(frozenOldPage, menu: false), snapshot: snapshot
+        ) {
+            liveCalls.increment()
+            return liveNewPage
+        }
+        XCTAssertEqual(liveCalls.value, 0, "Mapped frozen window must not retarget a live navigated document")
+        XCTAssertFalse(click.allowDevToolsInspect)
+        XCTAssertNil(click.target.surface, "Failed browser hit must not attach surface metadata")
+        XCTAssertEqual(click.target.webUrl, "https://example.test/old")
+        XCTAssertEqual(click.target.element?.title, "Old Page CTA")
+    }
+
+    func testResolveTargetPreservesValidBrowserHitAndNonBrowserV2IdentityProtection() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("annotator-resolve-valid-and-panel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1) Valid browser hit succeeds for unmapped lookup.
+        let browserServer = try StubLoopbackServer {
+            .json(200, #"""
+            {
+              "tag": "button",
+              "selector": "#buy-plan",
+              "text": "Buy Pro",
+              "documentUrl": "https://example.test/pricing",
+              "frame": { "x": 20, "y": 20, "width": 200, "height": 40 },
+              "frameCoordinateSpace": "surface",
+              "sessionId": "s1",
+              "generation": 1,
+              "documentGeneration": 2,
+              "surfaceKind": "browser"
+            }
+            """#)
+        }
+        defer { browserServer.stop() }
+
+        let browserEntry = makeBrowserDescriptor(endpoint: browserServer.urlString, frame: viewportFrame)
+        try writeSurfaceManifest([browserEntry], pid: chromeApp.pid, to: dir)
+        let registry = SurfaceRegistry(directory: dir)
+        let client = SurfaceClient(registry: registry, timeout: 0.5, cooldown: 0)
+
+        let validHit = await client.resolveTarget(
+            at: CGPoint(x: 170, y: 168), lookup: .click, app: chromeApp, window: chromeWindow,
+            frozenLookup: .live, snapshot: nil
+        ) { nil }
+        XCTAssertFalse(validHit.allowDevToolsInspect)
+        XCTAssertEqual(validHit.target.dom?.selector, "#buy-plan")
+        XCTAssertEqual(validHit.target.surface?.surfaceKind, "browser")
+        XCTAssertEqual(validHit.target.webArea, viewportFrame)
+
+        // 2) Existing non-browser v2 surface ("web-panel") identity protection stays intact on failure:
+        //    never calls live AX and keeps frozen surface metadata + intersection clip.
+        let panelServer = try StubLoopbackServer {
+            .json(200, #"{"tag":"div","frame":{"x":10,"y":10,"width":40,"height":40},"sessionId":"other","generation":99}"#)
+        }
+        defer { panelServer.stop() }
+
+        let panelApp = AppInfo(name: "Studio", bundleId: "com.example.studio", pid: 48211)
+        let panelFrame = CGRect(x: 140, y: 160, width: 600, height: 500)
+        var panelEntry = SurfaceDescriptor(
+            id: "cef-panel-1",
+            label: "API Panel",
+            windowId: chromeWindow.id,
+            frame: SurfaceFrame(x: panelFrame.minX, y: panelFrame.minY, width: panelFrame.width, height: panelFrame.height),
+            hitTestUrl: panelServer.urlString,
+            token: "synthetic-bearer"
+        )
+        panelEntry.sessionId = "panel-sess-1"
+        panelEntry.generation = 3
+        panelEntry.surfaceKind = "web-panel"
+        try writeSurfaceManifest([panelEntry], pid: panelApp.pid, to: dir)
+
+        let livePanelCalls = AtomicCounter()
+        let panelWindow = chromeWindow
+        let panelFallback = await client.resolveTarget(
+            at: CGPoint(x: 220, y: 240), lookup: .click, app: panelApp, window: panelWindow,
+            frozenLookup: .live, snapshot: nil
+        ) {
+            livePanelCalls.increment()
+            return Target(mode: .element, app: panelApp, window: panelWindow, frame: panelFrame)
+        }
+        XCTAssertEqual(livePanelCalls.value, 0, "Failed non-browser v2 surface must block live AX retargeting")
+        XCTAssertFalse(panelFallback.allowDevToolsInspect)
+        XCTAssertEqual(panelFallback.target.surface?.id, "cef-panel-1")
+        XCTAssertEqual(panelFallback.target.surface?.surfaceKind, "web-panel")
+        XCTAssertEqual(panelFallback.target.frame, panelWindow.frame.intersection(panelFrame))
     }
 
     /// Runs a live round-trip from Swift `SurfaceClient` (using production 150 ms timeout budget)

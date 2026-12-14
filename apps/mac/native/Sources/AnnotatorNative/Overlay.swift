@@ -235,14 +235,11 @@ final class OverlayController {
         freeze(target)
     }
 
-    private enum Lookup { case hover, click, region }
-
     /// Checks registered offscreen webview surfaces first (for both live hover and click/frozen windows),
     /// then falls back to Accessibility and (on click) Chrome DevTools.
-    private func resolve(_ point: CGPoint, for lookup: Lookup) async -> Target? {
+    private func resolve(_ point: CGPoint, for lookup: TargetLookup) async -> Target? {
         let frozenWindow = frozen.window(at: point)
         let frozenLookup = frozen.lookup(point)
-        let mappedTarget: Target? = if case .mapped(let target, _) = frozenLookup { target } else { nil }
 
         let owner: (AppInfo, WindowInfo)?
         if let app = frozenWindow?.app, let window = frozenWindow?.window {
@@ -251,48 +248,22 @@ final class OverlayController {
             owner = await reader.window(at: point)
         }
         guard let (app, window) = owner else { return nil }
-        let candidateSurface = await surfaces.surface(
-            at: point, pid: app.pid, window: window, windowIsMenu: frozenWindow?.menu ?? false,
-            snapshot: stills.isEmpty ? nil : frozenSurfaces)
-        let browserViewport = mappedTarget?.outerWebArea ?? mappedTarget?.webArea
-        let surface = candidateSurface?.accepted(forBrowserViewport: browserViewport)
-        if let surface {
-            if let hit = await surfaces.hitTest(
-                at: point, app: app, window: window, surface: surface,
-                axFallback: mappedTarget, allowCooldown: lookup == .hover)
-            {
-                return hit
-            }
-            // Never replace a failed identity check with live data from a different document.
-            if surface.sessionId != nil || surface.generation != nil {
-                var fallback = mappedTarget ?? Target(mode: .window, app: app, window: window, frame: window.frame)
-                fallback.surface = surface.info
-                fallback.frame = fallback.frame.intersection(surface.frame)
-                return fallback
-            }
-        }
 
-        // Menus can close after freezing. A mapped web area also suffices for a region.
-        var target: Target
-        if case .mapped(let mapped, let menu) = frozenLookup,
-            menu || lookup == .hover || (lookup == .region && mapped.webUrl != nil)
-        {
-            target = mapped
-        } else if let live = await reader.target(at: point, text: lookup == .click),
-            live.app.pid == app.pid, live.window.id == window.id
-        {
-            target = live
-            target.window.frame = window.frame
-        } else {
-            target = mappedTarget ?? Target(mode: .window, app: app, window: window, frame: window.frame)
+        let resolved = await surfaces.resolveTarget(
+            at: point,
+            lookup: lookup,
+            app: app,
+            window: window,
+            frozenLookup: frozenLookup,
+            windowIsMenu: frozenWindow?.menu ?? false,
+            snapshot: stills.isEmpty ? nil : frozenSurfaces
+        ) { [reader] in
+            await reader.target(at: point, text: lookup == .click)
         }
-        // A v1 miss still bounds the AX fallback to the advertised viewport,
-        // while a rejected browser surface is dropped completely so AX webArea stays authoritative.
-        target = target.applyingFallbackSurface(surface)
-        guard lookup == .click else { return target }
+        guard resolved.allowDevToolsInspect else { return resolved.target }
         let appKitPoint = Geometry.appKit(fromTopLeft: CGRect(origin: point, size: .zero), mainScreenHeight: NSScreen.mainHeight).origin
         let scale = NSScreen.screens.first { $0.frame.contains(appKitPoint) }?.backingScaleFactor ?? 2
-        return await devTools.inspect(target, at: point, scale: Double(scale))
+        return await devTools.inspect(resolved.target, at: point, scale: Double(scale))
     }
 
     private func selectRegion(_ rect: CGRect) async {

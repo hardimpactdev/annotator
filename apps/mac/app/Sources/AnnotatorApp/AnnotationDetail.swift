@@ -40,7 +40,7 @@ struct AnnotationDetail: View {
                             if pin != .null { DeliveryDetails(pin: pin) }
                         }
                         KitGroup("Context") {
-                            ForEach(properties(item), id: \.0) { label, value in KitFieldRow(label, value: value, lines: 4) }
+                            ForEach(Self.properties(item), id: \.0) { label, value in KitFieldRow(label, value: value, lines: 4) }
                         }
                         Text(item["id"].string).font(.kitDetail).foregroundStyle(.tertiary).textSelection(.enabled).padding(.horizontal, Kit.rowInset)
                     }.frame(maxWidth: 600, alignment: .leading).padding(Kit.columnMargin).padding(.bottom, 28)
@@ -73,8 +73,10 @@ struct AnnotationDetail: View {
         }
         .annotationDeleteDialog(model, id: $deleting)
     }
-    private func properties(_ item: JSON) -> [(String, String)] {
-        var rows = [("Status", AnnotationCollection.statusTitle(item["status"].string)), ("Project", item["native"]["project"].string), ("Element", item["element"].string), ("Component", item["component"].string), ("React", item["react"].string), ("Selector", item["native"]["dom"]["selector"].string), ("Path", item["elementPath"].string), ("URL", item["url"].string), ("Window", item["pathname"].string), ("Surface", item["native"]["surface"]["label"].string), ("App", item["native"]["app"]["name"].string), ("Bundle ID", item["native"]["app"]["bundleId"].string), ("Mode", item["native"]["mode"].string.capitalized), ("Screen", item["screenSize"].string)]
+    static func properties(_ item: JSON) -> [(String, String)] {
+        let title = item["native"]["window"]["title"].string.trimmingCharacters(in: .whitespacesAndNewlines)
+        let window = title.isEmpty ? item["pathname"].string : title
+        var rows = [("Status", AnnotationCollection.statusTitle(item["status"].string)), ("Project", item["native"]["project"].string), ("Element", item["element"].string), ("Component", item["component"].string), ("React", item["react"].string), ("Selector", item["native"]["dom"]["selector"].string), ("Path", item["elementPath"].string), ("URL", item["url"].string), ("Window", window), ("Surface", item["native"]["surface"]["label"].string), ("App", item["native"]["app"]["name"].string), ("Bundle ID", item["native"]["app"]["bundleId"].string), ("Mode", item["native"]["mode"].string.capitalized), ("Screen", item["screenSize"].string)]
         let box = item["boundingBox"]
         if box != .null { rows.append(("Bounds", "\(box["x"].int), \(box["y"].int) · \(box["width"].int) × \(box["height"].int) pt")) }
         for (label, key) in [("Created", "createdAt"), ("Claimed", "claimedAt"), ("Completed", "completedAt")] {

@@ -1,3 +1,4 @@
+import { resolveWebAnchor } from "../web-anchor";
 import { retryAnnotation, deliveryMode } from "../sync";
 import { useStore } from "../core/store";
 import { annotations } from "../state";
@@ -180,8 +181,10 @@ export default function AnnotationPopup({
     const stackGap = 10;
     const boxHeight = pad * 2 + fieldHeight + stackGap + controlSize;
     const fieldWidth = POPUP_WIDTH - pad * 2;
-    const anchorX = percentToViewportX(draft.x);
-    const anchorY = draft.isFixed ? draft.y : draft.y - window.scrollY;
+    const pin = draft.webAnchor && resolveWebAnchor(draft.webAnchor);
+    const point = pin?.quality === "unanchored" ? undefined : pin;
+    const anchorX = point?.x ?? percentToViewportX(draft.x);
+    const anchorY = point?.y ?? (draft.isFixed ? draft.y : draft.y - window.scrollY);
     const position = popupPosition(anchorX, anchorY, {
         width: POPUP_WIDTH,
         height: Math.max(POPUP_HEIGHT, popupHeight),

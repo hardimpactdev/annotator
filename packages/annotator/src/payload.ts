@@ -13,6 +13,7 @@ type ContextFields = Pick<
     | "scrollOffset"
     | "breakpoint"
     | "screenshot"
+    | "webAnchor"
     | "boundingBox"
     | "elementPath"
     | "isFixed"
@@ -34,6 +35,7 @@ export function annotationContextFields(current: AnnotationDraft | Annotation): 
         scrollOffset: current.scrollOffset,
         breakpoint: current.breakpoint,
         screenshot: current.screenshot,
+        webAnchor: current.webAnchor,
         boundingBox: current.boundingBox,
         elementPath: current.elementPath,
         isFixed: current.isFixed,
@@ -89,7 +91,9 @@ export function annotationMetadataRows(
         });
     };
 
-    for (const [key, value] of Object.entries(payload.metadata ?? {})) add(key, value);
+    for (const [key, value] of Object.entries(payload.metadata ?? {})) {
+        if (key !== "connAnchor") add(key, value);
+    }
     add("URL", payload.url);
     add("Route", payload.route);
     add("Controller", payload.controller);

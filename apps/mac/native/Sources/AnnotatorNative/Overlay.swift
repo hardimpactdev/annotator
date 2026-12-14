@@ -229,8 +229,9 @@ final class OverlayController {
     private func selectElement(at point: CGPoint) async {
         // Hit-test again at the click point, so a stale hover result is never used.
         let session = generation
-        guard let target = await resolve(point, for: .click), session == generation, isVisible else { return }
+        guard var target = await resolve(point, for: .click), session == generation, isVisible else { return }
         guard case .hovering = state else { return }
+        target.clickPoint = point
         freeze(target)
     }
 

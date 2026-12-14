@@ -39,7 +39,7 @@ Write one JSON file per running process under Annotator's runtime directory:
 | --- | --- | --- |
 | `pid` | yes | Process ID of the desktop app. Must match `<pid>` in the filename and the topmost window's `kCGWindowOwnerPID`. |
 | `surfaces[].id` | yes | Non-empty surface identifier passed back as `surfaceId`. |
-| `surfaces[].label` | no | Human-readable panel/surface name (shown in the overlay label, `pathname`, and `native.surface.label`). |
+| `surfaces[].label` | no | Human-readable panel/surface name (shown in the overlay and stored in `native.surface.label`). |
 | `surfaces[].windowId` | no | Optional `CGWindowID` to restrict matching to a specific window when an app has multiple windows. |
 | `surfaces[].frame` | yes | Active surface rect in global top-left screen points (`CoreGraphics` / `Accessibility` coordinates). Must be at least `2 × 2` pt. |
 | `surfaces[].hitTestUrl` | yes | Loopback-only HTTP(S) URL (`127.0.0.1`, `::1`, or `localhost`). No userinfo, query string, or fragment. Non-loopback URLs are rejected. |
@@ -137,7 +137,100 @@ Only the ownership fields and `documentGeneration` join the existing `native.sur
 
 Annotator removes credentials, fragments and sensitive query parameters from surface and Accessibility URLs before setting both `url` and `native.webUrl`. For example, `http://127.0.0.1:8080/view?bridge_token=example&page=2#details` becomes `http://127.0.0.1:8080/view?page=2`. If the sanitized URL exceeds 1,000 characters, Annotator drops the query first and shortens the path only if needed. An unusable URL leaves `native.webUrl` null and uses the app URL for routing.
 
-## 4. Overlay, Record & Fallback
+## 4. Web anchor v1
+
+A web hit tester can add `webAnchor` to a v1 or v2 reply. The web overlay and
+DevTools probe use the same format. The annotation carries it at the top level.
+The version belongs to the anchor alone. Missing, unsupported or malformed
+anchors do not invalidate the hit or bypass its identity checks.
+
+```json
+{
+  "webAnchor": {
+    "version": 1,
+    "pathname": "/pricing",
+    "selector": "#buy",
+    "shadowPath": ["#card"],
+    "boundingBox": { "x": 100, "y": 120, "width": 200, "height": 40 },
+    "x": 15, "y": 450,
+    "fx": 0.25, "fy": 0.75,
+    "scrollX": 0, "scrollY": 300,
+    "viewportWidth": 1000, "viewportHeight": 600,
+    "isFixed": true,
+    "tag": "button",
+    "connAnchor": { "v": 1, "selector": "#card >>> #buy", "fx": 0.25, "fy": 0.75 }
+  }
+}
+```
+
+All numbers must be finite. Use the outer page's CSS viewport, before any
+conversion to screen points or device pixels.
+
+| Field | Meaning |
+| --- | --- |
+| `version` | Integer `1`. |
+| `pathname` | The URL's encoded path, including the leading slash. Use `/` at the root. Exclude credentials, query and fragment. The sanitized document URL takes precedence. |
+| `selector` | A unique CSS selector in the final root. Prefer a unique ID or test ID. Check structural paths for uniqueness. Omit for geometry alone. |
+| `framePath` | Optional iframe selectors, outermost first. Enter only same-origin documents. A frame selector may join open shadow hosts with ` >>> `. |
+| `shadowPath` | Optional CSS selectors for open shadow hosts in the final document, outermost first. Enter each root before querying the next selector. |
+| `boundingBox` | Unrounded viewport `x`, `y`, positive `width` and `height` in CSS pixels. Include enclosing frame offsets and scale. |
+| `x`, `y` | `100 * clientX / viewportWidth` (0–100) and `clientY + scrollY` in document CSS pixels, even for fixed elements. |
+| `fx`, `fy` | Click fractions within the box (0–1), measured from its top left. |
+| `scrollX`, `scrollY`, `viewportWidth`, `viewportHeight` | Page scroll offsets and positive viewport dimensions at capture, in CSS pixels. |
+| `isFixed` | Boolean. A fixed or sticky shell keeps the viewport Y on fallback. |
+| `tag`, `text`, `modal` | Optional replay checks. Use the local tag name, a short whitespace-normalized text sample for positional selectors, and `true` for modal content. |
+| `connAnchor` | Optional Commander projection described below. |
+| `region` | Optional normalized viewport rectangle for a drag. |
+| `viewportOnly` | Optional `true` for legacy or Accessibility estimates. Use viewport points as units and zero scroll when CSS metrics are unavailable. Only the ratios are meaningful. |
+
+The browser package exports `buildWebAnchor(element, clientX, clientY)` and
+`resolveWebAnchor(anchor)`. Pass the click in the caller's viewport. For a
+frame, pass its inner target and the click in the outer viewport. The builder
+returns no anchor if it cannot form a unique path.
+
+### Record and Commander compatibility
+
+For a web capture, top-level `pathname` holds the page path. Window titles and
+surface labels stay in `native.window` and `native.surface`. A native capture
+keeps its original screen `boundingBox`, display `screenSize`, surface frame
+and screenshot. Use only `webAnchor` for web geometry. Without a known path
+or viewport, keep the evidence and omit the anchor.
+
+Copy `x` and `isFixed` to the record. Commander reads the record's `y` as
+`webAnchor.y - scrollY` for fixed pins and `webAnchor.y` otherwise. Copy
+`connAnchor` to `metadata.connAnchor`, keeping host metadata. It has exactly
+`{ v: 1, selector, fx, fy }`. Join the shadow hosts and target with a literal
+` >>> `. Commander cannot traverse frames with this selector. Omit this projection
+for frames, regions and viewport estimates.
+
+For Option-drag, intersect the screen rectangle with the registered viewport.
+Divide its local left and width by viewport width, and its local top and height
+by viewport height. Store the result as `region: { rx, ry, rw, rh }`, with all
+values in 0–1 and positive dimensions. Use the clipped center as the point.
+Keep the full original drag in the record. Discard the midpoint element's selector.
+
+### Replay outcomes
+
+Check the document and origin before replay. The resolver checks the pathname.
+Call it again after scroll, resize or a DOM change. The result uses viewport CSS
+pixels. Quality describes the current replay attempt, never a promise at capture.
+
+- **`exact`** returns the live element, box and point. Every selector must
+  match exactly one element in its root. Verify any supplied tag, text and modal
+  context. Apply the fractions to the live box after layout and zoom changes.
+- **`approximate`** returns a box and point without an element. On missing,
+  changed or ambiguous targets, use the X percentage and horizontal scroll
+  delta, plus document Y minus current scroll. For fixed content use capture
+  scroll instead. Scale regions and viewport-only estimates to the current viewport.
+- **`unanchored`** returns no point. Keep the screenshot and comment without a
+  marker for missing or invalid geometry, unknown versions, another path, a
+  hidden target, an inaccessible frame or a closed modal. Never draw a pin on
+  a guessed element.
+
+The shared examples live in [web-anchors.json](../../../packages/annotator/tests/web-anchors.json).
+Both the browser tests and Swift XCTest read this file.
+
+## 5. Overlay, Record & Fallback
 
 - **Overlay:** highlights the exact DOM `frame` with label `<App> · <Surface> · <element> [· <Component>]`.
 - **Annotation record:** keeps both the DOM fields (`element`, `elementPath`, `url`, `component`, `react`, `components`, `appearance`, `native.dom`) and full parent desktop app context (`native.app`, `native.window`, `native.surface`, and any `native.ax` path).

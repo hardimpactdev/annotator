@@ -234,6 +234,38 @@ try {
     const nothing = await fetch(`${url}?origin=null`, { method: "DELETE" });
     assert.deepEqual((await nothing.json()).data.removedIds, []);
 
+    // Page deletion must not share a root path across sites or with native captures.
+    const site = "http://localhost:5173";
+    const pageStore = await start(["--store", join(dir, "pages")]);
+    const pages = pageStore.url;
+    for (const record of [
+        { id: "desktop", url: site + "/", native: { window: { title: "Console" } } },
+        { id: "remote", url: "http://localhost:5174/" },
+        { id: "other", url: site + "/other", pathname: "/other" },
+        { id: "legacy" },
+        { id: "here", url: site + "/?page=2#top" },
+    ]) {
+        assert.equal(
+            (await post(pages, { pathname: "/", comment: "Keep scope", ...record })).status,
+            201,
+        );
+    }
+    const removePage = async (query = "", headers = {}) => {
+        const response = await fetch(pages + "?pathname=/" + query, { method: "DELETE", headers });
+        assert.equal(response.status, 200);
+        return (await response.json()).data.removedIds;
+    };
+    assert.deepEqual(await removePage(), ["legacy"]);
+    assert.deepEqual(await removePage("&origin=" + encodeURIComponent(site)), ["here"]);
+    await post(pages, { id: "old-client", url: site + "/", pathname: "/", comment: "Old client" });
+    assert.deepEqual(await removePage("", { Origin: site }), ["old-client"]);
+    assert.deepEqual((await list(pages)).map((a) => a.id).sort(), ["desktop", "other", "remote"]);
+    assert.deepEqual((await (await fetch(pages)).json()).meta.deletedIds.sort(), [
+        "here",
+        "legacy",
+        "old-client",
+    ]);
+
     // The skill text stays valid shell in a folder with a quote or a dollar sign.
     const odd = join(dir, "it's $& here");
     await mkdir(odd);

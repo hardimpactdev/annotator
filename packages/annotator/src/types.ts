@@ -1,3 +1,5 @@
+import type { WebAnchor } from "./web-anchor";
+
 export type AnnotationRect = {
     x: number;
     y: number;
@@ -48,6 +50,7 @@ export type Annotation = {
     elementPath: string;
     timestamp: number;
     status?: AnnotationStatus;
+    webAnchor?: WebAnchor;
     boundingBox?: AnnotationRect;
     isFixed?: boolean;
     url?: string;
@@ -76,6 +79,7 @@ export type AnnotationDraft = {
     clientY: number;
     element: string;
     elementPath: string;
+    webAnchor?: WebAnchor;
     boundingBox: AnnotationRect;
     isFixed: boolean;
     /** Host context from the `metadata` hook. */

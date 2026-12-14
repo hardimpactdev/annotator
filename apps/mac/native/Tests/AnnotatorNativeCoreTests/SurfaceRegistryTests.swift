@@ -350,7 +350,7 @@ struct SurfaceRegistryTests {
         #expect(annotation.element == #"button#send-btn "Send Request""#)
         #expect(annotation.elementPath == "#toolbar > button.send")
         #expect(annotation.url == "http://127.0.0.1:5173/api")
-        #expect(annotation.pathname == "CanvasApp — Workspace — API Panel")
+        #expect(annotation.pathname == "/api")
         #expect(annotation.boundingBox == Annotation.Box(CGRect(x: 960, y: 130, width: 84, height: 32)))
         #expect(annotation.component == "src/panels/ApiPanel.tsx:42")
         #expect(annotation.react == "<SendButton>")
@@ -571,6 +571,10 @@ final class SurfacePrivacyTests: XCTestCase {
             {"tag":"button","frame":{"x":110,"y":110,"width":40,"height":40},
              "url":"https://example.test/wrong?key=synthetic-key",
              "documentUrl":"http://user:synthetic-pass@127.0.0.1:8080/view?bridge_token=synthetic-token&page=2&tab=settings#synthetic",
+             "webAnchor":{"version":1,"pathname":"/view","selector":"#action",
+               "boundingBox":{"x":20,"y":20,"width":80,"height":80},
+               "x":5,"y":340,"fx":0.25,"fy":0.25,"scrollX":0,"scrollY":300,
+               "viewportWidth":800,"viewportHeight":800,"isFixed":false},
              "sessionId":"synthetic-session","generation":7,"documentGeneration":19,
              "surfaceKind":"web-panel","threadId":" thread-2 ","isPreviewRoute":false}
             """#)
@@ -592,11 +596,16 @@ final class SurfacePrivacyTests: XCTestCase {
         let expected = "http://127.0.0.1:8080/view?page=2&tab=settings"
         XCTAssertEqual(target.webUrl, expected)
         XCTAssertNotNil(target.dom)
+        XCTAssertEqual(target.webAnchor?.connAnchor?.selector, "#action")
         let drag = CGRect(x: 80, y: 100, width: 80, height: 40)
         let region = target.region(drag)
         XCTAssertEqual(region.captureRect(on: window.frame), CGRect(x: 100, y: 100, width: 60, height: 40))
         let record = Annotation(comment: "Test", target: region, screenSize: .zero, screenshot: nil)
         XCTAssertEqual(record.native.mode, .region)
+        XCTAssertEqual(record.webAnchor?.region, WebAnchor.Region(rx: 0, ry: 0, rw: 0.15, rh: 0.1))
+        XCTAssertEqual(record.webAnchor?.boundingBox.width, 120)
+        XCTAssertEqual(record.webAnchor?.y, 340)
+        XCTAssertNil(record.metadata)
         XCTAssertEqual(record.native.crossesWindowBoundary, true)
         XCTAssertEqual(record.url, expected)
         XCTAssertEqual(record.native.webUrl, expected)

@@ -1,0 +1,298 @@
+[
+    {
+        "name": "scrolled",
+        "quality": "exact",
+        "webAnchor": {
+            "version": 1,
+            "pathname": "/pricing",
+            "boundingBox": {
+                "x": 100,
+                "y": 120,
+                "width": 200,
+                "height": 40
+            },
+            "x": 15,
+            "y": 450,
+            "fx": 0.25,
+            "fy": 0.75,
+            "scrollX": 0,
+            "scrollY": 300,
+            "viewportWidth": 1000,
+            "viewportHeight": 600,
+            "isFixed": false,
+            "tag": "button",
+            "selector": "#buy",
+            "connAnchor": {
+                "v": 1,
+                "selector": "#buy",
+                "fx": 0.25,
+                "fy": 0.75
+            }
+        }
+    },
+    {
+        "name": "fixed shadow",
+        "quality": "exact",
+        "webAnchor": {
+            "version": 1,
+            "pathname": "/pricing",
+            "boundingBox": {
+                "x": 100,
+                "y": 120,
+                "width": 200,
+                "height": 40
+            },
+            "x": 15,
+            "y": 450,
+            "fx": 0.25,
+            "fy": 0.75,
+            "scrollX": 0,
+            "scrollY": 300,
+            "viewportWidth": 1000,
+            "viewportHeight": 600,
+            "isFixed": true,
+            "shadowPath": ["#card"],
+            "tag": "button",
+            "selector": "#buy",
+            "connAnchor": {
+                "v": 1,
+                "selector": "#card >>> #buy",
+                "fx": 0.25,
+                "fy": 0.75
+            }
+        }
+    },
+    {
+        "name": "frame",
+        "quality": "exact",
+        "webAnchor": {
+            "version": 1,
+            "pathname": "/pricing",
+            "boundingBox": {
+                "x": 522,
+                "y": 112,
+                "width": 100,
+                "height": 40
+            },
+            "x": 54.7,
+            "y": 442,
+            "fx": 0.25,
+            "fy": 0.75,
+            "scrollX": 0,
+            "scrollY": 300,
+            "viewportWidth": 1000,
+            "viewportHeight": 600,
+            "isFixed": false,
+            "framePath": ["#checkout"],
+            "selector": "#buy",
+            "tag": "button"
+        }
+    },
+    {
+        "name": "duplicate",
+        "quality": "approximate",
+        "webAnchor": {
+            "version": 1,
+            "pathname": "/pricing",
+            "boundingBox": {
+                "x": 100,
+                "y": 120,
+                "width": 200,
+                "height": 40
+            },
+            "x": 15,
+            "y": 450,
+            "fx": 0.25,
+            "fy": 0.75,
+            "scrollX": 0,
+            "scrollY": 300,
+            "viewportWidth": 1000,
+            "viewportHeight": 600,
+            "isFixed": false,
+            "selector": ".same",
+            "connAnchor": {
+                "v": 1,
+                "selector": ".same",
+                "fx": 0.25,
+                "fy": 0.75
+            }
+        }
+    },
+    {
+        "name": "removed",
+        "quality": "approximate",
+        "webAnchor": {
+            "version": 1,
+            "pathname": "/pricing",
+            "boundingBox": {
+                "x": 100,
+                "y": 120,
+                "width": 200,
+                "height": 40
+            },
+            "x": 15,
+            "y": 450,
+            "fx": 0.25,
+            "fy": 0.75,
+            "scrollX": 0,
+            "scrollY": 300,
+            "viewportWidth": 1000,
+            "viewportHeight": 600,
+            "isFixed": false,
+            "selector": "#old",
+            "connAnchor": {
+                "v": 1,
+                "selector": "#old",
+                "fx": 0.25,
+                "fy": 0.75
+            }
+        }
+    },
+    {
+        "name": "wrong page",
+        "quality": "unanchored",
+        "webAnchor": {
+            "version": 1,
+            "pathname": "/plans",
+            "boundingBox": {
+                "x": 100,
+                "y": 120,
+                "width": 200,
+                "height": 40
+            },
+            "x": 15,
+            "y": 450,
+            "fx": 0.25,
+            "fy": 0.75,
+            "scrollX": 0,
+            "scrollY": 300,
+            "viewportWidth": 1000,
+            "viewportHeight": 600,
+            "isFixed": false,
+            "selector": "#buy",
+            "connAnchor": {
+                "v": 1,
+                "selector": "#buy",
+                "fx": 0.25,
+                "fy": 0.75
+            }
+        }
+    },
+    {
+        "name": "hidden modal",
+        "quality": "unanchored",
+        "webAnchor": {
+            "version": 1,
+            "pathname": "/pricing",
+            "boundingBox": {
+                "x": 100,
+                "y": 120,
+                "width": 200,
+                "height": 40
+            },
+            "x": 15,
+            "y": 450,
+            "fx": 0.25,
+            "fy": 0.75,
+            "scrollX": 0,
+            "scrollY": 300,
+            "viewportWidth": 1000,
+            "viewportHeight": 600,
+            "isFixed": false,
+            "modal": true,
+            "selector": "#confirm",
+            "connAnchor": {
+                "v": 1,
+                "selector": "#confirm",
+                "fx": 0.25,
+                "fy": 0.75
+            }
+        }
+    },
+    {
+        "name": "region",
+        "quality": "approximate",
+        "webAnchor": {
+            "version": 1,
+            "pathname": "/pricing",
+            "boundingBox": {
+                "x": 100,
+                "y": 120,
+                "width": 200,
+                "height": 60
+            },
+            "x": 20,
+            "y": 450,
+            "fx": 0.5,
+            "fy": 0.5,
+            "scrollX": 0,
+            "scrollY": 300,
+            "viewportWidth": 1000,
+            "viewportHeight": 600,
+            "isFixed": false,
+            "region": {
+                "rx": 0.1,
+                "ry": 0.2,
+                "rw": 0.2,
+                "rh": 0.1
+            }
+        }
+    },
+    {
+        "name": "legacy viewport",
+        "quality": "approximate",
+        "webAnchor": {
+            "version": 1,
+            "pathname": "/pricing",
+            "boundingBox": {
+                "x": 100,
+                "y": 120,
+                "width": 200,
+                "height": 40
+            },
+            "x": 15,
+            "y": 150,
+            "fx": 0.25,
+            "fy": 0.75,
+            "scrollX": 0,
+            "scrollY": 0,
+            "viewportWidth": 1000,
+            "viewportHeight": 600,
+            "isFixed": false,
+            "viewportOnly": true
+        }
+    },
+    {
+        "name": "reordered shadow hosts",
+        "quality": "approximate",
+        "webAnchor": {
+            "version": 1,
+            "pathname": "/pricing",
+            "boundingBox": {
+                "x": 100,
+                "y": 120,
+                "width": 200,
+                "height": 40
+            },
+            "x": 15,
+            "y": 450,
+            "fx": 0.25,
+            "fy": 0.75,
+            "scrollX": 0,
+            "scrollY": 300,
+            "viewportWidth": 1000,
+            "viewportHeight": 600,
+            "isFixed": false,
+            "tag": "button",
+            "selector": "#buy",
+            "connAnchor": {
+                "v": 1,
+                "selector": "#plans > my-card:nth-of-type(2) >>> #buy",
+                "fx": 0.25,
+                "fy": 0.75
+            },
+            "shadowPath": ["#plans > my-card:nth-of-type(2)"],
+            "text": "Buy Pro"
+        }
+    }
+]

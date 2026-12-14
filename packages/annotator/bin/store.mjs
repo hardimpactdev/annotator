@@ -271,12 +271,15 @@ export class AnnotationStore {
         this.deletedIds = deleted;
     }
     remove(id, pathname, origin) {
-        const removed = this.list().filter(
-            (annotation) =>
-                (id === undefined || annotation.id === id) &&
-                (pathname === undefined || annotation.pathname === pathname) &&
-                (origin === undefined || originOf(annotation.url) === origin),
-        );
+        const removed = this.list().filter((annotation) => {
+            if (id !== undefined && annotation.id !== id) return false;
+            if (pathname !== undefined) {
+                if (annotation.native || annotation.pathname !== pathname) return false;
+                // Without a site, only legacy records without a URL can match.
+                if (origin === undefined) return !annotation.url;
+            }
+            return origin === undefined || originOf(annotation.url) === origin;
+        });
         this.rememberDeleted(removed.map((annotation) => annotation.id));
         for (const annotation of removed)
             unlinkSync(join(this.path, folderFor(annotation.status), `${annotation.id}.json`));

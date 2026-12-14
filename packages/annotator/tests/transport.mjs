@@ -109,7 +109,12 @@ try {
             await delivered;
             assert.equal(posts.length, 1);
             assert.equal(posts[0].channel, "design", "The saved field reaches the transport");
-            assert.deepEqual(posts[0].metadata, { session: "s-1", tag: "H1", pathname: "/" });
+            assert.deepEqual(posts[0].metadata, {
+                session: "s-1",
+                tag: "H1",
+                pathname: "/",
+                connAnchor: posts[0].webAnchor.connAnchor,
+            });
             assert.equal(posts[0].threadId, undefined);
             // Recheck immediately before sending, even if settings previously passed.
             enabled = false;

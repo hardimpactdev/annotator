@@ -206,7 +206,8 @@ function endpointUrl(endpoint: string, segment = "", query: Record<string, strin
 }
 function siteOf(url: string): string | undefined {
     try {
-        return new URL(url, window.location.href).origin;
+        const { origin } = new URL(url);
+        return origin === "null" ? undefined : origin;
     } catch {
         return undefined;
     }
@@ -238,7 +239,7 @@ function receive(value: unknown): Annotation | null {
         return null;
     revisions.set(annotation.id, annotation.revision);
     // A shared server also holds other sites and desktop apps. Do not cache their records.
-    if (isOtherSite(annotation.url)) return annotation;
+    if ("native" in annotation || isOtherSite(annotation.url)) return annotation;
     // Update all paths, including pages not currently mounted, before advancing the event cursor.
     const path = annotation.pathname || window.location.pathname;
     const cached = loadAnnotations(path);
@@ -515,21 +516,24 @@ async function removeLocalAnnotations(scope: RemovalScope): Promise<boolean> {
     try {
         await mutateLocal(endpoint, async () => {
             if (id) return remove(endpointUrl(endpoint, id));
-            if (pathname !== undefined) return remove(endpointUrl(endpoint, "", { pathname }));
-            if (origin === undefined) return remove(endpoint);
-            // An older server ignores "origin" and clears the whole store. So ask the server
-            // first, right before the request, and remove one by one when it cannot do this.
+            if (origin === undefined && pathname === undefined) return remove(endpoint);
+            // Older servers can ignore scope or include native records. Check before each bulk delete.
+            const site = origin ?? window.location.origin;
             const list = (await request(endpointUrl(endpoint, "", { screenshots: "0" }))) as {
                 annotations?: unknown[];
                 data?: unknown[];
-                meta?: { removesBySite?: boolean };
+                meta?: { removesBySite?: boolean; removesWebPages?: boolean };
             };
-            if (list.meta?.removesBySite === true)
-                return remove(endpointUrl(endpoint, "", { origin }));
+            if (pathname !== undefined && list.meta?.removesWebPages === true)
+                return remove(endpointUrl(endpoint, "", { pathname, origin: site }));
+            if (pathname === undefined && list.meta?.removesBySite === true)
+                return remove(endpointUrl(endpoint, "", { origin: site }));
             for (const value of list.annotations ?? list.data ?? []) {
                 const record = parseAnnotation(value);
-                if (record?.url && siteOf(record.url) === origin)
-                    await remove(endpointUrl(endpoint, record.id));
+                if (!record?.url || siteOf(record.url) !== site) continue;
+                if (pathname !== undefined && ("native" in record || record.pathname !== pathname))
+                    continue;
+                await remove(endpointUrl(endpoint, record.id));
             }
         });
         return true;

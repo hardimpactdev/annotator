@@ -74,6 +74,20 @@ try {
         }
     }
 
+    for (const tag of ["form", "iframe"]) {
+        const result = await page.evaluate((tag) => {
+            const named = document.createElement(tag);
+            named.name = "host";
+            document.body.append(named);
+            const target = document.querySelector("#buy");
+            const anchor = window.api.buildWebAnchor(target, 150, 150);
+            const pin = window.api.resolveWebAnchor(anchor);
+            named.remove();
+            return [anchor.selector, pin.quality, pin.element === target];
+        }, tag);
+        assert.deepEqual(result, ["#buy", "exact", true], tag);
+    }
+
     const frameResult = await page.evaluate(() => {
         const { buildWebAnchor, resolveWebAnchor } = window.api;
         const frame = document.querySelector("iframe");

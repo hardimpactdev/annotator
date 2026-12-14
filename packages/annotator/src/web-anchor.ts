@@ -75,23 +75,31 @@ function localSelector(element: Element, root: Document | ShadowRoot): string | 
     return unique(root, selector) === element ? selector : undefined;
 }
 
+// Named elements can expose document.host, even when the root is not a shadow root.
+function shadowHost(root: Node): Element | null {
+    if (root?.nodeType !== 11) return null;
+    const host = (root as ShadowRoot).host;
+    return host?.nodeType === 1 ? host : null;
+}
+
 function selectorPath(el: Element): string[] | undefined {
     const path: string[] = [];
     for (;;) {
         const root = el.getRootNode() as Document | ShadowRoot;
-        if (root !== el.ownerDocument && (!("host" in root) || root.mode !== "open")) return;
+        const host = shadowHost(root);
+        if (root !== el.ownerDocument && (!host || (root as ShadowRoot).mode !== "open")) return;
         const part = localSelector(el, root);
         if (!part) return;
         path.unshift(part);
-        if (!("host" in root)) return path;
-        el = root.host;
+        if (!host) return path;
+        el = host;
     }
 }
 
 function ancestor(el: Element, selector: string): Element | undefined {
     for (let node: Element | null = el; node;) {
         if (node.matches(selector)) return node;
-        node = node.assignedSlot ?? node.parentElement ?? (node.getRootNode() as ShadowRoot).host;
+        node = node.assignedSlot ?? node.parentElement ?? shadowHost(node.getRootNode());
     }
 }
 

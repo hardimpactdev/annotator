@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -87,7 +88,7 @@ async function queue(t) {
                 assert.doesNotMatch(JSON.stringify(reply), /screenshot|base64/);
             return JSON.parse(content[0].text);
         };
-        return { initialize, rpc, call };
+        return { initialize, rpc, call, stdin: child.stdin };
     }
     return { post, get, store, client, url, home };
 }
@@ -124,7 +125,8 @@ test("claim holders persist and protect both transitions", { timeout: 15000 }, a
     }
     await post("/reserve", { id, reservedBy: "orbit" }, 409);
     await post("/annotations", { id, status: "done" }, 409);
-    await post("/annotations", { ...original, status: "resolved" }, 409);
+    assert.deepEqual(await post("/annotations", { ...original, status: "resolved" }), claimed);
+    await post("/annotations", { id, comment: "Edit" }, 409);
     await post("/annotations", { ...original, claimedBy: null }, 409);
     await post("/annotations/task/status", { status: "todo", force: true }, 409);
     assert.deepEqual(await post("/annotations", original), claimed);
@@ -169,7 +171,8 @@ test("only the reserving processor can make work eligible again", { timeout: 150
     assert.match(await post("/claim", { id, claimHolder: "processor" }, 409), /reserved/);
     await post("/release", { id, force: true }, 409);
     await post("/annotations", { id, status: "in_progress" }, 409);
-    for (const fields of [{ comment: "Edit" }, { reservedBy: null }, { status: "done" }])
+    assert.deepEqual(await post("/annotations", { ...original, status: "done" }), reserved);
+    for (const fields of [{ comment: "Edit" }, { reservedBy: null }])
         await post("/annotations", { ...original, ...fields }, 409);
     for (const status of ["todo", "in_progress", "resolved", "cancelled"])
         await post("/annotations/orbit/status", { status }, 409);
@@ -181,6 +184,82 @@ test("only the reserving processor can make work eligible again", { timeout: 150
     await post("/annotations/reserve", reservation);
     await post("/annotations/unreserve", reservation);
     assert.equal((await post("/annotations/claim", { id })).id, id);
+});
+
+test(
+    "unchanged overlay retries preserve claims and reservations",
+    { timeout: 15000 },
+    async (t) => {
+        const { post, get } = await queue(t);
+        for (const id of ["claim", "reserve"]) {
+            const overlay = { id, comment: "Original", status: "todo" };
+            await post("/annotations", overlay, 201);
+            const protectedRecord =
+                id === "claim"
+                    ? await post("/claim", { id, claimHolder: "agent" })
+                    : await post("/reserve", { id, reservedBy: "orbit" });
+            assert.deepEqual(await post("/annotations", overlay), protectedRecord);
+            assert.deepEqual(
+                await post("/annotations", { ...protectedRecord, status: "pending" }),
+                protectedRecord,
+            );
+            await post("/annotations", { ...overlay, comment: "Changed" }, 409);
+            await post(`/annotations/${id}/status`, { status: "done" }, 409);
+            assert.deepEqual(await get(id), protectedRecord);
+        }
+    },
+);
+
+test("MCP lists and claims Mac captures by native project", { timeout: 15000 }, async (t) => {
+    const { post, client, get } = await queue(t);
+    const mcp = client();
+    await mcp.initialize();
+    const id = "mac";
+    const project = "Annotator";
+    await post("/annotations", { id: "other", comment: "Other", project: "Other" }, 201);
+    const capture = await post(
+        "/annotations",
+        {
+            id,
+            comment: "Fix",
+            native: { project },
+            project: "Fallback",
+            metadata: { project: "Metadata" },
+        },
+        201,
+    );
+    assert.deepEqual(await mcp.call("list", { project }), [capture]);
+    assert.deepEqual(await mcp.call("list", { project: "Fallback" }), []);
+    assert.equal(await mcp.call("claim", { project: "Fallback" }), null);
+    await mcp.call("claim", { id, project: "Metadata" }, /409.*another project/);
+    assert.deepEqual(await get(id), capture);
+    assert.equal((await mcp.call("claim", { project })).id, id);
+    await mcp.call("release", { id, summary: "Try again" });
+    assert.equal((await mcp.call("claim", { id, project })).id, id);
+});
+
+test("MCP reports HTTP status for non-JSON errors", { timeout: 15000 }, async (t) => {
+    const { client } = await queue(t);
+    const upstream = createServer((request, response) => {
+        if (request.url === "/health")
+            return response.end(JSON.stringify({ service: "@nckrtl/annotator" }));
+        response.writeHead(502, { "Content-Type": "text/html" });
+        response.end("<html>Bad gateway</html>");
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    t.after(() => upstream.close());
+    const mcp = client(["--url", `http://127.0.0.1:${upstream.address().port}`]);
+    await mcp.initialize();
+    await mcp.call("list", {}, /^HTTP 502$/);
+});
+
+test("MCP ignores blank input lines", { timeout: 15000 }, async (t) => {
+    const { client } = await queue(t);
+    const mcp = client();
+    await mcp.initialize();
+    mcp.stdin.write("\n  \t\r\n");
+    assert.deepEqual((await mcp.rpc("ping")).result, {});
 });
 
 test(

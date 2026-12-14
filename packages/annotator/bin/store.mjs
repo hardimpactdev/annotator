@@ -12,7 +12,9 @@ import {
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { mayBeServer } from "./lifecycle.mjs";
+import { matchesProject } from "./project.mjs";
 
+export { matchesProject };
 export const validId = (id) =>
     typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,199}$/.test(id);
 const states = {
@@ -27,8 +29,6 @@ const folderFor = (status) =>
     status === "todo" ? "todo" : status === "in_progress" ? "in-progress" : "done";
 const ownershipFields = ["claimedAt", "claimedBy", "claimHolder", "reservedAt", "reservedBy"];
 export const isProtected = (record) => record.status === "in_progress" || !!record.reservedBy;
-export const matchesProject = (record, project) =>
-    project === undefined || (record.project ?? record.metadata?.project) === project;
 /** Fields the server sets. A client cannot send them. */
 const serverFields = [
     "number",
@@ -293,12 +293,14 @@ export class AnnotationStore {
     create(body) {
         const records = this.list();
         const existing = records.find((a) => a.id === body.id);
+        // Overlay retries can include stale status and copies of server-owned fields.
         if (
             existing &&
             isProtected(existing) &&
             (existing.comment !== body.comment ||
-                Object.hasOwn(body, "status") ||
-                ownershipFields.some((field) => Object.hasOwn(body, field)))
+                ownershipFields.some(
+                    (field) => Object.hasOwn(body, field) && body[field] !== existing[field],
+                ))
         )
             return { annotation: existing, created: false, locked: true };
         if (typeof body.comment !== "string" || !body.comment.trim()) return { invalid: true };

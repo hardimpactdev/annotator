@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
+import { matchesProject } from "./project.mjs";
 
 const { values } = parseArgs({ options: { url: { type: "string" } } });
 const configured = values.url ?? process.env.ANNOTATOR_SERVER_URL;
@@ -29,12 +30,27 @@ function endpoint(value) {
     return url.origin + "/annotations";
 }
 
+async function readJson(response) {
+    const text = await response.text();
+    let result;
+    try {
+        result = JSON.parse(text);
+    } catch {
+        throw new Error(`HTTP ${response.status}${response.ok ? ": expected JSON" : ""}`);
+    }
+    if (!response.ok) {
+        const detail = typeof result?.error === "string" ? `: ${result.error}` : "";
+        throw new Error(`HTTP ${response.status}${detail}`);
+    }
+    return result;
+}
+
 async function probe(url) {
     const response = await fetch(new URL("/health", url), {
         signal: AbortSignal.timeout(2000),
         redirect: "error",
     });
-    if (!response.ok || (await response.json()).service !== "@nckrtl/annotator")
+    if ((await readJson(response))?.service !== "@nckrtl/annotator")
         throw new Error("Not an Annotator server.");
     return { url, holders: response.headers.get("Annotator-Claim-Holders") === "1" };
 }
@@ -82,9 +98,7 @@ async function request(path, body) {
         }),
     });
     if (response.status === 204) return null;
-    const result = await response.json();
-    if (!response.ok) throw new Error(`HTTP ${response.status}: ${result.error}`);
-    return result.data;
+    return (await readJson(response)).data;
 }
 
 const string = { type: "string", pattern: "\\S" };
@@ -93,7 +107,11 @@ const holder = {
     ...string,
     description: "Defaults to this MCP session. Reuse an explicit holder on subsequent calls.",
 };
-const project = { ...string, description: "Exact project or metadata.project value." };
+const project = {
+    ...string,
+    description:
+        "Exact project name from native.project, project or metadata.project, in that order.",
+};
 const flag = { type: "boolean", default: false };
 const tool = (name, description, properties, required = []) => ({
     name,
@@ -146,7 +164,7 @@ async function call(name, args) {
         return records.filter(
             (record) =>
                 (!args.status || record.status === args.status) &&
-                (!args.project || (record.project ?? record.metadata?.project) === args.project),
+                matchesProject(record, args.project),
         );
     }
     if (name === "annotations_get") {
@@ -204,6 +222,7 @@ function send(id, response) {
 }
 
 for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+    if (!line.trim()) continue;
     let message;
     try {
         message = JSON.parse(line);

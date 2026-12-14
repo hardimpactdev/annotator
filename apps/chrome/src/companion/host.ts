@@ -366,6 +366,18 @@ export class NativeCompanionHost {
         this.cancelAllPending("stale");
         this.writeIdleManifest();
 
+        // Only evaluate the first front-to-back native hint; never fall through to lower/background hints.
+        const frontHint = req.windows.length > 0 ? req.windows[0] : undefined;
+        if (frontHint?.focused === false) {
+            return {
+                active: false,
+                sessionId: this.sessionId,
+                captureId: req.captureId,
+                reason: "window-not-focused",
+            };
+        }
+        const singleFrontHints = frontHint ? [frontHint] : [];
+
         const seq = ++this.updateSequence;
         const requestId = randomUUID();
 
@@ -384,7 +396,7 @@ export class NativeCompanionHost {
                 type: "capture_activate",
                 requestId,
                 captureId: req.captureId,
-                ...(req.windows.length > 0 ? { targetWindows: req.windows } : {}),
+                ...(singleFrontHints.length > 0 ? { targetWindows: singleFrontHints } : {}),
             });
         });
 
@@ -425,7 +437,7 @@ export class NativeCompanionHost {
             seq,
             req.captureId,
             req.callerPid,
-            req.windows,
+            singleFrontHints,
             reply.surface,
             reply.matchedWindowId,
         );
@@ -548,27 +560,26 @@ export class NativeCompanionHost {
         }
     }
 
-    private resolveHintWindowId(
+    private resolveFrontHintWindowId(
         hints: CaptureWindowHint[],
         windowBounds: Rect,
         matchedWindowId?: number,
-    ): number | undefined {
+    ): { ok: true; windowId?: number } | { ok: false } {
+        if (hints.length === 0) {
+            return { ok: true };
+        }
+        const frontHint = hints[0];
+        if (frontHint.focused === false || !rectsMatch(frontHint.frame, windowBounds)) {
+            return { ok: false };
+        }
         if (
-            typeof matchedWindowId === "number" &&
-            Number.isInteger(matchedWindowId) &&
-            matchedWindowId > 0
+            matchedWindowId !== undefined &&
+            frontHint.windowId !== undefined &&
+            matchedWindowId !== frontHint.windowId
         ) {
-            const matched = hints.find(
-                (h) => h.windowId === matchedWindowId && rectsMatch(h.frame, windowBounds),
-            );
-            if (matched) return matchedWindowId;
+            return { ok: false };
         }
-        for (const hint of hints) {
-            if (hint.windowId !== undefined && rectsMatch(hint.frame, windowBounds)) {
-                return hint.windowId;
-            }
-        }
-        return undefined;
+        return { ok: true, windowId: frontHint.windowId };
     }
 
     private async applyActivatedSurface(
@@ -610,8 +621,16 @@ export class NativeCompanionHost {
             return null;
         }
 
-        let cgWindowId = this.resolveHintWindowId(hints, descriptor.windowBounds, matchedWindowId);
-        if (cgWindowId === undefined) {
+        const frontMatch = this.resolveFrontHintWindowId(
+            hints,
+            descriptor.windowBounds,
+            matchedWindowId,
+        );
+        if (!frontMatch.ok) {
+            return null;
+        }
+        let cgWindowId = frontMatch.windowId;
+        if (cgWindowId === undefined && hints.length === 0) {
             const cacheKey = [
                 descriptor.chromeWindowId,
                 Math.round(descriptor.windowBounds.x),

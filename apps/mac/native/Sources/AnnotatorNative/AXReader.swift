@@ -128,6 +128,7 @@ final class AXReader: @unchecked Sendable {
                 id: found.window.id, frame: found.window.frame, app: found.app, window: found.window)
             let isMenu = menuLayers.contains(layer) && found.window.frame.height > 40
             let isFocused = found.app.pid == focusedPid && focusedFrame.map { Self.same($0, found.window.frame) } == true
+            window.focused = isFocused
             if isFocused, let focusedApp {
                 enableElectronAccessibility(focusedApp, pid: found.app.pid, bundleURL: found.bundleURL)
             }

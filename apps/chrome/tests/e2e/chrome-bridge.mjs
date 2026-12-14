@@ -347,19 +347,30 @@ async function run() {
         assert.equal(actualExtId, installed.extensionId);
         assert.equal(actualExtId, computeExtensionIdFromPath(installed.extensionPath));
 
-        // Instrument chrome.scripting.executeScript in the SW to count every measure vs hit probe.
+        // Instrument chrome.scripting.executeScript in the SW to count every measure vs hit probe per tab.
         await sw.evaluate(() => {
             const orig = chrome.scripting.executeScript.bind(chrome.scripting);
-            globalThis.__probeStats = { total: 0, measure: 0, hit: 0 };
+            globalThis.__probeStats = { total: 0, measure: 0, hit: 0, byTab: {} };
             chrome.scripting.executeScript = (...args) => {
+                const targetTabId = args[0]?.target?.tabId;
                 const input = args[0]?.args?.[0];
                 globalThis.__probeStats.total += 1;
                 if (input?.mode === "measure") globalThis.__probeStats.measure += 1;
                 else if (input?.mode === "hit") globalThis.__probeStats.hit += 1;
+                if (typeof targetTabId === "number") {
+                    globalThis.__probeStats.byTab[targetTabId] =
+                        (globalThis.__probeStats.byTab[targetTabId] ?? 0) + 1;
+                }
                 return orig(...args);
             };
         });
-        const readProbeStats = () => sw.evaluate(() => ({ ...globalThis.__probeStats }));
+        const readProbeStats = () =>
+            sw.evaluate(() => ({
+                total: globalThis.__probeStats.total,
+                measure: globalThis.__probeStats.measure,
+                hit: globalThis.__probeStats.hit,
+                byTab: { ...globalThis.__probeStats.byTab },
+            }));
 
         // Wait for idle manifest (surfaces: [], control: {...}) — NO allowlist, NO popup click!
         const idleManifest = await waitFor(
@@ -471,8 +482,9 @@ async function run() {
         await pageA.bringToFront();
         await new Promise((r) => setTimeout(r, 300));
 
+        const idleStats = await readProbeStats();
         assert.deepEqual(
-            await readProbeStats(),
+            { total: idleStats.total, measure: idleStats.measure, hit: idleStats.hit },
             { total: 0, measure: 0, hit: 0 },
             "ZERO executeScript probes may run before capture activation",
         );
@@ -507,13 +519,18 @@ async function run() {
             }),
         });
         assert.equal(idleHitRes.status, 409);
-        assert.deepEqual(await readProbeStats(), { total: 0, measure: 0, hit: 0 });
+        const idleHitStats = await readProbeStats();
+        assert.deepEqual(
+            { total: idleHitStats.total, measure: idleHitStats.measure, hit: idleHitStats.hit },
+            { total: 0, measure: 0, hit: 0 },
+        );
 
         // Phase 2: Activate capture on Site A (NO allowlist, NO popup clicks!).
         const winBoundsA = await getFocusedWindowBounds();
         const actA = await activateCapture("cap-site-a", [
             {
                 windowId: 7001,
+                focused: true,
                 frame: {
                     x: winBoundsA.left,
                     y: winBoundsA.top,
@@ -672,6 +689,289 @@ async function run() {
 
         await deactivateCapture("cap-site-b");
         assert.deepEqual(readChromeSurfaceManifest(surfacesDir).data.surfaces, []);
+
+        // Phase 4b: Identical-bounds multi-window identity proof + negative security checks!
+        // Open a SECOND normal Chrome window (newer, Site B) with IDENTICAL outer bounds to W1 (older, Site A).
+        await pageA.bringToFront();
+        const w1Info = await sw.evaluate(async () => {
+            const w = await chrome.windows.getLastFocused();
+            await chrome.windows.update(w.id, { left: 100, top: 40, width: 1000, height: 700 });
+            const [tab] = await chrome.tabs.query({ active: true, windowId: w.id });
+            const refreshed = await chrome.windows.get(w.id);
+            return {
+                winId: refreshed.id,
+                tabId: tab.id,
+                frame: {
+                    x: refreshed.left,
+                    y: refreshed.top,
+                    width: refreshed.width,
+                    height: refreshed.height,
+                },
+            };
+        });
+        await setViewportOnly(cdpA, pageA, 1000, 612);
+
+        const win2PagePromise = context.waitForEvent("page");
+        const w2Created = await sw.evaluate(
+            async ({ url, frame }) => {
+                const created = await chrome.windows.create({
+                    url,
+                    left: frame.x,
+                    top: frame.y,
+                    width: frame.width,
+                    height: frame.height,
+                    focused: true,
+                });
+                await chrome.windows.update(created.id, {
+                    left: frame.x,
+                    top: frame.y,
+                    width: frame.width,
+                    height: frame.height,
+                });
+                const refreshed = await chrome.windows.get(created.id);
+                const [tab] = await chrome.tabs.query({ active: true, windowId: created.id });
+                return {
+                    winId: refreshed.id,
+                    tabId: tab.id,
+                    frame: {
+                        x: refreshed.left,
+                        y: refreshed.top,
+                        width: refreshed.width,
+                        height: refreshed.height,
+                    },
+                };
+            },
+            { url: `${siteBOrigin}/dashboard?secret=twin`, frame: w1Info.frame },
+        );
+        const win2Page = await win2PagePromise;
+        await win2Page.waitForLoadState("networkidle");
+        const cdpWin2 = await context.newCDPSession(win2Page);
+        await setViewportOnly(cdpWin2, win2Page, 1000, 612);
+
+        // Verify both real Chrome windows have IDENTICAL bounds, and older W1 is listed first in getAll().
+        const twinCheck = await sw.evaluate(async () => {
+            const all = await chrome.windows.getAll({ windowTypes: ["normal"] });
+            const last = await chrome.windows.getLastFocused();
+            return {
+                ids: all.map((w) => w.id),
+                bounds: all.map((w) => ({ x: w.left, y: w.top, width: w.width, height: w.height })),
+                lastId: last.id,
+            };
+        });
+        assert.deepEqual(twinCheck.ids, [w1Info.winId, w2Created.winId]);
+        assert.deepEqual(twinCheck.bounds[0], twinCheck.bounds[1]);
+        assert.equal(twinCheck.lastId, w2Created.winId, "Newer W2 must be front/lastFocused");
+
+        // 1) Front is newer W2 (identical bounds to older W1): MUST bind W2 (Site B) and NEVER probe older W1!
+        const probesBeforeW2 = await readProbeStats();
+        const actTwinW2 = await activateCapture("cap-twin-w2", [
+            { windowId: 7102, frame: w2Created.frame, focused: true },
+            { windowId: 7101, frame: w1Info.frame, focused: false },
+        ]);
+        assert.equal(actTwinW2.active, true, `Twin W2 must activate: ${JSON.stringify(actTwinW2)}`);
+        assert.equal(actTwinW2.windowId, 7102);
+        const surfaceTwinW2 = readChromeSurfaceManifest(surfacesDir).data.surfaces[0];
+        const twinDeployBox = await win2Page.locator("#deploy-btn").boundingBox();
+        const twinW2HitRes = await postHit(
+            twinDeployBox.x + twinDeployBox.width / 2,
+            twinDeployBox.y + twinDeployBox.height / 2,
+            surfaceTwinW2,
+        );
+        assert.equal(twinW2HitRes.status, 200);
+        const twinW2Hit = JSON.parse(twinW2HitRes.body);
+        assert.equal(twinW2Hit.selector, "#deploy-btn");
+        assert.equal(twinW2Hit.documentUrl, `${siteBOrigin}/dashboard`);
+        const probesAfterW2 = await readProbeStats();
+        assert.equal(
+            probesAfterW2.byTab[w1Info.tabId] ?? 0,
+            probesBeforeW2.byTab[w1Info.tabId] ?? 0,
+            "Older hidden W1 must receive ZERO probes when newer W2 is in front",
+        );
+        await deactivateCapture("cap-twin-w2");
+
+        // 2) Switch frontmost focus back to older W1 while W2 stays open with IDENTICAL bounds!
+        await sw.evaluate(
+            async ({ winId, frame }) => {
+                await chrome.windows.update(winId, { state: "minimized" });
+                await chrome.windows.update(winId, {
+                    state: "normal",
+                    left: frame.x,
+                    top: frame.y,
+                    width: frame.width,
+                    height: frame.height,
+                    focused: true,
+                });
+            },
+            { winId: w1Info.winId, frame: w1Info.frame },
+        );
+        const switchedLast = await sw.evaluate(async () => (await chrome.windows.getLastFocused()).id);
+        assert.equal(switchedLast, w1Info.winId, "Focus must switch back to older W1");
+
+        const probesBeforeW1 = await readProbeStats();
+        const actTwinW1 = await activateCapture("cap-twin-w1", [
+            { windowId: 7101, frame: w1Info.frame, focused: true },
+            { windowId: 7102, frame: w2Created.frame, focused: false },
+        ]);
+        assert.equal(actTwinW1.active, true, `Switched W1 must activate: ${JSON.stringify(actTwinW1)}`);
+        assert.equal(actTwinW1.windowId, 7101);
+        const surfaceTwinW1 = readChromeSurfaceManifest(surfacesDir).data.surfaces[0];
+        const twinBuyBox = await pageA.locator("#buy-plan").boundingBox();
+        const twinW1HitRes = await postHit(
+            twinBuyBox.x + twinBuyBox.width / 2,
+            twinBuyBox.y + twinBuyBox.height / 2,
+            surfaceTwinW1,
+        );
+        assert.equal(twinW1HitRes.status, 200);
+        const twinW1Hit = JSON.parse(twinW1HitRes.body);
+        assert.equal(twinW1Hit.selector, "#buy-plan");
+        assert.equal(twinW1Hit.documentUrl, `${siteAOrigin}/pricing`);
+        const probesAfterW1 = await readProbeStats();
+        assert.equal(
+            probesAfterW1.byTab[w2Created.tabId] ?? 0,
+            probesBeforeW1.byTab[w2Created.tabId] ?? 0,
+            "Background W2 must receive ZERO probes when W1 is switched to front",
+        );
+        await deactivateCapture("cap-twin-w1");
+
+        // 3) Real Chrome non-normal popup window focused in front with IDENTICAL bounds -> MUST decline!
+        const popupWin = await sw.evaluate(
+            async (frame) => {
+                const w = await chrome.windows.create({
+                    url: "about:blank",
+                    type: "popup",
+                    left: frame.x,
+                    top: frame.y,
+                    width: frame.width,
+                    height: frame.height,
+                    focused: true,
+                });
+                return w.id;
+            },
+            w1Info.frame,
+        );
+        const probesBeforePopup = await readProbeStats();
+        const actPopup = await activateCapture("cap-popup-front", [
+            { windowId: 7999, frame: w1Info.frame, focused: true },
+        ]);
+        assert.equal(actPopup.active, false);
+        assert.equal(actPopup.reason, "non-normal-window");
+        assert.deepEqual(readChromeSurfaceManifest(surfacesDir).data.surfaces, []);
+        assert.deepEqual(
+            await readProbeStats(),
+            probesBeforePopup,
+            "Popup in front must trigger ZERO hidden DOM probes",
+        );
+        await sw.evaluate((id) => chrome.windows.remove(id), popupWin);
+
+        // Close W2 so ONLY ONE normal window (W1) remains for the single-matching-normal-behind-incognito checks!
+        await sw.evaluate((id) => chrome.windows.remove(id), w2Created.winId);
+        await waitFor(
+            async () => (await sw.evaluate(() => chrome.windows.getAll({ windowTypes: ["normal"] }))).length === 1,
+            { label: "single remaining normal window W1" },
+        );
+
+        // 4) Mismatched front hint with matching lower hint -> MUST decline without trying lower hint!
+        const probesBeforeMismatch = await readProbeStats();
+        const actMismatch = await activateCapture("cap-front-mismatch", [
+            { windowId: 8888, frame: { x: 500, y: 200, width: 600, height: 500 }, focused: true },
+            { windowId: 7101, frame: w1Info.frame, focused: false },
+        ]);
+        assert.equal(actMismatch.active, false);
+        assert.equal(actMismatch.reason, "window-bounds-mismatch");
+        assert.deepEqual(readChromeSurfaceManifest(surfacesDir).data.surfaces, []);
+        assert.deepEqual(await readProbeStats(), probesBeforeMismatch);
+
+        // 5) Unfocused front hint (Chrome behind another app) -> MUST decline with ZERO probes!
+        const actUnfocusedHint = await activateCapture("cap-unfocused-hint", [
+            { windowId: 7101, frame: w1Info.frame, focused: false },
+        ]);
+        assert.equal(actUnfocusedHint.active, false);
+        assert.equal(actUnfocusedHint.reason, "window-not-focused");
+        assert.deepEqual(readChromeSurfaceManifest(surfacesDir).data.surfaces, []);
+        assert.deepEqual(await readProbeStats(), probesBeforeMismatch);
+
+        // 6) Deterministic SW fixture for hidden Incognito in front (single normal window W1 behind it,
+        //    identical bounds, focused: false), no-focus across two identical-bounds windows, and
+        //    contradictory/ambiguous focus -> ALL must decline with ZERO probes, ZERO URLs, 409 hits!
+        const installWindowFixture = async (mode) => {
+            await sw.evaluate((fixtureMode) => {
+                if (!globalThis.__origGetLastFocused) {
+                    globalThis.__origGetLastFocused = chrome.windows.getLastFocused.bind(chrome.windows);
+                    globalThis.__origGetAll = chrome.windows.getAll.bind(chrome.windows);
+                }
+                if (fixtureMode === "restore") {
+                    chrome.windows.getLastFocused = globalThis.__origGetLastFocused;
+                    chrome.windows.getAll = globalThis.__origGetAll;
+                    return;
+                }
+                chrome.windows.getLastFocused = async (...args) => {
+                    const real = await globalThis.__origGetLastFocused(...args);
+                    if (fixtureMode === "hidden-incognito" || fixtureMode === "no-focus-two") {
+                        return { ...real, focused: false };
+                    }
+                    if (fixtureMode === "ambiguous") {
+                        return { ...real, focused: true };
+                    }
+                    return real;
+                };
+                chrome.windows.getAll = async (...args) => {
+                    const real = await globalThis.__origGetAll(...args);
+                    if (fixtureMode === "hidden-incognito") {
+                        // Only ONE normal window exists, identical bounds to Incognito in front, NOT focused!
+                        return [{ ...real[0], focused: false }];
+                    }
+                    if (fixtureMode === "no-focus-two") {
+                        return [
+                            { ...real[0], focused: false },
+                            { ...real[0], id: real[0].id + 1000, focused: false },
+                        ];
+                    }
+                    if (fixtureMode === "ambiguous") {
+                        // Contradicts lastFocused.focused === true.
+                        return [{ ...real[0], focused: false }];
+                    }
+                    return real;
+                };
+            }, mode);
+        };
+
+        try {
+            // 6a. Hidden Incognito in front leaving ONLY ONE normal window with identical bounds (not focused).
+            await installWindowFixture("hidden-incognito");
+            const probesBeforeIncognito = await readProbeStats();
+            const actIncognito = await activateCapture("cap-hidden-incognito", [
+                { windowId: 8001, frame: w1Info.frame, focused: true },
+            ]);
+            assert.equal(actIncognito.active, false);
+            assert.equal(actIncognito.reason, "window-not-focused");
+            const manifestInc = readChromeSurfaceManifest(surfacesDir);
+            assert.deepEqual(manifestInc.data.surfaces, []);
+            assert.equal(manifestInc.raw.includes("/pricing"), false);
+            assert.deepEqual(await readProbeStats(), probesBeforeIncognito);
+            assert.equal((await postHit(40, 40, surfaceTwinW1)).status, 409);
+
+            // 6b. No focus across two identical-bounds normal windows.
+            await installWindowFixture("no-focus-two");
+            const actNoFocus = await activateCapture("cap-no-focus-two", [
+                { windowId: 8002, frame: w1Info.frame, focused: true },
+            ]);
+            assert.equal(actNoFocus.active, false);
+            assert.equal(actNoFocus.reason, "window-not-focused");
+            assert.deepEqual(readChromeSurfaceManifest(surfacesDir).data.surfaces, []);
+            assert.deepEqual(await readProbeStats(), probesBeforeIncognito);
+
+            // 6c. Ambiguous/contradictory focus between getLastFocused and getAll.
+            await installWindowFixture("ambiguous");
+            const actAmbiguous = await activateCapture("cap-ambiguous", [
+                { windowId: 8003, frame: w1Info.frame, focused: true },
+            ]);
+            assert.equal(actAmbiguous.active, false);
+            assert.equal(actAmbiguous.reason, "window-ambiguous");
+            assert.deepEqual(readChromeSurfaceManifest(surfacesDir).data.surfaces, []);
+            assert.deepEqual(await readProbeStats(), probesBeforeIncognito);
+        } finally {
+            await installWindowFixture("restore");
+        }
 
         // Phase 5: Page zoom (1.25x), reflow + second bridge hit, and ambiguous viewports on Site A.
         await pageA.bringToFront();
@@ -1169,7 +1469,7 @@ async function run() {
         upgradeContext = null;
 
         console.log(
-            `Chrome bridge E2E passed (hit latency: ${latencyMs} ms, shipped-manifest-unchanged/2-unrelated-sites/0-idle-probes/0-idle-urls/88pt-chrome/zoom/reflow+2nd-hit/ambiguous-viewport/shadow/iframe/redaction/nav-invalidation/restricted+withheld-fallback/pause+resume/0.1.0->0.2.0-upgrade[${upgradeExtInfo.state},${upgradeExtInfo.hostAccess}]/auth-denial/uninstall verified)`,
+            `Chrome bridge E2E passed (hit latency: ${latencyMs} ms, shipped-manifest-unchanged/2-unrelated-sites/identical-bounds-twin-switch+incognito+popup+mismatch+ambiguous-negative-proofs/0-idle-probes/0-idle-urls/88pt-chrome/zoom/reflow+2nd-hit/ambiguous-viewport/shadow/iframe/redaction/nav-invalidation/restricted+withheld-fallback/pause+resume/0.1.0->0.2.0-upgrade[${upgradeExtInfo.state},${upgradeExtInfo.hostAccess}]/auth-denial/uninstall verified)`,
         );
     } finally {
         if (context) await context.close().catch(() => {});

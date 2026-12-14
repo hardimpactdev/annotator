@@ -79,7 +79,7 @@ A bridge that avoids background DOM inspection and idle page URL signaling (such
 ```
 
 - `activateUrl` and `deactivateUrl` must be loopback-only HTTP(S) URLs without userinfo, query, or fragment.
-- When Annotator starts capture (`⌥⌘A`) and the PID has visible windows on screen, Annotator sends `POST <activateUrl>` with `Authorization: Bearer <token>` and `{ "captureId", "callerPid", "windows": [{ "windowId", "frame" }] }` (400 ms timeout, no redirects, no proxies). The bridge measures only the active tab of the matching window, atomically updates `<pid>.json` with the active surface entry, and replies `200 OK { "active": true }`.
+- When Annotator starts capture (`⌥⌘A`) and the PID's frontmost visible window on screen is focused, Annotator sends `POST <activateUrl>` with `Authorization: Bearer <token>` and `{ "captureId", "callerPid", "windows": [{ "windowId", "frame", "focused": true }] }` (single front-to-back window hint, 400 ms timeout, no redirects, no proxies). The bridge verifies Chrome focus and bounds match before querying the tab or measuring (`mode: "measure"`), declining cleanly to Accessibility whenever window identity cannot be proved (including unfocused Chrome, Incognito in front, popup/DevTools focus, or mismatched bounds).
 - When Annotator dismisses, cancels, or completes selection, it sends `POST <deactivateUrl>` with `{ "captureId" }` after re-verifying the manifest still owns that `control` session. The bridge clears active surfaces back to `"surfaces": []` and stops probing immediately.
 
 ## 2. Hit-Test HTTP Request

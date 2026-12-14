@@ -195,14 +195,16 @@ public struct ValidatedSurfaceControl: Sendable, Equatable {
 }
 
 /// Visible window hint sent during on-demand capture activation so a bridge can bind
-/// strictly to the matching on-screen window.
+/// strictly to the matching frontmost focused on-screen window.
 public struct SurfaceWindowHint: Codable, Sendable, Equatable {
     public var windowId: UInt32
     public var frame: SurfaceFrame
+    public var focused: Bool?
 
-    public init(windowId: UInt32, frame: SurfaceFrame) {
+    public init(windowId: UInt32, frame: SurfaceFrame, focused: Bool? = nil) {
         self.windowId = windowId
         self.frame = frame
+        self.focused = focused
     }
 }
 
@@ -690,32 +692,34 @@ public actor SurfaceClient {
         }
 
         var orderedPids: [Int32] = []
-        var hintsByPid: [Int32: [SurfaceWindowHint]] = [:]
+        var frontHintByPid: [Int32: SurfaceWindowHint] = [:]
         for window in windows {
             guard let pid = window.app?.pid, pid > 0 else { continue }
-            if hintsByPid[pid] == nil {
+            guard !window.menu, Geometry.isUsable(window.frame) else { continue }
+            if frontHintByPid[pid] == nil {
                 orderedPids.append(pid)
-                hintsByPid[pid] = []
-            }
-            if !window.menu, Geometry.isUsable(window.frame), (hintsByPid[pid]?.count ?? 0) < 16 {
-                hintsByPid[pid]?.append(
-                    SurfaceWindowHint(
-                        windowId: window.id,
-                        frame: SurfaceFrame(
-                            x: window.frame.minX,
-                            y: window.frame.minY,
-                            width: window.frame.width,
-                            height: window.frame.height
-                        )
-                    )
+                frontHintByPid[pid] = SurfaceWindowHint(
+                    windowId: window.id,
+                    frame: SurfaceFrame(
+                        x: window.frame.minX,
+                        y: window.frame.minY,
+                        width: window.frame.width,
+                        height: window.frame.height
+                    ),
+                    focused: window.focused
                 )
             }
         }
 
+        // Only activate a bridge when its frontmost on-screen window is actually the focused OS window;
+        // never silently probe unfocused/background windows or fall through to lower hints.
         let controllable: [(pid: Int32, control: ValidatedSurfaceControl, hints: [SurfaceWindowHint])] =
             orderedPids.compactMap { pid in
-                guard let control = registry.control(for: pid) else { return nil }
-                return (pid, control, hintsByPid[pid] ?? [])
+                guard let control = registry.control(for: pid),
+                    let frontHint = frontHintByPid[pid],
+                    frontHint.focused == true
+                else { return nil }
+                return (pid, control, [frontHint])
             }
 
         if !controllable.isEmpty {

@@ -18,6 +18,7 @@ import {
     type Rect,
 } from "../shared/sanitize";
 import { validateViewportGeometry, viewportFramesMatch } from "../shared/viewport";
+import { selectTargetWindow, type WindowCandidate } from "../shared/window-selection";
 import { runDomHitTest } from "./probe-runner";
 
 const STORAGE_KEYS = {
@@ -25,7 +26,6 @@ const STORAGE_KEYS = {
     legacyAllowedOrigins: "allowedOrigins",
 } as const;
 
-const WINDOW_BOUNDS_TOLERANCE_PT = 6;
 const FOCUS_RECONNECT_COOLDOWN_MS = 30_000;
 
 type PopupRequest =
@@ -65,13 +65,16 @@ function extractWindowBounds(win: chrome.windows.Window): Rect | undefined {
     return undefined;
 }
 
-function boundsMatch(a: Rect, b: Rect, tolerance = WINDOW_BOUNDS_TOLERANCE_PT): boolean {
-    return (
-        Math.abs(a.x - b.x) <= tolerance &&
-        Math.abs(a.y - b.y) <= tolerance &&
-        Math.abs(a.width - b.width) <= tolerance &&
-        Math.abs(a.height - b.height) <= tolerance
-    );
+function toWindowCandidate(win: chrome.windows.Window): WindowCandidate | null {
+    if (typeof win.id !== "number") return null;
+    return {
+        id: win.id,
+        focused: win.focused === true,
+        incognito: win.incognito === true,
+        type: win.type,
+        state: win.state,
+        bounds: extractWindowBounds(win),
+    };
 }
 
 async function loadState(): Promise<void> {
@@ -255,41 +258,47 @@ async function runIsolatedProbe(
 
 async function resolveTargetWindow(
     targetWindows?: CaptureWindowHint[],
-): Promise<{ win: chrome.windows.Window; matchedWindowId?: number } | null> {
-    if (targetWindows && targetWindows.length > 0) {
-        try {
-            const allWindows = await chrome.windows.getAll({ windowTypes: ["normal"] });
-            const eligible = allWindows.filter(
-                (w) =>
-                    typeof w.id === "number" &&
-                    !w.incognito &&
-                    w.state !== "minimized" &&
-                    extractWindowBounds(w) !== undefined,
-            );
-            for (const hint of targetWindows) {
-                if (!isUsableRect(hint.frame)) continue;
-                const match = eligible.find((w) => {
-                    const b = extractWindowBounds(w);
-                    return b !== undefined && boundsMatch(b, hint.frame);
-                });
-                if (match) {
-                    return { win: match, matchedWindowId: hint.windowId };
-                }
-            }
-            return null;
-        } catch {
-            return null;
-        }
+): Promise<
+    | { ok: true; win: chrome.windows.Window; matchedWindowId?: number }
+    | { ok: false; reason: string }
+> {
+    let lastFocusedWin: chrome.windows.Window | null = null;
+    let normalWins: chrome.windows.Window[] = [];
+    try {
+        const [last, allNormal] = await Promise.all([
+            chrome.windows.getLastFocused(),
+            chrome.windows.getAll({ windowTypes: ["normal"] }),
+        ]);
+        lastFocusedWin = last ?? null;
+        normalWins = Array.isArray(allNormal) ? allNormal : [];
+    } catch {
+        return { ok: false, reason: "no-window" };
     }
 
-    try {
-        const win = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
-        if (!win || typeof win.id !== "number") return null;
-        if (win.incognito || win.state === "minimized") return null;
-        return { win };
-    } catch {
-        return null;
+    const decision = selectTargetWindow({
+        targetWindows,
+        lastFocused: lastFocusedWin ? toWindowCandidate(lastFocusedWin) : null,
+        normalWindows: normalWins
+            .map(toWindowCandidate)
+            .filter((item): item is WindowCandidate => item !== null),
+    });
+    if (!decision.ok) {
+        return decision;
     }
+
+    const chosen =
+        normalWins.find((w) => w.id === decision.windowId) ??
+        (lastFocusedWin?.id === decision.windowId ? lastFocusedWin : undefined);
+    if (!chosen || typeof chosen.id !== "number") {
+        return { ok: false, reason: "no-window" };
+    }
+    return {
+        ok: true,
+        win: chosen,
+        ...(decision.matchedCgWindowId !== undefined
+            ? { matchedWindowId: decision.matchedCgWindowId }
+            : {}),
+    };
 }
 
 async function handleCaptureActivate(
@@ -322,8 +331,8 @@ async function handleCaptureActivate(
 
     const resolved = await resolveTargetWindow(req.targetWindows);
     if (seq !== activationSequence) return;
-    if (!resolved || typeof resolved.win.id !== "number") {
-        replyInactive("no-window");
+    if (!resolved.ok || typeof resolved.win.id !== "number") {
+        replyInactive(resolved.ok ? "no-window" : resolved.reason);
         return;
     }
     const win = resolved.win;

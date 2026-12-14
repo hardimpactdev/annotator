@@ -146,8 +146,14 @@ function parseWindowHints(raw: unknown): CaptureWindowHint[] | null {
             }
             windowId = record.windowId;
         }
+        let focused: boolean | undefined;
+        if (record.focused !== undefined) {
+            if (typeof record.focused !== "boolean") return null;
+            focused = record.focused;
+        }
         hints.push({
             ...(windowId !== undefined ? { windowId } : {}),
+            ...(focused !== undefined ? { focused } : {}),
             frame: {
                 x: record.frame.x,
                 y: record.frame.y,

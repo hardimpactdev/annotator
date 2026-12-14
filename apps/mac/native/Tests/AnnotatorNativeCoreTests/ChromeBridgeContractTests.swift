@@ -161,6 +161,7 @@ private enum CompanionNativeFrameIO {
     struct WindowHintPayload: Decodable, Sendable {
         var windowId: UInt32?
         var frame: RectPayload
+        var focused: Bool?
     }
 
     struct CaptureDeactivateFrame: Decodable, Sendable {
@@ -303,7 +304,9 @@ private enum CompanionNativeFrameIO {
         let activate = try readFrame(CaptureActivateRequestFrame.self, from: readFD)
         guard activate.type == "capture_activate",
               let activateReqId = activate.requestId,
-              let captureId = activate.captureId
+              let captureId = activate.captureId,
+              activate.targetWindows?.count == 1,
+              activate.targetWindows?.first?.focused == true
         else {
             throw NSError(domain: "CompanionNativeFrameIO", code: 10)
         }
@@ -1199,10 +1202,18 @@ final class ChromeBridgeContractTests: XCTestCase {
         let client = SurfaceClient(registry: registry, timeout: SurfaceClient.defaultTimeout)
         let app = AppInfo(name: "Google Chrome", bundleId: "com.google.Chrome", pid: fakeChromePid)
         let window = WindowInfo(title: "Pricing", id: 7001, frame: CGRect(x: 100, y: 40, width: 1000, height: 788))
-        let frozenWindow = FrozenWindow(id: window.id, frame: window.frame, app: app, window: window)
+        let unfocusedWindow = FrozenWindow(id: window.id, frame: window.frame, app: app, window: window, focused: false)
 
-        // Native capture activation path (⌥⌘A -> OverlayController.show() -> beginCapture).
-        let activatedMap = await client.beginCapture(for: [frozenWindow])
+        // Unfocused frontmost Chrome window must decline to AX without activating Chrome.
+        let unfocusedMap = await client.beginCapture(for: [unfocusedWindow])
+        XCTAssertTrue(unfocusedMap[fakeChromePid]?.isEmpty ?? true, "Unfocused Chrome window must not activate")
+        XCTAssertTrue(registry.surfaces(for: fakeChromePid).isEmpty)
+
+        // Focused frontmost Chrome window activates cleanly, forwarding ONLY the single frontmost hint
+        // even when a lower background window with identical bounds is also present.
+        let frozenWindow = FrozenWindow(id: window.id, frame: window.frame, app: app, window: window, focused: true)
+        let lowerWindow = FrozenWindow(id: 7002, frame: window.frame, app: app, window: WindowInfo(title: "Hidden", id: 7002, frame: window.frame), focused: false)
+        let activatedMap = await client.beginCapture(for: [frozenWindow, lowerWindow])
         let activatedSurfaces = try XCTUnwrap(activatedMap[fakeChromePid])
         XCTAssertEqual(activatedSurfaces.count, 1)
         XCTAssertEqual(activatedSurfaces[0].windowId, 7001, "Window hint ID must bind without JXA")

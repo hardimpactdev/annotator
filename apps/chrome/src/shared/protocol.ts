@@ -9,6 +9,7 @@ export const SURFACE_ID_PREFIX = "chrome-";
 export type CaptureWindowHint = {
     windowId?: number;
     frame: Rect;
+    focused?: boolean;
 };
 
 export type SurfaceStateDescriptor = {

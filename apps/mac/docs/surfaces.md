@@ -2,7 +2,7 @@
 
 Offscreen-rendered webviews (such as CEF painting to a Metal or GPU canvas) do not expose an `AXWebArea` to macOS Accessibility. Any desktop app with offscreen webviews can advertise its active webview rects so Annotator highlights exact DOM elements and submits full DOM + desktop app context.
 
-Annotator stays app-agnostic: it reads only per-PID manifests and calls loopback HTTP endpoints. For ordinary Chrome tabs without DevTools launch flags, the optional opt-in Chrome extension and native companion bridge in [apps/chrome/README.md](../../chrome/README.md) publishes Chrome's active allowed tab through this same v2 contract.
+Annotator stays app-agnostic: it reads only per-PID manifests and calls loopback HTTP endpoints. For ordinary Chrome tabs without DevTools launch flags, the optional Chrome extension and native companion bridge in [apps/chrome/README.md](../../chrome/README.md) advertises an idle local control endpoint and activates the current Chrome tab only while Annotator captures (`⌥⌘A`).
 
 ## 1. Per-PID Manifest
 
@@ -59,6 +59,28 @@ Each surface entry may also include these fields. A v1 publisher can omit all of
 | `zIndex` | Integer stacking order, default 0. Higher values win. At equal values the smallest area wins, then the last entry in the array. |
 
 Annotator saves the manifest entries when it freezes the screen. Hover, click and Option-drag use those entries until the overlay closes.
+
+### Optional on-demand capture `control`
+
+A bridge that avoids background DOM inspection and idle page URL signaling (such as Annotator Chrome Bridge) may write `"surfaces": []` while idle and include an optional top-level `control` object:
+
+```json
+{
+  "pid": 1234,
+  "surfaces": [],
+  "control": {
+    "sessionId": "session-uuid",
+    "activateUrl": "http://127.0.0.1:49152/capture/activate",
+    "deactivateUrl": "http://127.0.0.1:49152/capture/deactivate",
+    "token": "<random-per-session-bearer-token>",
+    "surfaceKind": "browser"
+  }
+}
+```
+
+- `activateUrl` and `deactivateUrl` must be loopback-only HTTP(S) URLs without userinfo, query, or fragment.
+- When Annotator starts capture (`⌥⌘A`) and the PID has visible windows on screen, Annotator sends `POST <activateUrl>` with `Authorization: Bearer <token>` and `{ "captureId", "callerPid", "windows": [{ "windowId", "frame" }] }` (400 ms timeout, no redirects, no proxies). The bridge measures only the active tab of the matching window, atomically updates `<pid>.json` with the active surface entry, and replies `200 OK { "active": true }`.
+- When Annotator dismisses, cancels, or completes selection, it sends `POST <deactivateUrl>` with `{ "captureId" }` after re-verifying the manifest still owns that `control` session. The bridge clears active surfaces back to `"surfaces": []` and stops probing immediately.
 
 ## 2. Hit-Test HTTP Request
 

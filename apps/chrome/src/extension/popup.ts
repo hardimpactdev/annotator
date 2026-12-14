@@ -1,82 +1,53 @@
-import { originPermissionPattern, sanitizeDocumentUrl } from "../shared/sanitize";
+import { sanitizeDocumentUrl } from "../shared/sanitize";
 
 type PopupState = {
     bridgeEnabled: boolean;
-    allowedOrigins: string[];
     connected: boolean;
+    captureActive: boolean;
     lastError: string | null;
     extensionId: string;
-    activeSurface: { origin: string; pathname: string; generation: number } | null;
+    extensionVersion: string;
     declineReason?: string | null;
-    currentOriginAllowed: boolean;
+    currentOriginPermitted: boolean;
 };
 
 const statusBadge = document.getElementById("status-badge") as HTMLElement;
 const statusText = document.getElementById("status-text") as HTMLElement;
 const bridgeToggle = document.getElementById("bridge-toggle") as HTMLInputElement;
 const siteOriginEl = document.getElementById("site-origin") as HTMLElement;
-const siteActionBtn = document.getElementById("site-action") as HTMLButtonElement;
 const siteNoteEl = document.getElementById("site-note") as HTMLElement;
-const allowedListEl = document.getElementById("allowed-list") as HTMLElement;
 const extensionIdEl = document.getElementById("extension-id") as HTMLElement;
+const extensionVersionEl = document.getElementById("extension-version") as HTMLElement;
 
 let currentTabOrigin: string | null = null;
-let currentTabUnsupportedReason: string | null = null;
+let currentTabReason: string | null = null;
 
 async function inspectCurrentTab(): Promise<void> {
     currentTabOrigin = null;
-    currentTabUnsupportedReason = null;
+    currentTabReason = null;
     try {
         const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
         if (!tab) {
-            currentTabUnsupportedReason = "No active tab.";
+            currentTabReason = "No active tab.";
             return;
         }
         if (tab.incognito) {
-            currentTabUnsupportedReason = "Incognito tabs are not supported.";
+            currentTabReason = "Incognito tabs are not supported.";
+            return;
+        }
+        if (typeof tab.url !== "string" || !tab.url.trim()) {
+            currentTabReason =
+                "Site access is withheld in Chrome settings or restricted on this page.";
             return;
         }
         const clean = sanitizeDocumentUrl(tab.url);
         if (!clean) {
-            currentTabUnsupportedReason = "Only http:// and https:// pages are supported.";
+            currentTabReason = "Only http:// and https:// pages are supported.";
             return;
         }
         currentTabOrigin = clean.origin;
     } catch {
-        currentTabUnsupportedReason = "Could not inspect the active tab.";
-    }
-}
-
-function renderAllowedList(origins: string[]): void {
-    allowedListEl.textContent = "";
-    if (origins.length === 0) {
-        const empty = document.createElement("p");
-        empty.className = "muted";
-        empty.textContent = "No sites allowed yet.";
-        allowedListEl.append(empty);
-        return;
-    }
-
-    for (const origin of origins) {
-        const row = document.createElement("div");
-        row.className = "origin-row";
-
-        const label = document.createElement("span");
-        label.className = "origin-name";
-        label.textContent = origin;
-
-        const revoke = document.createElement("button");
-        revoke.type = "button";
-        revoke.className = "ghost";
-        revoke.textContent = "Revoke";
-        revoke.addEventListener("click", async () => {
-            revoke.disabled = true;
-            await chrome.runtime.sendMessage({ type: "popup_revoke_origin", origin });
-            await refresh();
-        });
-
-        row.append(label, revoke);
-        allowedListEl.append(row);
+        currentTabReason = "Could not inspect the active tab.";
     }
 }
 
@@ -89,6 +60,7 @@ async function refresh(): Promise<void> {
 
     bridgeToggle.checked = state.bridgeEnabled;
     extensionIdEl.textContent = state.extensionId;
+    extensionVersionEl.textContent = `v${state.extensionVersion}`;
 
     if (!state.bridgeEnabled) {
         statusBadge.dataset.state = "paused";
@@ -96,12 +68,10 @@ async function refresh(): Promise<void> {
         statusText.textContent = "Bridge paused. Annotator uses macOS Accessibility.";
     } else if (state.connected) {
         statusBadge.dataset.state = "connected";
-        statusBadge.textContent = "Connected";
-        statusText.textContent = state.activeSurface
-            ? `Active on ${state.activeSurface.origin}${state.activeSurface.pathname}`
-            : state.declineReason === "ambiguous_viewport"
-              ? "Side panel or docked DevTools active; using macOS Accessibility."
-              : "Companion ready. Allow a site to enable DOM anchors.";
+        statusBadge.textContent = state.captureActive ? "Active" : "Ready";
+        statusText.textContent = state.captureActive
+            ? "Capture active. Inspecting the current tab for Annotator."
+            : "Idle until you press ⌥⌘A in Annotator. No background page inspection.";
     } else {
         statusBadge.dataset.state = "disconnected";
         statusBadge.textContent = "Disconnected";
@@ -112,44 +82,20 @@ async function refresh(): Promise<void> {
 
     if (currentTabOrigin) {
         siteOriginEl.textContent = currentTabOrigin;
-        siteActionBtn.hidden = false;
-        siteActionBtn.disabled = false;
-        if (state.currentOriginAllowed) {
-            siteActionBtn.textContent = "Disable on this site";
-            siteActionBtn.className = "secondary";
-            siteNoteEl.textContent = "DOM hit testing is enabled for this origin.";
+        if (!state.bridgeEnabled) {
+            siteNoteEl.textContent = "Resume the bridge to capture DOM anchors on ⌥⌘A.";
+        } else if (state.currentOriginPermitted) {
+            siteNoteEl.textContent =
+                "Ready for ⌥⌘A. Manage per-site access in Chrome extension settings.";
         } else {
-            siteActionBtn.textContent = "Allow this site";
-            siteActionBtn.className = "primary";
-            siteNoteEl.textContent = "Annotator uses macOS Accessibility until you allow this site.";
+            siteNoteEl.textContent =
+                "Site access is withheld in Chrome settings. Annotator uses macOS Accessibility here.";
         }
-        siteActionBtn.onclick = async () => {
-            siteActionBtn.disabled = true;
-            if (state.currentOriginAllowed) {
-                await chrome.runtime.sendMessage({
-                    type: "popup_revoke_origin",
-                    origin: currentTabOrigin,
-                });
-            } else {
-                const pattern = originPermissionPattern(currentTabOrigin);
-                if (!pattern) return;
-                const granted = await chrome.permissions.request({ origins: [pattern] });
-                if (granted) {
-                    await chrome.runtime.sendMessage({
-                        type: "popup_allow_origin",
-                        origin: currentTabOrigin,
-                    });
-                }
-            }
-            await refresh();
-        };
     } else {
-        siteOriginEl.textContent = "Unsupported page";
-        siteActionBtn.hidden = true;
-        siteNoteEl.textContent = currentTabUnsupportedReason ?? "Annotator uses macOS Accessibility here.";
+        siteOriginEl.textContent = "Unavailable on this page";
+        siteNoteEl.textContent =
+            currentTabReason ?? "Annotator uses macOS Accessibility on this page.";
     }
-
-    renderAllowedList(state.allowedOrigins);
 }
 
 bridgeToggle.addEventListener("change", async () => {

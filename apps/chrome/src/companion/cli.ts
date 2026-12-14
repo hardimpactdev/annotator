@@ -327,11 +327,18 @@ export function uninstallBridge(options: UninstallOptions = {}): UninstallResult
             const filePath = join(surfacesDir, name);
             try {
                 const parsed = JSON.parse(readFileSync(filePath, "utf8")) as Partial<SurfaceManifestFile>;
-                if (
+                const isChromeSurfaces =
                     Array.isArray(parsed.surfaces) &&
                     parsed.surfaces.length > 0 &&
-                    parsed.surfaces.every((s) => typeof s?.id === "string" && s.id.startsWith(SURFACE_ID_PREFIX))
-                ) {
+                    parsed.surfaces.every(
+                        (s) => typeof s?.id === "string" && s.id.startsWith(SURFACE_ID_PREFIX),
+                    );
+                const isIdleChromeBridge =
+                    Array.isArray(parsed.surfaces) &&
+                    parsed.surfaces.length === 0 &&
+                    parsed.control?.surfaceKind === "browser" &&
+                    typeof parsed.control?.activateUrl === "string";
+                if (isChromeSurfaces || isIdleChromeBridge) {
                     unlinkSync(filePath);
                     removedSurfaceFiles.push(filePath);
                 }
@@ -349,6 +356,10 @@ export type BridgeStatus = {
     manifestPath: string;
     launcherPath: string | null;
     allowedOrigins: string[];
+    readyChromeBridges: Array<{
+        pid: number;
+        sessionId: string | null;
+    }>;
     activeChromeSurfaces: Array<{
         pid: number;
         surfaceId: string;
@@ -381,6 +392,7 @@ export function readBridgeStatus(options: UninstallOptions = {}): BridgeStatus {
         }
     }
 
+    const readyChromeBridges: BridgeStatus["readyChromeBridges"] = [];
     const activeChromeSurfaces: BridgeStatus["activeChromeSurfaces"] = [];
     if (existsSync(surfacesDir)) {
         for (const name of readdirSync(surfacesDir)) {
@@ -388,6 +400,15 @@ export function readBridgeStatus(options: UninstallOptions = {}): BridgeStatus {
             const filePath = join(surfacesDir, name);
             try {
                 const parsed = JSON.parse(readFileSync(filePath, "utf8")) as Partial<SurfaceManifestFile>;
+                if (parsed.control?.surfaceKind === "browser") {
+                    readyChromeBridges.push({
+                        pid: typeof parsed.pid === "number" ? parsed.pid : -1,
+                        sessionId:
+                            typeof parsed.control.sessionId === "string"
+                                ? parsed.control.sessionId
+                                : null,
+                    });
+                }
                 if (!Array.isArray(parsed.surfaces)) continue;
                 for (const s of parsed.surfaces) {
                     if (typeof s?.id === "string" && s.id.startsWith(SURFACE_ID_PREFIX)) {
@@ -410,6 +431,7 @@ export function readBridgeStatus(options: UninstallOptions = {}): BridgeStatus {
         manifestPath,
         launcherPath,
         allowedOrigins,
+        readyChromeBridges,
         activeChromeSurfaces,
     };
 }
@@ -475,10 +497,11 @@ function main(argv: string[]): void {
             console.log(`  Extension path:  ${result.extensionPath}`);
             console.log(`  Extension ID:    ${result.extensionId}`);
             console.log("");
-            console.log("Next steps (opt-in, Chrome profile untouched):");
+            console.log("Next steps (one-time setup, Chrome profile untouched):");
             console.log("  1. Open chrome://extensions in Chrome and enable Developer mode.");
-            console.log(`  2. Click "Load unpacked" and select: ${result.extensionPath}`);
-            console.log("  3. Open the Annotator extension popup on a site and click \"Allow this site\".");
+            console.log(`  2. New install: click "Load unpacked" and select: ${result.extensionPath}`);
+            console.log("     Upgrading 0.1.0: click Reload on Annotator Chrome Bridge (re-enable if Chrome prompts for http/https access).");
+            console.log("  3. Press ⌥⌘A in Annotator on any http/https tab. No per-site Allow or popup click needed.");
             return;
         }
 

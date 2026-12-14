@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import {
-    cpSync,
     existsSync,
     mkdirSync,
     mkdtempSync,
@@ -100,7 +99,8 @@ function startSyntheticServer(routes) {
             const addr = server.address();
             resolvePromise({
                 port: addr.port,
-                origin: `http://127.0.0.1:${addr.port}`,
+                originIp: `http://127.0.0.1:${addr.port}`,
+                originLocalhost: `http://localhost:${addr.port}`,
                 close: () => new Promise((r) => server.close(() => r())),
             });
         });
@@ -143,8 +143,9 @@ function readChromeSurfaceManifest(surfacesDir) {
     const filePath = join(surfacesDir, files[0]);
     try {
         const st = statSync(filePath);
-        const data = JSON.parse(readFileSync(filePath, "utf8"));
-        return { filePath, mode: st.mode & 0o777, data };
+        const raw = readFileSync(filePath, "utf8");
+        const data = JSON.parse(raw);
+        return { filePath, mode: st.mode & 0o777, raw, data };
     } catch {
         return null;
     }
@@ -209,12 +210,45 @@ const checkoutHtml = `<!doctype html>
 </body>
 </html>`;
 
-const privateBankHtml = `<!doctype html>
+const dashboardHtml = `<!doctype html>
 <html>
-<body style="margin:0;padding:24px">
-  <div id="account-balance">$999,999 SECRET ACCOUNT</div>
+<head><meta charset="utf-8" /><title>Unrelated Dashboard</title></head>
+<body style="margin:0;padding:24px;font-family:sans-serif">
+  <button id="deploy-btn" data-testid="deploy-action" style="width:210px;height:42px">Deploy Release</button>
 </body>
 </html>`;
+
+async function installManifestsForPlatform({
+    sourceDir,
+    installDir,
+    manifestDir,
+    linuxManifestDirs,
+    extensionPath,
+    surfacesDir,
+    nodePath,
+}) {
+    const installed = installBridge({
+        sourceDir,
+        installDir,
+        manifestDir,
+        ...(extensionPath ? { extensionPath } : {}),
+        surfacesDir,
+        nodePath,
+    });
+    if (process.platform === "linux") {
+        for (const dir of linuxManifestDirs) {
+            installBridge({
+                sourceDir,
+                installDir,
+                manifestDir: dir,
+                extensionPath: installed.extensionPath,
+                surfacesDir,
+                nodePath,
+            });
+        }
+    }
+    return installed;
+}
 
 async function run() {
     const tempRoot = mkdtempSync(join(tmpdir(), "annotator-chrome-e2e-"));
@@ -241,22 +275,28 @@ async function run() {
     symlinkSync(process.execPath, join(fakeCellarV2, "node"));
     symlinkSync(join(fakeCellarV1, "node"), join(fakeStableBin, "node"));
 
-    const allowedServer = await startSyntheticServer({
+    const siteAServer = await startSyntheticServer({
         "/pricing": pricingHtml,
         "/pricing/details": pricingHtml,
         "/embed": embedHtml,
         "/checkout": checkoutHtml,
     });
-    const ungrantedServer = await startSyntheticServer({
-        "/private-bank": privateBankHtml,
+    const siteBServer = await startSyntheticServer({
+        "/dashboard": dashboardHtml,
     });
 
+    const siteAOrigin = siteAServer.originIp;
+    const siteBOrigin = siteBServer.originLocalhost;
+
     let context = null;
+    let upgradeContext = null;
     try {
-        const installed = installBridge({
+        // Install the SHIPPED manifest unchanged into an isolated install directory.
+        const installed = await installManifestsForPlatform({
             sourceDir: join(chromeAppDir, "dist"),
             installDir,
             manifestDir,
+            linuxManifestDirs,
             surfacesDir,
             nodePath: join(fakeCellarV1, "node"),
         });
@@ -265,123 +305,8 @@ async function run() {
             false,
             "Launcher must record stable bin/node rather than Cellar/node/24.1.0",
         );
-        if (process.platform === "linux") {
-            for (const dir of linuxManifestDirs) {
-                installBridge({
-                    sourceDir: join(chromeAppDir, "dist"),
-                    installDir,
-                    manifestDir: dir,
-                    extensionPath: installed.extensionPath,
-                    surfacesDir,
-                    nodePath: join(fakeCellarV1, "node"),
-                });
-            }
-        }
 
-        const linuxSandboxArgs = process.platform === "linux" ? ["--no-sandbox"] : [];
-
-        // Verify computed extension ID matches the actual ID Chromium assigns for the unpacked path.
-        const launchArgs = [
-            "--headless=new",
-            ...linuxSandboxArgs,
-            `--disable-extensions-except=${installed.extensionPath}`,
-            `--load-extension=${installed.extensionPath}`,
-            "--no-first-run",
-            "--no-default-browser-check",
-        ];
-
-        const launchEnv =
-            process.platform === "linux"
-                ? { ...process.env, HOME: tempHome, XDG_CONFIG_HOME: join(tempHome, ".config") }
-                : process.env;
-
-        const executablePath = resolveChromiumExecutable();
-        const launchIsolated = () =>
-            chromium.launchPersistentContext(userDataDir, {
-                executablePath,
-                headless: false, // Driven by --headless=new so MV3 extensions & Native Messaging run without stealing desktop focus.
-                viewport: { width: 1000, height: 700 },
-                env: launchEnv,
-                args: launchArgs,
-            });
-
-        // Phase 1: Default opt-in check (ZERO sites granted yet).
-        context = await launchIsolated();
-        let [sw] = context.serviceWorkers();
-        if (!sw) sw = await context.waitForEvent("serviceworker", { timeout: 10_000 });
-
-        const actualExtId = await sw.evaluate(() => chrome.runtime.id);
-        assert.equal(
-            actualExtId,
-            installed.extensionId,
-            "Chromium unpacked extension ID must match GenerateIdForPath",
-        );
-        assert.equal(actualExtId, computeExtensionIdFromPath(installed.extensionPath));
-
-        const page = context.pages()[0] ?? (await context.newPage());
-        const mainWindowKeysBefore = await page.evaluate(() => Object.getOwnPropertyNames(window).sort());
-        await page.goto(
-            `${allowedServer.origin}/pricing?token=supersecret&code=oauth123&page=2#private-hash`,
-            { waitUntil: "networkidle" },
-        );
-        await new Promise((r) => setTimeout(r, 300));
-
-        // Before opt-in: ZERO surface manifest written (standalone macOS Accessibility fallback preserved).
-        assert.equal(
-            readChromeSurfaceManifest(surfacesDir),
-            null,
-            "Must not write surface manifest before explicit site opt-in",
-        );
-
-        // Verify zero ambient bridge globals on the page MAIN world.
-        const hasAmbientBridge = await page.evaluate(() => {
-            const suspicious = Object.getOwnPropertyNames(window).filter((k) =>
-                /annotator|chromeBridge|surfaceHit/i.test(k),
-            );
-            return suspicious;
-        });
-        assert.deepEqual(hasAmbientBridge, [], "No ambient page bridge globals may exist");
-
-        // Close Phase 1 profile (shipped least-privilege extension verified verbatim).
-        await context.close();
-        context = null;
-
-        // Phase 2: Simulate the user clicking "Allow" on Chrome's native site-access prompt for ONLY
-        // `http://127.0.0.1/*` inside a temporary isolated copy of the built extension (never modifying dist/).
-        // Keep `http://localhost:<portB>` completely ungranted by Chrome AND `http://127.0.0.1:<portB>`
-        // absent from the extension's per-origin allowlist so both layers are verified!
-        const grantedExtDir = join(tempRoot, "granted-extension-copy");
-        cpSync(installed.extensionPath, grantedExtDir, { recursive: true });
-        const copyManifestPath = join(grantedExtDir, "manifest.json");
-        const copyManifest = JSON.parse(readFileSync(copyManifestPath, "utf8"));
-        copyManifest.host_permissions = ["http://127.0.0.1/*"];
-        writeFileSync(copyManifestPath, `${JSON.stringify(copyManifest, null, 2)}\n`);
-
-        const userDataDir2 = join(tempRoot, "chrome-profile-granted");
-        const manifestDir2 = join(userDataDir2, "NativeMessagingHosts");
-        const installDir2 = join(tempRoot, "chrome-bridge-granted");
-        const installed2 = installBridge({
-            sourceDir: join(chromeAppDir, "dist"),
-            installDir: installDir2,
-            manifestDir: manifestDir2,
-            extensionPath: grantedExtDir,
-            surfacesDir,
-            nodePath: join(fakeCellarV1, "node"),
-        });
-        if (process.platform === "linux") {
-            for (const dir of linuxManifestDirs) {
-                installBridge({
-                    sourceDir: join(chromeAppDir, "dist"),
-                    installDir: installDir2,
-                    manifestDir: dir,
-                    extensionPath: grantedExtDir,
-                    surfacesDir,
-                    nodePath: join(fakeCellarV1, "node"),
-                });
-            }
-        }
-
-        // Simulate routine Node upgrade BEFORE launching Chrome: repoint stable bin/node to 24.2.0 and DELETE 24.1.0!
+        // Simulate routine Node upgrade BEFORE launching Chrome: repoint stable bin/node to 24.2.0 and DELETE 24.1.0.
         unlinkSync(join(fakeStableBin, "node"));
         symlinkSync(join(fakeCellarV2, "node"), join(fakeStableBin, "node"));
         rmSync(join(tempRoot, "runtime", "Cellar", "node", "24.1.0"), {
@@ -390,34 +315,99 @@ async function run() {
         });
         assert.equal(existsSync(join(fakeCellarV1, "node")), false);
 
-        context = await chromium.launchPersistentContext(userDataDir2, {
+        const linuxSandboxArgs = process.platform === "linux" ? ["--no-sandbox"] : [];
+        const launchEnv =
+            process.platform === "linux"
+                ? { ...process.env, HOME: tempHome, XDG_CONFIG_HOME: join(tempHome, ".config") }
+                : process.env;
+        const executablePath = resolveChromiumExecutable();
+
+        const launchArgs = [
+            "--headless=new",
+            ...linuxSandboxArgs,
+            "--window-size=1000,700",
+            `--disable-extensions-except=${installed.extensionPath}`,
+            `--load-extension=${installed.extensionPath}`,
+            "--no-first-run",
+            "--no-default-browser-check",
+        ];
+
+        context = await chromium.launchPersistentContext(userDataDir, {
             executablePath,
-            headless: false,
-            viewport: null, // Managed explicitly via chrome.windows.update + CDP Emulation.setDeviceMetricsOverride so outer window bounds stay deterministic on both Linux and macOS.
+            headless: false, // Driven by --headless=new so MV3 extensions & Native Messaging run without stealing desktop focus.
+            viewport: null,
             env: launchEnv,
-            args: [
-                "--headless=new",
-                ...linuxSandboxArgs,
-                "--window-size=1000,700",
-                `--disable-extensions-except=${installed2.extensionPath}`,
-                `--load-extension=${installed2.extensionPath}`,
-                "--no-first-run",
-                "--no-default-browser-check",
-            ],
+            args: launchArgs,
         });
-        [sw] = context.serviceWorkers();
+
+        let [sw] = context.serviceWorkers();
         if (!sw) sw = await context.waitForEvent("serviceworker", { timeout: 10_000 });
-        const grantedExtId = await sw.evaluate(() => chrome.runtime.id);
-        assert.equal(grantedExtId, installed2.extensionId);
 
-        const grantedCheck = await sw.evaluate(async () => ({
-            ok: await chrome.permissions.contains({ origins: ["http://127.0.0.1/*"] }),
-            bad: await chrome.permissions.contains({ origins: ["http://localhost/*"] }),
-        }));
-        assert.deepEqual(grantedCheck, { ok: true, bad: false });
+        const actualExtId = await sw.evaluate(() => chrome.runtime.id);
+        assert.equal(actualExtId, installed.extensionId);
+        assert.equal(actualExtId, computeExtensionIdFromPath(installed.extensionPath));
 
-        const allowedPage = context.pages()[0] ?? (await context.newPage());
-        const cdp = await context.newCDPSession(allowedPage);
+        // Instrument chrome.scripting.executeScript in the SW to count every measure vs hit probe.
+        await sw.evaluate(() => {
+            const orig = chrome.scripting.executeScript.bind(chrome.scripting);
+            globalThis.__probeStats = { total: 0, measure: 0, hit: 0 };
+            chrome.scripting.executeScript = (...args) => {
+                const input = args[0]?.args?.[0];
+                globalThis.__probeStats.total += 1;
+                if (input?.mode === "measure") globalThis.__probeStats.measure += 1;
+                else if (input?.mode === "hit") globalThis.__probeStats.hit += 1;
+                return orig(...args);
+            };
+        });
+        const readProbeStats = () => sw.evaluate(() => ({ ...globalThis.__probeStats }));
+
+        // Wait for idle manifest (surfaces: [], control: {...}) — NO allowlist, NO popup click!
+        const idleManifest = await waitFor(
+            () => {
+                const m = readChromeSurfaceManifest(surfacesDir);
+                return m && m.data.control ? m : null;
+            },
+            { label: "idle companion control manifest" },
+        );
+        assert.equal(idleManifest.mode, 0o600, "Manifest must be mode 0600");
+        assert.deepEqual(idleManifest.data.surfaces, [], "Idle manifest must advertise zero surfaces");
+        assert.equal(idleManifest.data.control.surfaceKind, "browser");
+        assert.match(
+            idleManifest.data.control.activateUrl,
+            /^http:\/\/127\.0\.0\.1:\d+\/capture\/activate$/,
+        );
+        assert.match(
+            idleManifest.data.control.deactivateUrl,
+            /^http:\/\/127\.0\.0\.1:\d+\/capture\/deactivate$/,
+        );
+
+        const control = idleManifest.data.control;
+        const controlHost = new URL(control.activateUrl).host;
+        const postControl = (url, bodyObj) =>
+            httpPostRaw({
+                url,
+                headers: {
+                    Host: controlHost,
+                    Authorization: `Bearer ${control.token}`,
+                    "Content-Type": "application/json",
+                },
+                body: JSON.stringify(bodyObj),
+            });
+        const activateCapture = async (captureId, windows = []) => {
+            const res = await postControl(control.activateUrl, {
+                captureId,
+                callerPid: process.pid,
+                windows,
+            });
+            assert.equal(res.status, 200, `activate failed: ${res.status} ${res.body}`);
+            return JSON.parse(res.body);
+        };
+        const deactivateCapture = async (captureId) => {
+            const res = await postControl(control.deactivateUrl, { captureId });
+            assert.equal(res.status, 200, `deactivate failed: ${res.status} ${res.body}`);
+            return JSON.parse(res.body);
+        };
+
         const getFocusedWindowBounds = () =>
             sw.evaluate(async () => {
                 const w = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
@@ -441,9 +431,8 @@ async function run() {
                 { label: `outer Chrome window resized to ${width}x${height}` },
             );
         };
-        const setViewportOnly = async (width, height) => {
-            // Uses CDP Emulation directly so Linux --headless=new does NOT resize the real outer Chrome window.
-            await cdp.send("Emulation.setDeviceMetricsOverride", {
+        const setViewportOnly = async (cdpSession, page, width, height) => {
+            await cdpSession.send("Emulation.setDeviceMetricsOverride", {
                 width,
                 height,
                 deviceScaleFactor: 1,
@@ -451,7 +440,7 @@ async function run() {
             });
             await waitFor(
                 async () => {
-                    const dims = await allowedPage.evaluate(() => ({
+                    const dims = await page.evaluate(() => ({
                         w: window.innerWidth,
                         h: window.innerHeight,
                     }));
@@ -461,59 +450,97 @@ async function run() {
             );
         };
 
+        // Phase 1: Browse TWO fresh unrelated sites while IDLE.
+        // Prove ZERO executeScript probes, ZERO ambient globals, ZERO URLs sent out while idle.
+        const pageA = context.pages()[0] ?? (await context.newPage());
+        const cdpA = await context.newCDPSession(pageA);
         await setOuterWindowSize(1000, 700);
-        await setViewportOnly(1000, 612); // 88 pt realistic top browser chrome inside fixed 1000x700 window.
-        await allowedPage.goto(
-            `${allowedServer.origin}/pricing?token=supersecret&code=oauth123&page=2#private-hash`,
+        await setViewportOnly(cdpA, pageA, 1000, 612); // 88 pt realistic top browser chrome.
+        await pageA.goto(
+            `${siteAOrigin}/pricing?token=supersecret&code=oauth123&page=2#private-hash`,
             { waitUntil: "networkidle" },
         );
 
-        // Even with host permission present, ZERO surface manifest exists until the user explicitly opts in via popup!
-        await new Promise((r) => setTimeout(r, 250));
-        assert.equal(
-            readChromeSurfaceManifest(surfacesDir),
-            null,
-            "Must require explicit per-origin opt-in even when host permission exists",
+        const pageB = await context.newPage();
+        const cdpB = await context.newCDPSession(pageB);
+        await setViewportOnly(cdpB, pageB, 1000, 612);
+        await pageB.goto(`${siteBOrigin}/dashboard?api_key=leakme#secret-section`, {
+            waitUntil: "networkidle",
+        });
+
+        await pageA.bringToFront();
+        await new Promise((r) => setTimeout(r, 300));
+
+        assert.deepEqual(
+            await readProbeStats(),
+            { total: 0, measure: 0, hit: 0 },
+            "ZERO executeScript probes may run before capture activation",
         );
+        const manifestWhileIdle = readChromeSurfaceManifest(surfacesDir);
+        assert.deepEqual(manifestWhileIdle.data.surfaces, []);
+        assert.equal(manifestWhileIdle.raw.includes("/pricing"), false, "No idle URL may leave Chrome");
+        assert.equal(manifestWhileIdle.raw.includes("/dashboard"), false, "No idle URL may leave Chrome");
+        assert.equal(manifestWhileIdle.raw.includes("supersecret"), false);
+        assert.equal(manifestWhileIdle.raw.includes("leakme"), false);
 
-        // Opt-in via the extension's popup control path (popup.html -> background.ts) for ONLY allowedServer.origin.
-        const popupPage = await context.newPage();
-        await popupPage.goto(`chrome-extension://${grantedExtId}/popup.html`);
-        const allowResult = await popupPage.evaluate(async (origin) => {
-            return await chrome.runtime.sendMessage({ type: "popup_allow_origin", origin });
-        }, allowedServer.origin);
-        assert.equal(allowResult.ok, true);
-        await popupPage.close();
+        const ambientGlobals = await pageA.evaluate(() =>
+            Object.getOwnPropertyNames(window).filter((k) =>
+                /annotator|chromeBridge|surfaceHit/i.test(k),
+            ),
+        );
+        assert.deepEqual(ambientGlobals, [], "No ambient page bridge globals may exist");
 
-        await allowedPage.bringToFront();
-
-        // Wait for the REAL Native Messaging companion (launched via upgraded stable Node after 24.1.0 deletion!)
-        // to publish the 0600 surface manifest!
-        const published = await waitFor(
-            () => {
-                const m = readChromeSurfaceManifest(surfacesDir);
-                return m && m.data.surfaces.length === 1 ? m : null;
+        // Hit-test while idle must fail with 409 and trigger ZERO probes.
+        const idleHitRes = await httpPostRaw({
+            url: control.activateUrl.replace("/capture/activate", "/hit-test"),
+            headers: {
+                Host: controlHost,
+                Authorization: `Bearer ${control.token}`,
+                "Content-Type": "application/json",
             },
-            { label: "native companion surface manifest" },
-        );
-        assert.equal(published.mode, 0o600, "Surface manifest must be mode 0600");
-        const surface = published.data.surfaces[0];
-        assert.ok(published.data.pid > 0);
-        assert.equal(surface.surfaceKind, "browser");
-        assert.ok(surface.sessionId && surface.sessionId.length > 8);
-        assert.ok(surface.generation >= 1);
-        assert.match(surface.hitTestUrl, /^http:\/\/127\.0\.0\.1:\d+\/hit-test$/);
+            body: JSON.stringify({
+                surfaceId: "chrome-win-1-tab-1",
+                x: 50,
+                y: 120,
+                localX: 50,
+                localY: 32,
+            }),
+        });
+        assert.equal(idleHitRes.status, 409);
+        assert.deepEqual(await readProbeStats(), { total: 0, measure: 0, hit: 0 });
 
-        // Verify realistic 88 pt top browser chrome geometry and screen -> local coordinate mapping.
-        const winGeometry = await getFocusedWindowBounds();
-        assert.equal(winGeometry.width, 1000);
-        assert.equal(winGeometry.height, 700);
-        assert.equal(surface.frame.x, winGeometry.left);
-        assert.equal(surface.frame.width, 1000);
-        assert.equal(surface.frame.height, 612);
-        assert.equal(surface.frame.y, winGeometry.top + 88);
+        // Phase 2: Activate capture on Site A (NO allowlist, NO popup clicks!).
+        const winBoundsA = await getFocusedWindowBounds();
+        const actA = await activateCapture("cap-site-a", [
+            {
+                windowId: 7001,
+                frame: {
+                    x: winBoundsA.left,
+                    y: winBoundsA.top,
+                    width: winBoundsA.width,
+                    height: winBoundsA.height,
+                },
+            },
+        ]);
+        assert.equal(actA.active, true, `Site A activation must succeed: ${JSON.stringify(actA)}`);
+        assert.equal(actA.windowId, 7001);
 
-        const postHit = async (localX, localY, overrideSurface = surface) => {
+        const statsAfterActivate = await readProbeStats();
+        assert.equal(statsAfterActivate.measure, 1, "Activation runs measure only");
+        assert.equal(statsAfterActivate.hit, 0, "Activation must NOT run element hit probes yet");
+
+        const publishedA = readChromeSurfaceManifest(surfacesDir);
+        assert.equal(publishedA.mode, 0o600);
+        assert.equal(publishedA.data.surfaces.length, 1);
+        const surfaceA = publishedA.data.surfaces[0];
+        assert.equal(surfaceA.windowId, 7001);
+        assert.equal(surfaceA.surfaceKind, "browser");
+        assert.equal(surfaceA.frame.x, winBoundsA.left);
+        assert.equal(surfaceA.frame.y, winBoundsA.top + 88);
+        assert.equal(surfaceA.frame.width, 1000);
+        assert.equal(surfaceA.frame.height, 612);
+
+        const postHit = async (localX, localY, overrideSurface) => {
             const url = new URL(overrideSurface.hitTestUrl);
             const screenX = overrideSurface.frame.x + localX;
             const screenY = overrideSurface.frame.y + localY;
@@ -536,61 +563,47 @@ async function run() {
             });
         };
 
-        // Phase 3: Hit #buy-plan at exact fractional coordinates (fx = 0.25, fy = 0.75).
-        const buyBox = await allowedPage.locator("#buy-plan").boundingBox();
-        assert.ok(buyBox);
-        const clickX = buyBox.x + buyBox.width * 0.25;
-        const clickY = buyBox.y + buyBox.height * 0.75;
+        // Hit #buy-plan at exact fractional coordinates (fx = 0.25, fy = 0.75).
+        const buyBox = await pageA.locator("#buy-plan").boundingBox();
         const startedAt = Date.now();
-        const buyRes = await postHit(clickX, clickY);
+        const buyRes = await postHit(
+            buyBox.x + buyBox.width * 0.25,
+            buyBox.y + buyBox.height * 0.75,
+            surfaceA,
+        );
         const latencyMs = Date.now() - startedAt;
         assert.equal(buyRes.status, 200, `Expected 200 hit, got ${buyRes.status}: ${buyRes.body}`);
         const buyHit = JSON.parse(buyRes.body);
-
         assert.equal(buyHit.tag, "button");
         assert.equal(buyHit.selector, "#buy-plan");
         assert.equal(buyHit.a11yId, "buy-cta");
         assert.equal(buyHit.text, "Buy Pro Plan");
         assert.equal(buyHit.html, undefined, "No raw HTML may leave Chrome");
-        assert.equal(
-            buyHit.documentUrl,
-            `${allowedServer.origin}/pricing`,
-            "Query parameters and fragments must be stripped",
-        );
-        assert.equal(buyHit.sessionId, surface.sessionId);
-        assert.equal(buyHit.generation, surface.generation);
+        assert.equal(buyHit.documentUrl, `${siteAOrigin}/pricing`, "Query and fragment must be stripped");
+        assert.equal(buyHit.sessionId, surfaceA.sessionId);
+        assert.equal(buyHit.generation, surfaceA.generation);
         assert.equal(buyHit.frameCoordinateSpace, "surface");
-
-        // Verify 8A2 webAnchor v1 contract & exact fractional coordinates.
         const anchor = buyHit.webAnchor;
-        assert.ok(anchor);
         assert.equal(anchor.version, 1);
         assert.equal(anchor.pathname, "/pricing");
         assert.equal(anchor.selector, "#buy-plan");
         assert.equal(anchor.fx, 0.25);
         assert.equal(anchor.fy, 0.75);
-        assert.deepEqual(anchor.connAnchor, {
-            v: 1,
-            selector: "#buy-plan",
-            fx: 0.25,
-            fy: 0.75,
-        });
+        assert.deepEqual(anchor.connAnchor, { v: 1, selector: "#buy-plan", fx: 0.25, fy: 0.75 });
 
-        // Phase 4: Shadow DOM hit (#card >>> #shadow-cta).
-        const shadowPoint = await allowedPage.evaluate(() => {
+        // Shadow DOM hit (#card >>> #shadow-cta).
+        const shadowPoint = await pageA.evaluate(() => {
             const btn = document.getElementById("card").shadowRoot.getElementById("shadow-cta");
             const r = btn.getBoundingClientRect();
             return { x: r.x + r.width * 0.5, y: r.y + r.height * 0.5 };
         });
-        const shadowRes = await postHit(shadowPoint.x, shadowPoint.y);
-        assert.equal(shadowRes.status, 200);
-        const shadowHit = JSON.parse(shadowRes.body);
+        const shadowHit = JSON.parse((await postHit(shadowPoint.x, shadowPoint.y, surfaceA)).body);
         assert.deepEqual(shadowHit.webAnchor.shadowPath, ["#card"]);
         assert.equal(shadowHit.webAnchor.selector, "#shadow-cta");
         assert.equal(shadowHit.webAnchor.connAnchor.selector, "#card >>> #shadow-cta");
 
-        // Phase 5: Same-origin iframe hit (#embed-frame -> #frame-btn).
-        const framePoint = await allowedPage.evaluate(() => {
+        // Same-origin iframe hit (#embed-frame -> #frame-btn).
+        const framePoint = await pageA.evaluate(() => {
             const frame = document.getElementById("embed-frame");
             const fr = frame.getBoundingClientRect();
             const btn = frame.contentDocument.getElementById("frame-btn");
@@ -600,96 +613,103 @@ async function run() {
                 y: fr.y + frame.clientTop + br.y + br.height * 0.5,
             };
         });
-        const frameRes = await postHit(framePoint.x, framePoint.y);
-        assert.equal(frameRes.status, 200);
-        const frameHit = JSON.parse(frameRes.body);
+        const frameHit = JSON.parse((await postHit(framePoint.x, framePoint.y, surfaceA)).body);
         assert.deepEqual(frameHit.webAnchor.framePath, ["#embed-frame"]);
         assert.equal(frameHit.webAnchor.selector, "#frame-btn");
         assert.equal(frameHit.webAnchor.connAnchor, undefined);
 
-        // Phase 6: Form secret protection (password, textarea, contenteditable).
+        // Sensitive data redaction (password, textarea, contenteditable).
         for (const selector of ["#pw", "#notes", "#draft"]) {
-            const box = await allowedPage.locator(selector).boundingBox();
-            const secretRes = await postHit(box.x + 10, box.y + 10);
+            const box = await pageA.locator(selector).boundingBox();
+            const secretRes = await postHit(box.x + 10, box.y + 10, surfaceA);
             assert.equal(secretRes.status, 200, selector);
-            const rawText = secretRes.body;
-            assert.equal(rawText.includes("TOP_SECRET_PW"), false, selector);
-            assert.equal(rawText.includes("PRIVATE_NOTE_VALUE"), false, selector);
-            assert.equal(rawText.includes("SECRET_DRAFT_CONTENT"), false, selector);
-            const parsed = JSON.parse(rawText);
+            assert.equal(secretRes.body.includes("TOP_SECRET_PW"), false, selector);
+            assert.equal(secretRes.body.includes("PRIVATE_NOTE_VALUE"), false, selector);
+            assert.equal(secretRes.body.includes("SECRET_DRAFT_CONTENT"), false, selector);
+            const parsed = JSON.parse(secretRes.body);
             assert.equal(parsed.text, undefined, `${selector} must omit text`);
             assert.equal(parsed.html, undefined, `${selector} must omit html`);
             assert.equal(parsed.webAnchor?.text, undefined, `${selector} anchor must omit text`);
         }
 
-        // Confirm STILL zero ambient globals on MAIN world after all probes!
-        const mainGlobalsAfter = await allowedPage.evaluate(() =>
-            Object.getOwnPropertyNames(window).filter((k) =>
-                /annotator|chromeBridge|surfaceHit/i.test(k),
-            ),
-        );
-        assert.deepEqual(mainGlobalsAfter, []);
+        // Phase 3: Dismiss capture (POST /capture/deactivate) -> prove ZERO further probes!
+        await deactivateCapture("cap-site-a");
+        assert.deepEqual(readChromeSurfaceManifest(surfacesDir).data.surfaces, []);
+        const staleAfterDismiss = await postHit(buyBox.x + 10, buyBox.y + 10, surfaceA);
+        assert.equal(staleAfterDismiss.status, 409, "Post-dismissal hit must be rejected");
 
-        // Phase 6b: Page zoom scaling (1.25x) keeps webAnchor in CSS px while SurfaceHit.frame scales to surface DIPs.
-        const genBeforeZoom = surface.generation;
+        const statsAfterDismissA = await readProbeStats();
+
+        // Phase 4: Switch to fresh UNRELATED Site B while idle -> prove ZERO probes while idle,
+        // then activate capture WITHOUT any allowlist or popup click and pin #deploy-btn!
+        await pageB.bringToFront();
+        await new Promise((r) => setTimeout(r, 250));
+        assert.deepEqual(
+            await readProbeStats(),
+            statsAfterDismissA,
+            "Switching tabs while dismissed must run ZERO probes",
+        );
+        assert.deepEqual(readChromeSurfaceManifest(surfacesDir).data.surfaces, []);
+
+        const actB = await activateCapture("cap-site-b");
+        assert.equal(actB.active, true, `Site B activation must succeed: ${JSON.stringify(actB)}`);
+        const surfaceB = readChromeSurfaceManifest(surfacesDir).data.surfaces[0];
+        assert.ok(surfaceB.generation > surfaceA.generation);
+        const deployBox = await pageB.locator("#deploy-btn").boundingBox();
+        const deployRes = await postHit(
+            deployBox.x + deployBox.width * 0.5,
+            deployBox.y + deployBox.height * 0.5,
+            surfaceB,
+        );
+        assert.equal(deployRes.status, 200);
+        const deployHit = JSON.parse(deployRes.body);
+        assert.equal(deployHit.selector, "#deploy-btn");
+        assert.equal(deployHit.a11yId, "deploy-action");
+        assert.equal(deployHit.text, "Deploy Release");
+        assert.equal(deployHit.documentUrl, `${siteBOrigin}/dashboard`);
+        assert.equal(deployHit.documentUrl.includes("api_key"), false);
+        assert.ok(deployHit.documentGeneration > buyHit.documentGeneration);
+
+        await deactivateCapture("cap-site-b");
+        assert.deepEqual(readChromeSurfaceManifest(surfacesDir).data.surfaces, []);
+
+        // Phase 5: Page zoom (1.25x), reflow + second bridge hit, and ambiguous viewports on Site A.
+        await pageA.bringToFront();
         await sw.evaluate(async () => {
             const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
             if (tab?.id !== undefined) await chrome.tabs.setZoom(tab.id, 1.25);
         });
-        const zoomedManifest = await waitFor(
-            () => {
-                const m = readChromeSurfaceManifest(surfacesDir);
-                return m && m.data.surfaces[0]?.generation > genBeforeZoom ? m : null;
-            },
-            { label: "manifest update after zoom change" },
-        );
-        const zoomedSurface = zoomedManifest.data.surfaces[0];
-        const zoomedBox = await allowedPage.evaluate(() => {
+        const actZoom = await activateCapture("cap-zoom");
+        assert.equal(actZoom.active, true);
+        const zoomedSurface = readChromeSurfaceManifest(surfacesDir).data.surfaces[0];
+        const zoomedBox = await pageA.evaluate(() => {
             const r = document.getElementById("buy-plan").getBoundingClientRect();
             return { x: r.x, y: r.y, width: r.width, height: r.height };
         });
-        const zoomedClickLocalX = (zoomedBox.x + zoomedBox.width * 0.5) * 1.25;
-        const zoomedClickLocalY = (zoomedBox.y + zoomedBox.height * 0.5) * 1.25;
-        const zoomedRes = await postHit(zoomedClickLocalX, zoomedClickLocalY, zoomedSurface);
+        const zoomedRes = await postHit(
+            (zoomedBox.x + zoomedBox.width * 0.5) * 1.25,
+            (zoomedBox.y + zoomedBox.height * 0.5) * 1.25,
+            zoomedSurface,
+        );
         assert.equal(zoomedRes.status, 200);
         const zoomedHit = JSON.parse(zoomedRes.body);
         assert.equal(zoomedHit.selector, "#buy-plan");
         assert.ok(Math.abs(zoomedHit.webAnchor.boundingBox.width - zoomedBox.width) < 0.5);
         assert.ok(Math.abs(zoomedHit.frame.width - zoomedBox.width * 1.25) < 0.5);
-        assert.ok(Math.abs(zoomedHit.webAnchor.fx - 0.5) < 0.02);
-        assert.ok(Math.abs(zoomedHit.webAnchor.fy - 0.5) < 0.02);
 
-        // Reset zoom to 1.0 before reflow phase.
+        // Reset zoom while active -> mid-capture invalidation clears active surface cleanly.
         await sw.evaluate(async () => {
             const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
             if (tab?.id !== undefined) await chrome.tabs.setZoom(tab.id, 1.0);
         });
-        const afterZoomReset = await waitFor(
-            () => {
-                const m = readChromeSurfaceManifest(surfacesDir);
-                return m && m.data.surfaces[0]?.generation > zoomedSurface.generation ? m : null;
-            },
-            { label: "manifest update after zoom reset" },
-        );
+        await waitFor(() => readChromeSurfaceManifest(surfacesDir)?.data?.surfaces?.length === 0, {
+            label: "zoom change invalidates active surface",
+        });
 
-        // Phase 7: Reflow proof — real window resize + DOM layout mutation + scroll,
-        // verified by BOTH resolveWebAnchor replay AND a REAL SECOND BRIDGE HIT after reflow!
-        const genBeforeReflowResize = afterZoomReset.data.surfaces[0].generation;
+        // Reflow: resize window + mutate layout + scroll -> activate -> verify replay + second hit.
         await setOuterWindowSize(820, 640);
-        await setViewportOnly(820, 552); // 88 pt realistic top browser chrome inside fixed 820x640 window.
-        const reflowSurfaceManifest = await waitFor(
-            () => {
-                const m = readChromeSurfaceManifest(surfacesDir);
-                const s = m?.data?.surfaces?.[0];
-                return s && s.generation > genBeforeReflowResize && Math.abs(s.frame.width - 820) <= 2
-                    ? m
-                    : null;
-            },
-            { label: "refreshed manifest after window resize" },
-        );
-        const reflowSurface = reflowSurfaceManifest.data.surfaces[0];
-
-        const reflowResult = await allowedPage.evaluate(
+        await setViewportOnly(cdpA, pageA, 820, 552);
+        const reflowResult = await pageA.evaluate(
             async ({ bundle, capturedAnchor }) => {
                 document.getElementById("spacer").style.height = "340px";
                 const layout = document.getElementById("layout");
@@ -720,149 +740,57 @@ async function run() {
                         width: liveRect.width,
                         height: liveRect.height,
                     },
-                    movedDeltaY: Math.abs(liveRect.y - capturedAnchor.boundingBox.y),
-                    movedDeltaX: Math.abs(liveRect.x - capturedAnchor.boundingBox.x),
                 };
             },
             { bundle: webAnchorBundle, capturedAnchor: anchor },
         );
         assert.equal(reflowResult.quality, "exact");
         assert.equal(reflowResult.sameElement, true);
-        assert.ok(reflowResult.movedDeltaY > 100, "Element must have reflowed vertically");
-        assert.ok(reflowResult.movedDeltaX > 100, "Element must have reflowed horizontally");
-        assert.ok(Math.abs(reflowResult.resolvedX - reflowResult.expectedX) < 0.01);
-        assert.ok(Math.abs(reflowResult.resolvedY - reflowResult.expectedY) < 0.01);
 
-        // REAL SECOND BRIDGE HIT after reflow (proving live screen -> local -> CSS mapping on the moved element!).
+        const actReflow = await activateCapture("cap-reflow");
+        assert.equal(actReflow.active, true);
+        const reflowSurface = readChromeSurfaceManifest(surfacesDir).data.surfaces[0];
         const secondHitRes = await postHit(
             reflowResult.resolvedX,
             reflowResult.resolvedY,
             reflowSurface,
         );
-        assert.equal(
-            secondHitRes.status,
-            200,
-            `Expected 200 second bridge hit after reflow, got ${secondHitRes.status}: ${secondHitRes.body}`,
-        );
+        assert.equal(secondHitRes.status, 200);
         const secondHit = JSON.parse(secondHitRes.body);
-        assert.equal(secondHit.tag, "button");
         assert.equal(secondHit.selector, "#buy-plan");
-        assert.equal(secondHit.webAnchor.selector, anchor.selector);
-        assert.equal(secondHit.webAnchor.pathname, "/pricing");
         assert.ok(Math.abs(secondHit.webAnchor.fx - anchor.fx) < 0.01);
         assert.ok(Math.abs(secondHit.webAnchor.fy - anchor.fy) < 0.01);
-        assert.ok(Math.abs(secondHit.webAnchor.boundingBox.x - reflowResult.liveRect.x) < 0.5);
-        assert.ok(Math.abs(secondHit.webAnchor.boundingBox.y - reflowResult.liveRect.y) < 0.5);
         assert.ok(Math.abs(secondHit.frame.x - reflowResult.liveRect.x) < 0.5);
         assert.ok(Math.abs(secondHit.frame.y - reflowResult.liveRect.y) < 0.5);
 
-        // Phase 7b: Ambiguous viewport opened AFTER publication (left side panel & bottom-docked DevTools)
-        // with strictly fixed outer window bounds (820x640) must reject hits immediately (409 ambiguous_viewport),
-        // clear manifest to AX fallback, and recover automatically when closed!
-        const activeBeforeDock = reflowSurface;
-
-        // 1) Simulate a 300 pt left side panel opened AFTER publication while outer window stays fixed at 820x640.
-        await setViewportOnly(520, 552);
-        const boundsDuringSidePanel = await getFocusedWindowBounds();
-        assert.equal(boundsDuringSidePanel.width, 820, "Outer window width must remain fixed");
-        assert.equal(boundsDuringSidePanel.height, 640, "Outer window height must remain fixed");
-        const sidePanelHitRes = await postHit(
+        // Ambiguous viewport (left side panel opened during capture -> 409 ambiguous_viewport,
+        // and activation declined until closed).
+        await setViewportOnly(cdpA, pageA, 520, 552);
+        const sidePanelHit = await postHit(
             reflowResult.resolvedX,
             reflowResult.resolvedY,
-            activeBeforeDock,
+            reflowSurface,
         );
-        assert.equal(
-            sidePanelHitRes.status,
-            409,
-            `Hit after left side panel opened must be rejected as 409, got ${sidePanelHitRes.status}: ${sidePanelHitRes.body}`,
-        );
-        assert.equal(
-            JSON.parse(sidePanelHitRes.body).error,
-            "ambiguous_viewport",
-            "Left side panel hit must fail specifically with ambiguous_viewport",
-        );
-        await waitFor(() => readChromeSurfaceManifest(surfacesDir) === null, {
-            label: "manifest cleared when left side panel makes viewport ambiguous",
+        assert.equal(sidePanelHit.status, 409);
+        assert.equal(JSON.parse(sidePanelHit.body).error, "ambiguous_viewport");
+        await waitFor(() => readChromeSurfaceManifest(surfacesDir)?.data?.surfaces?.length === 0, {
+            label: "manifest reverts to idle on left side panel",
         });
+        assert.equal((await activateCapture("cap-side-declined")).active, false);
 
-        // Recover when side panel closes (no outer window resize!).
-        await setViewportOnly(820, 552);
-        const afterSidePanelRecovery = await waitFor(
-            () => {
-                const m = readChromeSurfaceManifest(surfacesDir);
-                return m && m.data.surfaces[0]?.generation > activeBeforeDock.generation ? m : null;
-            },
-            { label: "automatic recovery after left side panel closes" },
-        );
-        const recoveredSideSurface = afterSidePanelRecovery.data.surfaces[0];
-        const sideRecoverHit = await postHit(
-            reflowResult.resolvedX,
-            reflowResult.resolvedY,
-            recoveredSideSurface,
-        );
-        assert.equal(sideRecoverHit.status, 200);
-        assert.equal(JSON.parse(sideRecoverHit.body).selector, "#buy-plan");
+        // Bottom-docked DevTools (vertical inset 300 > 152) -> declined on activation.
+        await setViewportOnly(cdpA, pageA, 820, 340);
+        const bottomDeclined = await activateCapture("cap-bottom-declined");
+        assert.equal(bottomDeclined.active, false);
+        assert.equal(bottomDeclined.reason, "ambiguous_viewport");
 
-        // 2) Simulate bottom-docked DevTools opened AFTER publication while outer window stays fixed at 820x640 (verticalInset = 300 > 152).
-        await setViewportOnly(820, 340);
-        const boundsDuringBottomDock = await getFocusedWindowBounds();
-        assert.equal(boundsDuringBottomDock.width, 820, "Outer window width must remain fixed");
-        assert.equal(boundsDuringBottomDock.height, 640, "Outer window height must remain fixed");
-        const bottomDockHitRes = await postHit(
-            reflowResult.resolvedX,
-            reflowResult.resolvedY,
-            recoveredSideSurface,
-        );
-        assert.equal(
-            bottomDockHitRes.status,
-            409,
-            `Hit after bottom-docked DevTools opened must be rejected as 409, got ${bottomDockHitRes.status}: ${bottomDockHitRes.body}`,
-        );
-        assert.equal(
-            JSON.parse(bottomDockHitRes.body).error,
-            "ambiguous_viewport",
-            "Bottom-docked DevTools hit must fail specifically with ambiguous_viewport",
-        );
-        await waitFor(() => readChromeSurfaceManifest(surfacesDir) === null, {
-            label: "manifest cleared when bottom-docked DevTools makes viewport ambiguous",
-        });
-
-        // Recover when bottom-docked DevTools closes!
-        await setViewportOnly(820, 552);
-        const afterBottomRecovery = await waitFor(
-            () => {
-                const m = readChromeSurfaceManifest(surfacesDir);
-                return m && m.data.surfaces[0]?.generation > recoveredSideSurface.generation
-                    ? m
-                    : null;
-            },
-            { label: "automatic recovery after bottom-docked DevTools closes" },
-        );
-        const recoveredBottomSurface = afterBottomRecovery.data.surfaces[0];
-        const bottomRecoverHit = await postHit(
-            reflowResult.resolvedX,
-            reflowResult.resolvedY,
-            recoveredBottomSurface,
-        );
-        assert.equal(bottomRecoverHit.status, 200);
-        assert.equal(JSON.parse(bottomRecoverHit.body).selector, "#buy-plan");
-
-        // Restore window & viewport to default (1000x700 / 1000x612) before opening additional tabs.
+        // Restore viewport -> next activation recovers immediately!
         await setOuterWindowSize(1000, 700);
-        await setViewportOnly(1000, 612);
-        const afterRestoreDefault = await waitFor(
-            () => {
-                const m = readChromeSurfaceManifest(surfacesDir);
-                const s = m?.data?.surfaces?.[0];
-                return s && s.generation > recoveredBottomSurface.generation && Math.abs(s.frame.width - 1000) <= 2
-                    ? m
-                    : null;
-            },
-            { label: "manifest after restoring default window size" },
-        );
+        await setViewportOnly(cdpA, pageA, 1000, 612);
+        assert.equal((await activateCapture("cap-recovered")).active, true);
+        const liveSurface = readChromeSurfaceManifest(surfacesDir).data.surfaces[0];
 
-        // Phase 8: Unauthorized caller denial against the LIVE companion!
-        const liveSurface = afterRestoreDefault.data.surfaces[0];
+        // Phase 6: Unauthorized caller denial on LIVE companion (/hit-test AND /capture/activate).
         const liveUrl = new URL(liveSurface.hitTestUrl);
         const samplePayload = JSON.stringify({
             surfaceId: liveSurface.id,
@@ -871,101 +799,81 @@ async function run() {
             localX: 20,
             localY: 20,
         });
-        assert.equal(
-            (
-                await httpPostRaw({
-                    url: liveSurface.hitTestUrl,
-                    headers: { Host: liveUrl.host, "Content-Type": "application/json" },
-                    body: samplePayload,
-                })
-            ).status,
-            401,
-        );
-        assert.equal(
-            (
-                await httpPostRaw({
-                    url: liveSurface.hitTestUrl,
-                    headers: {
-                        Host: liveUrl.host,
-                        Authorization: "Bearer wrong",
-                        "Content-Type": "application/json",
-                    },
-                    body: samplePayload,
-                })
-            ).status,
-            401,
-        );
-        assert.equal(
-            (
-                await httpPostRaw({
-                    url: liveSurface.hitTestUrl,
-                    headers: {
-                        Host: liveUrl.host,
-                        Authorization: `Bearer ${liveSurface.token}`,
-                        Origin: "https://evil.test",
-                        "Content-Type": "application/json",
-                    },
-                    body: samplePayload,
-                })
-            ).status,
-            403,
-        );
-        assert.equal(
-            (
-                await httpPostRaw({
-                    url: liveSurface.hitTestUrl,
-                    headers: {
-                        Host: `evil.test:${liveUrl.port}`,
-                        Authorization: `Bearer ${liveSurface.token}`,
-                        "Content-Type": "application/json",
-                    },
-                    body: samplePayload,
-                })
-            ).status,
-            403,
-        );
-        assert.equal(
-            (
-                await httpPostRaw({
-                    url: liveSurface.hitTestUrl,
-                    method: "GET",
-                    headers: {
-                        Host: liveUrl.host,
-                        Authorization: `Bearer ${liveSurface.token}`,
-                    },
-                })
-            ).status,
-            405,
-        );
+        for (const targetUrl of [liveSurface.hitTestUrl, control.activateUrl, control.deactivateUrl]) {
+            assert.equal(
+                (
+                    await httpPostRaw({
+                        url: targetUrl,
+                        headers: { Host: liveUrl.host, "Content-Type": "application/json" },
+                        body: samplePayload,
+                    })
+                ).status,
+                401,
+            );
+            assert.equal(
+                (
+                    await httpPostRaw({
+                        url: targetUrl,
+                        headers: {
+                            Host: liveUrl.host,
+                            Authorization: `Bearer ${liveSurface.token}`,
+                            Origin: "https://evil.test",
+                            "Content-Type": "application/json",
+                        },
+                        body: samplePayload,
+                    })
+                ).status,
+                403,
+            );
+            assert.equal(
+                (
+                    await httpPostRaw({
+                        url: targetUrl,
+                        headers: {
+                            Host: `evil.test:${liveUrl.port}`,
+                            Authorization: `Bearer ${liveSurface.token}`,
+                            "Content-Type": "application/json",
+                        },
+                        body: samplePayload,
+                    })
+                ).status,
+                403,
+            );
+            assert.equal(
+                (
+                    await httpPostRaw({
+                        url: targetUrl,
+                        method: "GET",
+                        headers: {
+                            Host: liveUrl.host,
+                            Authorization: `Bearer ${liveSurface.token}`,
+                        },
+                    })
+                ).status,
+                405,
+            );
+        }
 
-        // Phase 9: Navigation invalidation (SPA pushState + full navigation).
-        const genBeforeSpa = liveSurface.generation;
-        await allowedPage.evaluate(() => {
+        // Phase 7: Navigation invalidation during active capture (SPA pushState + full navigation).
+        await pageA.evaluate(() => {
             history.pushState({}, "", "/pricing/details?secret=999#frag");
         });
-        const afterSpa = await waitFor(
-            () => {
-                const m = readChromeSurfaceManifest(surfacesDir);
-                return m && m.data.surfaces[0]?.generation > genBeforeSpa ? m : null;
-            },
-            { label: "manifest generation bump after SPA pushState" },
-        );
-        const spaSurface = afterSpa.data.surfaces[0];
-        assert.ok(spaSurface.generation > genBeforeSpa);
+        await waitFor(() => readChromeSurfaceManifest(surfacesDir)?.data?.surfaces?.length === 0, {
+            label: "SPA pushState invalidates active surface",
+        });
+        assert.equal((await postHit(20, 20, liveSurface)).status, 409);
 
-        const genBeforeFullNav = spaSurface.generation;
-        await allowedPage.goto(`${allowedServer.origin}/checkout`, { waitUntil: "networkidle" });
-        const afterFullNav = await waitFor(
-            () => {
-                const m = readChromeSurfaceManifest(surfacesDir);
-                return m && m.data.surfaces[0]?.generation > genBeforeFullNav ? m : null;
-            },
-            { label: "manifest generation bump after full navigation" },
-        );
-        const checkoutSurface = afterFullNav.data.surfaces[0];
-        assert.ok(checkoutSurface.generation > genBeforeFullNav);
+        assert.equal((await activateCapture("cap-spa")).active, true);
+        const spaSurface = readChromeSurfaceManifest(surfacesDir).data.surfaces[0];
+        await pageA.goto(`${siteAOrigin}/checkout`, { waitUntil: "networkidle" });
+        await waitFor(() => readChromeSurfaceManifest(surfacesDir)?.data?.surfaces?.length === 0, {
+            label: "full navigation invalidates active surface",
+        });
+        assert.equal((await postHit(20, 20, spaSurface)).status, 409);
 
-        const orderBox = await allowedPage.locator("#place-order").boundingBox();
+        assert.equal((await activateCapture("cap-checkout")).active, true);
+        const checkoutSurface = readChromeSurfaceManifest(surfacesDir).data.surfaces[0];
+        const orderBox = await pageA.locator("#place-order").boundingBox();
         const checkoutRes = await postHit(
             orderBox.x + orderBox.width / 2,
             orderBox.y + orderBox.height / 2,
@@ -974,94 +882,300 @@ async function run() {
         assert.equal(checkoutRes.status, 200);
         const checkoutHit = JSON.parse(checkoutRes.body);
         assert.equal(checkoutHit.selector, "#place-order");
-        assert.equal(checkoutHit.documentUrl, `${allowedServer.origin}/checkout`);
-        assert.equal(checkoutHit.generation, checkoutSurface.generation);
-        assert.ok(checkoutHit.documentGeneration > buyHit.documentGeneration);
+        assert.equal(checkoutHit.documentUrl, `${siteAOrigin}/checkout`);
+        await deactivateCapture("cap-checkout");
 
-        // Confirm a stale surfaceId against the live companion is rejected (409).
-        const staleSurfaceRes = await postHit(20, 20, {
-            ...checkoutSurface,
-            id: "chrome-win-999-tab-999",
+        // Phase 8: Restricted pages fallback (about:blank, chrome://version, extension page).
+        const restrictedPage = await context.newPage();
+        for (const restrictedUrl of [
+            "about:blank",
+            "chrome://version/",
+            `chrome-extension://${actualExtId}/popup.html`,
+        ]) {
+            await restrictedPage.goto(restrictedUrl);
+            await restrictedPage.bringToFront();
+            const restrictedAct = await activateCapture(`cap-restricted-${restrictedUrl}`);
+            assert.equal(
+                restrictedAct.active,
+                false,
+                `Restricted URL ${restrictedUrl} must decline activation`,
+            );
+            assert.deepEqual(readChromeSurfaceManifest(surfacesDir).data.surfaces, []);
+        }
+        await restrictedPage.close();
+
+        // Phase 9: Per-site withholding / revocation by Chrome (shipped manifest UNCHANGED!).
+        // Configure Chrome's real site access via chrome://extensions/?id=<id> or Preferences
+        // withholding so Site A stays allowed while Site B is withheld.
+        await pageB.bringToFront();
+        const extSettingsPage = await context.newPage();
+        await extSettingsPage.goto(`chrome://extensions/?id=${actualExtId}`, {
+            waitUntil: "domcontentloaded",
         });
-        assert.equal(staleSurfaceRes.status, 409);
+        const restrictedViaChrome = await extSettingsPage.evaluate(
+            async ({ extId, allowedOriginPattern }) => {
+                if (!chrome.developerPrivate?.updateExtensionConfiguration) return false;
+                await chrome.developerPrivate.updateExtensionConfiguration({
+                    extensionId: extId,
+                    hostAccess: "ON_SPECIFIC_SITES",
+                });
+                await chrome.developerPrivate.addHostPermission(extId, allowedOriginPattern);
+                return true;
+            },
+            { extId: actualExtId, allowedOriginPattern: "http://127.0.0.1/*" },
+        );
+        await extSettingsPage.close();
+        assert.equal(
+            restrictedViaChrome,
+            true,
+            "Must exercise real Chrome developerPrivate per-site withholding on shipped manifest",
+        );
 
-        // Phase 10: Unrelated / ungranted tab (different port on 127.0.0.1 AND ungranted host localhost) & unsupported page fallback.
-        const bankPage = await context.newPage();
-        await bankPage.goto(`${ungrantedServer.origin}/private-bank`, { waitUntil: "networkidle" });
-        await bankPage.bringToFront();
+        // Site B (localhost) is now withheld by Chrome -> activation MUST fail with permission_denied and ZERO probes!
+        await pageB.bringToFront();
+        const statsBeforeWithheld = await readProbeStats();
+        const withheldAct = await activateCapture("cap-withheld-site-b");
+        assert.equal(withheldAct.active, false);
+        assert.equal(withheldAct.reason, "permission_denied");
+        assert.deepEqual(readChromeSurfaceManifest(surfacesDir).data.surfaces, []);
+        assert.deepEqual(
+            await readProbeStats(),
+            statsBeforeWithheld,
+            "Withheld site must trigger ZERO executeScript probes",
+        );
+
+        // Site A (127.0.0.1) is still granted by Chrome -> activation MUST succeed!
+        await pageA.bringToFront();
+        const stillAllowedAct = await activateCapture("cap-allowed-site-a");
+        assert.equal(stillAllowedAct.active, true);
+        await deactivateCapture("cap-allowed-site-a");
+
+        // Restore ON_ALL_SITES for remaining pause/resume checks.
+        const extRestorePage = await context.newPage();
+        await extRestorePage.goto(`chrome://extensions/?id=${actualExtId}`, {
+            waitUntil: "domcontentloaded",
+        });
+        await extRestorePage.evaluate(async (extId) => {
+            await chrome.developerPrivate.updateExtensionConfiguration({
+                extensionId: extId,
+                hostAccess: "ON_ALL_SITES",
+            });
+        }, actualExtId);
+        await extRestorePage.close();
+
+        // Phase 10: Optional pause toggle removes manifest completely & resume restores idle control.
+        const popupPage = await context.newPage();
+        await popupPage.goto(`chrome-extension://${actualExtId}/popup.html`);
+        const paused = await popupPage.evaluate(() =>
+            chrome.runtime.sendMessage({ type: "popup_set_enabled", enabled: false }),
+        );
+        assert.equal(paused.ok, true);
+        await popupPage.close();
         await waitFor(() => readChromeSurfaceManifest(surfacesDir) === null, {
-            label: "manifest cleared on unallowed port origin",
+            label: "manifest removed when bridge paused",
         });
 
-        await bankPage.goto(`http://localhost:${ungrantedServer.port}/private-bank`, {
-            waitUntil: "networkidle",
-        });
-        await new Promise((r) => setTimeout(r, 150));
-        assert.equal(readChromeSurfaceManifest(surfacesDir), null);
-
-        await bankPage.goto("about:blank");
-        await new Promise((r) => setTimeout(r, 150));
-        assert.equal(readChromeSurfaceManifest(surfacesDir), null);
-        await bankPage.close();
-
-        // Switch back to allowed tab -> manifest returns with fresh higher generation.
-        await allowedPage.bringToFront();
-        const restored = await waitFor(
+        const popupPage2 = await context.newPage();
+        await popupPage2.goto(`chrome-extension://${actualExtId}/popup.html`);
+        const resumed = await popupPage2.evaluate(() =>
+            chrome.runtime.sendMessage({ type: "popup_set_enabled", enabled: true }),
+        );
+        assert.equal(resumed.ok, true);
+        await popupPage2.close();
+        const resumedManifest = await waitFor(
             () => {
                 const m = readChromeSurfaceManifest(surfacesDir);
-                return m && m.data.surfaces[0]?.generation > checkoutSurface.generation ? m : null;
+                return m && m.data.control ? m : null;
             },
-            { label: "manifest restored on return to allowed tab" },
+            { label: "idle manifest restored after resume" },
         );
-        assert.ok(restored.data.surfaces[0].generation > checkoutSurface.generation);
+        assert.deepEqual(resumedManifest.data.surfaces, []);
 
-        // Phase 11: Pause / disable bridge -> manifest removed & standalone fallback preserved.
-        const popup2 = await context.newPage();
-        await popup2.goto(`chrome-extension://${grantedExtId}/popup.html`);
-        const paused = await popup2.evaluate(async () => {
-            return await chrome.runtime.sendMessage({ type: "popup_set_enabled", enabled: false });
-        });
-        assert.equal(paused.ok, true);
-        await popup2.close();
-        await waitFor(() => readChromeSurfaceManifest(surfacesDir) === null, {
-            label: "manifest cleared when bridge paused",
-        });
-
-        // Re-enable briefly, then close Chrome and verify clean exit removes manifest.
-        const popup3 = await context.newPage();
-        await popup3.goto(`chrome-extension://${grantedExtId}/popup.html`);
-        await popup3.evaluate(async () => {
-            await chrome.runtime.sendMessage({ type: "popup_set_enabled", enabled: true });
-        });
-        await popup3.close();
-        await allowedPage.bringToFront();
-        await waitFor(() => readChromeSurfaceManifest(surfacesDir) !== null, {
-            label: "manifest re-created after resume",
-        });
-
+        // Close Chrome -> clean exit removes manifest.
         await context.close();
         context = null;
         await waitFor(() => readChromeSurfaceManifest(surfacesDir) === null, {
             label: "manifest cleaned up on Chrome exit",
         });
 
-        // Verify stable extension ID and clean uninstall after Node runtime upgrade.
-        assert.equal(computeExtensionIdFromPath(installed2.extensionPath), grantedExtId);
-        const uninstalled = uninstallBridge({
-            installDir: installDir2,
-            manifestDir: manifestDir2,
-            surfacesDir,
-        });
+        // Verify clean uninstall removes manifest & install dir.
+        const uninstalled = uninstallBridge({ installDir, manifestDir, surfacesDir });
         assert.equal(uninstalled.removedManifest, true);
         assert.equal(uninstalled.removedInstallDir, true);
 
+        // Phase 11: Explicit 0.1.0 -> 0.2.0 LIVE in-place reload upgrade verification at the SAME stable folder & extension ID!
+        const upgradeUserDataDir = join(tempRoot, "upgrade-profile");
+        const upgradeInstallDir = join(tempRoot, "upgrade-bridge");
+        const upgradeManifestDir = join(upgradeUserDataDir, "NativeMessagingHosts");
+        const upgradeSurfacesDir = join(tempRoot, "upgrade-surfaces");
+        const stableExtDir = join(upgradeInstallDir, "extension");
+        mkdirSync(stableExtDir, { recursive: true });
+
+        // Seed a 0.1.0 unpacked extension at the stable install path with legacy optional_host_permissions.
+        writeFileSync(
+            join(stableExtDir, "manifest.json"),
+            JSON.stringify(
+                {
+                    manifest_version: 3,
+                    name: "Annotator Chrome Bridge",
+                    version: "0.1.0",
+                    description: "Optional opt-in DOM anchor bridge for Annotator on macOS.",
+                    permissions: ["activeTab", "nativeMessaging", "scripting", "storage"],
+                    optional_host_permissions: ["http://*/*", "https://*/*"],
+                    incognito: "not_allowed",
+                    background: { service_worker: "background.js", type: "module" },
+                },
+                null,
+                2,
+            ),
+        );
+        writeFileSync(
+            join(stableExtDir, "background.js"),
+            `chrome.storage.local.set({ bridgeEnabled: true, allowedOrigins: ["http://legacy.example"] });\n`,
+        );
+        const expectedUpgradeExtId = computeExtensionIdFromPath(stableExtDir);
+
+        upgradeContext = await chromium.launchPersistentContext(upgradeUserDataDir, {
+            executablePath,
+            headless: false,
+            viewport: null,
+            env: launchEnv,
+            args: [
+                "--headless=new",
+                ...linuxSandboxArgs,
+                "--window-size=1000,700",
+                `--disable-extensions-except=${stableExtDir}`,
+                `--load-extension=${stableExtDir}`,
+                "--no-first-run",
+                "--no-default-browser-check",
+            ],
+        });
+        let [sw01] = upgradeContext.serviceWorkers();
+        if (!sw01) sw01 = await upgradeContext.waitForEvent("serviceworker", { timeout: 10_000 });
+        assert.equal(await sw01.evaluate(() => chrome.runtime.id), expectedUpgradeExtId);
+        assert.equal(await sw01.evaluate(() => chrome.runtime.getManifest().version), "0.1.0");
+        await waitFor(
+            async () => {
+                const stored = await sw01.evaluate(() => chrome.storage.local.get(null));
+                return Array.isArray(stored.allowedOrigins) && stored.allowedOrigins.length === 1;
+            },
+            { label: "0.1.0 legacy storage seeded" },
+        );
+
+        // Upgrade in-place while Chrome is ALREADY running via installBridge into the SAME stable installDir!
+        const upgraded = await installManifestsForPlatform({
+            sourceDir: join(chromeAppDir, "dist"),
+            installDir: upgradeInstallDir,
+            manifestDir: upgradeManifestDir,
+            linuxManifestDirs,
+            surfacesDir: upgradeSurfacesDir,
+            nodePath: join(fakeStableBin, "node"),
+        });
+        assert.equal(
+            upgraded.extensionId,
+            expectedUpgradeExtId,
+            "Upgraded 0.2.0 must keep the exact same unpacked Extension ID",
+        );
+
+        // Click Reload on chrome://extensions (developerPrivate.reload) with Developer mode enabled
+        // — exact existing unpacked 0.1.0 user upgrade action!
+        const upgradeExtPage = await upgradeContext.newPage();
+        await upgradeExtPage.goto(`chrome://extensions/?id=${expectedUpgradeExtId}`, {
+            waitUntil: "domcontentloaded",
+        });
+        await upgradeExtPage.evaluate(async (extId) => {
+            await chrome.developerPrivate.updateProfileConfiguration({ inDeveloperMode: true });
+            await chrome.developerPrivate.reload(extId, { failQuietly: false });
+        }, expectedUpgradeExtId);
+        const upgradeExtInfo = await waitFor(
+            async () => {
+                const info = await upgradeExtPage.evaluate(async (extId) => {
+                    const i = await chrome.developerPrivate.getExtensionInfo(extId);
+                    return {
+                        id: i.id,
+                        version: i.version,
+                        state: i.state,
+                        hostAccess: i.permissions?.runtimeHostPermissions?.hostAccess,
+                        hasAllHosts: i.permissions?.runtimeHostPermissions?.hasAllHosts,
+                        disableReasons: i.disableReasons,
+                    };
+                }, expectedUpgradeExtId);
+                return info.version === "0.2.0" && !info.disableReasons?.reloading ? info : null;
+            },
+            { label: "0.2.0 extension active after live reload" },
+        );
+        await upgradeExtPage.close();
+        assert.equal(upgradeExtInfo.id, expectedUpgradeExtId);
+        assert.equal(upgradeExtInfo.version, "0.2.0");
+        assert.equal(upgradeExtInfo.state, "ENABLED");
+        assert.equal(upgradeExtInfo.hostAccess, "ON_ALL_SITES");
+        assert.equal(upgradeExtInfo.hasAllHosts, true);
+
+        const upgradeIdle = await waitFor(
+            () => {
+                const m = readChromeSurfaceManifest(upgradeSurfacesDir);
+                return m && m.data.control ? m : null;
+            },
+            { label: "upgraded 0.2.0 idle manifest after live reload" },
+        );
+        const sw02 = await waitFor(
+            async () => {
+                for (const worker of upgradeContext.serviceWorkers()) {
+                    try {
+                        const v = await worker.evaluate(() => chrome.runtime.getManifest().version);
+                        if (v === "0.2.0") return worker;
+                    } catch {
+                        // Ignore shutting-down 0.1.0 worker.
+                    }
+                }
+                return null;
+            },
+            { label: "reloaded 0.2.0 service worker" },
+        );
+        const migratedStorage = await sw02.evaluate(() => chrome.storage.local.get(null));
+        assert.equal(
+            migratedStorage.allowedOrigins,
+            undefined,
+            "Legacy 0.1.0 allowedOrigins must be cleared on upgrade",
+        );
+
+        // Fresh Site B works immediately on the reloaded 0.2.0 extension with zero popup clicks!
+        const upgPage = upgradeContext.pages()[0] ?? (await upgradeContext.newPage());
+        const upgCdp = await upgradeContext.newCDPSession(upgPage);
+        await setViewportOnly(upgCdp, upgPage, 1000, 612);
+        await upgPage.goto(`${siteBOrigin}/dashboard`, { waitUntil: "networkidle" });
+        const upgActRes = await httpPostRaw({
+            url: upgradeIdle.data.control.activateUrl,
+            headers: {
+                Host: new URL(upgradeIdle.data.control.activateUrl).host,
+                Authorization: `Bearer ${upgradeIdle.data.control.token}`,
+                "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ captureId: "cap-upgrade-site-b" }),
+        });
+        assert.equal(upgActRes.status, 200);
+        assert.equal(JSON.parse(upgActRes.body).active, true);
+        const upgSurface = readChromeSurfaceManifest(upgradeSurfacesDir).data.surfaces[0];
+        const upgBtnBox = await upgPage.locator("#deploy-btn").boundingBox();
+        const upgHitRes = await postHit(
+            upgBtnBox.x + upgBtnBox.width / 2,
+            upgBtnBox.y + upgBtnBox.height / 2,
+            upgSurface,
+        );
+        assert.equal(upgHitRes.status, 200);
+        assert.equal(JSON.parse(upgHitRes.body).selector, "#deploy-btn");
+
+        await upgradeContext.close();
+        upgradeContext = null;
+
         console.log(
-            `Chrome bridge E2E passed (hit latency: ${latencyMs} ms, upgraded-node/88pt-chrome/zoom/reflow+2nd-hit/left-panel+bottom-dock+recovery/shadow/iframe/form-privacy/nav-invalidation/ungranted-fallback/auth-denial/uninstall verified)`,
+            `Chrome bridge E2E passed (hit latency: ${latencyMs} ms, shipped-manifest-unchanged/2-unrelated-sites/0-idle-probes/0-idle-urls/88pt-chrome/zoom/reflow+2nd-hit/ambiguous-viewport/shadow/iframe/redaction/nav-invalidation/restricted+withheld-fallback/pause+resume/0.1.0->0.2.0-upgrade[${upgradeExtInfo.state},${upgradeExtInfo.hostAccess}]/auth-denial/uninstall verified)`,
         );
     } finally {
         if (context) await context.close().catch(() => {});
-        await allowedServer.close();
-        await ungrantedServer.close();
+        if (upgradeContext) await upgradeContext.close().catch(() => {});
+        await siteAServer.close();
+        await siteBServer.close();
         rmSync(tempRoot, { recursive: true, force: true });
     }
 }

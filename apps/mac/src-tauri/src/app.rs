@@ -6,7 +6,9 @@ use crate::geometry::Rect;
 use crate::hotkey::{self, Slot};
 use crate::local_server::{self, LocalServer};
 use crate::operator::OperatorQueue;
-use crate::pending::{PendingStore, Submitter};
+use crate::pending::PendingStore;
+use crate::outbox::{self, Outbox};
+use crate::processor::Registry;
 use crate::projects::{ProjectsStore, Routes};
 use crate::queue::{Connection, QueueMonitor};
 use crate::settings::{home, Settings};
@@ -65,7 +67,7 @@ pub struct Core {
 pub struct Shared {
     pub core: Mutex<Core>,
     pub queue: Arc<QueueMonitor>,
-    pub submitter: Arc<Submitter>,
+    pub outbox: Outbox,
     pub operator: OperatorQueue,
     pub permission_waiters: Mutex<Vec<tokio::sync::oneshot::Sender<Permissions>>>,
 }
@@ -96,8 +98,7 @@ fn local_server(settings: &Settings) -> Option<LocalServer> {
 
 pub fn setup(app: &crate::runtime::AppHandle) {
     let settings = Settings::load(&Settings::file());
-    let on_change = app.clone();
-    let submitter = Arc::new(Submitter::new(PendingStore::standard(), move || emit_state(&on_change)));
+    let outbox = Outbox::open(PendingStore::standard(), Registry::builtin(), &settings.destination());
     let changed = app.clone();
     let reachable = app.clone();
     let queue = QueueMonitor::new(move || queue_changed(&changed), move || {
@@ -121,7 +122,7 @@ pub fn setup(app: &crate::runtime::AppHandle) {
             server_watch: None,
         }),
         queue,
-        submitter,
+        outbox,
         operator: OperatorQueue::default(),
         permission_waiters: Mutex::default(),
     });
@@ -134,8 +135,8 @@ pub fn setup(app: &crate::runtime::AppHandle) {
     refresh_server_status(app, settings_auto_start(app));
     register_hotkey(app);
     shared(app).queue.start(client(app));
-    let retry = app.clone();
-    crate::runtime::spawn(async move { retry_pending(&retry).await });
+    let scheduler = app.clone();
+    crate::runtime::spawn(async move { run_scheduler(scheduler).await });
     let pruned = crate::surfaces::prune_stale(&crate::surfaces::directory(&home()));
     if pruned > 0 {
         crate::log(&format!("Pruned {pruned} stale surface manifest(s)"));
@@ -172,10 +173,16 @@ pub fn app_state(app: &crate::runtime::AppHandle) -> Value {
     let state = shared(app);
     let connection = state.queue.connection();
     let summary = state.queue.summary();
-    let counts = state.submitter.counts();
+
     let core = state.core.lock().unwrap();
-    let (tone, title) = health(&connection, counts.pending, counts.failed, core.permissions.all(),
+    let delivery = state.outbox.view(&core.settings.destination());
+    let pending = delivery["pending"].as_u64().unwrap_or_default() as usize;
+    let failed = delivery["failed"].as_u64().unwrap_or_default() as usize;
+    let (tone, title) = health(&connection, pending, failed, core.permissions.all(),
         core.hotkey_error.is_some(), core.helper_error.is_some());
+    let (tone, title) = if let Some(error) = delivery["error"].as_str() {
+        ("error", error.to_owned())
+    } else { (tone, title) };
     let local = local_server(&core.settings).map(|server| json!({
         "busy": core.server.busy, "running": core.server.running, "error": core.server.error,
         "hasLog": server.log().exists(),
@@ -198,8 +205,9 @@ pub fn app_state(app: &crate::runtime::AppHandle) -> Value {
         "hotkeyError": core.hotkey_error,
         "permissions": core.permissions,
         "queue": queue,
-        "pending": {"count": counts.pending, "lastError": counts.last_retry_error},
-        "failedCount": counts.failed,
+        "pending": {"count": pending, "lastError": delivery["lastError"]},
+        "failedCount": failed,
+        "delivery": delivery,
         "projects": projects.iter().map(|p| json!({"id": p.id, "name": p.name, "root": p.root})).collect::<Vec<_>>(),
         "projectsError": core.projects.error,
         "helperError": core.helper_error,
@@ -233,8 +241,31 @@ fn queue_changed(app: &crate::runtime::AppHandle) {
 }
 
 pub async fn retry_pending(app: &crate::runtime::AppHandle) {
-    let submitter = shared(app).submitter.clone();
-    submitter.retry_pending(client(app)).await;
+    if let Err(error) = shared(app).outbox.retry_local(&settings(app).destination()) {
+        alert(app, "Could not retry", &error);
+    }
+}
+
+// Absolute wall-clock deadlines survive sleep. Recheck within one second of
+// waking, and immediately on startup, new captures and control changes.
+async fn run_scheduler(app: crate::runtime::AppHandle) {
+    let state = shared(&app);
+    loop {
+        let destination = settings(&app).destination();
+        match state.outbox.step(&destination, outbox::now()).await {
+            Ok(true) => { emit_state(&app); continue; }
+            Ok(false) => {}
+            Err(error) => {
+                alert(&app, "Could not update the outbox", &error);
+                state.outbox.wake.notified().await;
+                continue;
+            }
+        }
+        tokio::select! {
+            _ = state.outbox.wake.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+    }
 }
 
 // MARK: - System helpers
@@ -570,40 +601,36 @@ fn comment_closed(app: &crate::runtime::AppHandle) {
     emit_state(app);
 }
 
-/// Closes the panel at once and posts in the background. The menu shows the result.
-pub fn submit_comment(app: &crate::runtime::AppHandle, text: &str) -> Result<(), String> {
-    let text = text.trim().to_string();
-    if text.is_empty() {
-        return Err("Write a comment first.".into());
-    }
-    let Some(mut record) = with(app, |core| {
-        let mut comment = core.comment.take()?;
-        // Pick up edits made to routes.json by hand.
-        core.projects.reload();
-        comment.record["comment"] = json!(text);
-        if comment.record["native"].is_object() {
-            comment.record["native"]["project"] = json!(core.projects.project_name(&comment.record));
-        }
-        core.last_target = Some(without_screenshot(&comment.record));
-        Some(comment.record)
-    }) else {
-        return Ok(()); // Already posted.
-    };
-    comment_closed(app);
-    let id = record["id"].as_str().unwrap_or_default().to_string();
-    if id.is_empty() {
-        record["id"] = json!(uuid::Uuid::new_v4().to_string());
-    }
-    let id = record["id"].as_str().unwrap_or_default().to_string();
-    let body = serde_json::to_vec(&record).map_err(|e| format!("Could not encode the record: {e}"))?;
-    let app = app.clone();
-    crate::runtime::spawn(async move {
-        let submitter = shared(&app).submitter.clone();
-        let result = submitter.submit(&id, body, client(&app)).await;
-        crate::log(&format!("Annotation {id}: {}", result.message()));
-        emit_state(&app);
-    });
+/// Keep the draft and the editor until the durable commit succeeds.
+pub fn submit_comment(app: &crate::runtime::AppHandle, text: &str, exclude: bool) -> Result<(), String> {
+    let state = shared(app);
+    let submitted = with(app, |core| {
+        save_comment(&mut core.comment, &mut core.projects, &core.settings, &state.outbox, text, exclude)
+            .map(|saved| {
+                if let Some(record) = saved { core.last_target = Some(record); true } else { false }
+            })
+    })?;
+    if submitted { comment_closed(app); }
     Ok(())
+}
+
+fn save_comment(comment: &mut Option<Comment>, projects: &mut ProjectsStore, settings: &Settings,
+    outbox: &Outbox, text: &str, exclude: bool) -> Result<Option<Value>, String> {
+    let text = text.trim();
+    if text.is_empty() { return Err("Write a comment first.".into()); }
+    let Some(draft) = comment.as_mut() else { return Ok(None) };
+    projects.reload();
+    let record = &mut draft.record;
+    if record.id().is_empty() { record["id"] = json!(uuid::Uuid::new_v4().to_string()); }
+    record["comment"] = json!(text);
+    if record["native"].is_object() {
+        record["native"]["project"] = json!(projects.project_name(record));
+    }
+    let project = projects.routes.project_for_record(record).map(|p| p.id.as_str()).unwrap_or("inbox");
+    outbox.save(&settings.destination(), project, record, exclude, outbox::now())?;
+    let target = without_screenshot(record);
+    *comment = None;
+    Ok(Some(target))
 }
 
 pub fn cancel_comment(app: &crate::runtime::AppHandle) {
@@ -629,14 +656,14 @@ fn move_comment(app: &crate::runtime::AppHandle, x: f64, y: f64) {
 }
 
 /// The view finished dictation. `keep`: it failed, so the panel stays open and says why.
-pub fn comment_finish_done(app: &crate::runtime::AppHandle, submit: bool, text: &str, keep: bool) {
-    let Some((_, x, y)) = with(app, |core| core.moving.take()) else { return };
+pub fn comment_finish_done(app: &crate::runtime::AppHandle, submit: bool, text: &str, keep: bool, exclude: bool) -> Result<(), String> {
+    let Some((_, x, y)) = with(app, |core| core.moving.take()) else { return Ok(()) };
     if keep {
-        return;
+        return Ok(());
     }
     if with(app, |core| core.comment.is_some()) {
         if submit && !text.trim().is_empty() {
-            let _ = submit_comment(app, text);
+            submit_comment(app, text, exclude)?;
         } else {
             cancel_comment(app);
         }
@@ -645,6 +672,7 @@ pub fn comment_finish_done(app: &crate::runtime::AppHandle, submit: bool, text: 
     if with(app, |core| core.annotating) {
         let _ = helper::send(app, &json!({"action": "selectAt", "x": x, "y": y}));
     }
+    Ok(())
 }
 
 // MARK: - Menu
@@ -660,7 +688,7 @@ pub async fn clear_open(app: &crate::runtime::AppHandle) -> usize {
     let (Some(summary), Some(client)) = (shared(app).queue.summary(), client(app)) else { return 0 };
     let mut failed = 0;
     for item in &summary.open {
-        if !client.delete(item.id()).await {
+        if shared(app).outbox.check_delete(client.base.as_str(), item.id()).is_err() || !client.delete(item.id()).await {
             failed += 1;
         }
     }
@@ -686,12 +714,18 @@ fn queue_changed_detail_only(app: &crate::runtime::AppHandle) {
 }
 
 pub fn save_settings(app: &crate::runtime::AppHandle, new: Settings) -> Result<Settings, String> {
-    let (old, merged) = with(app, |core| {
+    let state = shared(app);
+    let (old, merged) = with(app, |core| -> Result<_, String> {
+        if new.server_url != core.settings.server_url && new.server().is_none() {
+            return Err("Use a local annotation server on this Mac.".into());
+        }
         let merged = core.settings.merged(new);
-        (core.settings.clone(), merged)
-    });
-    merged.save(&Settings::file())?;
-    with(app, |core| core.settings = merged.clone());
+        state.outbox.validate(&merged.processor)?;
+        merged.save(&Settings::file())?;
+        let old = std::mem::replace(&mut core.settings, merged.clone());
+        Ok((old, merged))
+    })?;
+    state.outbox.wake.notify_one();
     if old.server_url != merged.server_url {
         with(app, |core| core.server.running = false);
         refresh_server_status(app, false);
@@ -709,6 +743,27 @@ pub fn relaunch(app: &crate::runtime::AppHandle) { let _ = app.emit("relaunch", 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_only_closes_after_a_recoverable_write() {
+        let root = crate::testutil::temp_dir("editor");
+        let store = PendingStore { root: root.clone() };
+        let mut projects = ProjectsStore::new(root.join("routes.json"));
+        let settings = Settings::default();
+        let destination = settings.destination();
+        let outbox = Outbox::open(store.clone(), Registry::builtin(), &destination);
+        let mut draft = Some(Comment { record: json!({"native":{}, "id":"a"}) });
+        std::fs::create_dir_all(root.join("outbox/journal.json")).unwrap();
+        assert!(save_comment(&mut draft, &mut projects, &settings, &outbox, "Draft", false).is_err());
+        assert_eq!(draft.as_ref().unwrap().record["comment"], "Draft");
+        assert_eq!(outbox.view(&destination)["pending"], 0);
+        std::fs::remove_dir(root.join("outbox/journal.json")).unwrap();
+        save_comment(&mut draft, &mut projects, &settings, &outbox, "Retry", false).unwrap();
+        assert!(draft.is_none());
+        let reopened = Outbox::open(store, Registry::builtin(), &destination);
+        assert_eq!(reopened.view(&destination)["pending"], 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn health_order() {

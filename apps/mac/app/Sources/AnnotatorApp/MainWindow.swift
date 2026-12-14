@@ -64,12 +64,18 @@ struct AnnotationList: View {
                         KitGroup { KitNotice(model.state["health"]["title"].string.isEmpty ? "Connecting…" : model.state["health"]["title"].string,
                                   tone: model.state["health"]["tone"].string == "error" ? .error : .warning) }
                     }
+                    ForEach(model.batches, id: \.self) { batch in
+                        BatchControls(model: model, batch: batch)
+                    }
                     if model.filtered.isEmpty {
                         VStack(spacing: 6) { Text(model.search.isEmpty ? "No annotations here" : "No matches").font(.kitLabel); Text(model.search.isEmpty ? "Use \(model.state["hotkey"]["display"].string) to annotate your screen." : "Try another word.").font(.kitDetail).foregroundStyle(.secondary) }
                             .frame(maxWidth: .infinity).padding(.vertical, 70)
                     }
                     ForEach(model.filtered, id: \.self) { item in
-                        EntryListRow(title: item["comment"].string, subtitle: item["native"]["app"]["name"].string.isEmpty ? item["pathname"].string : item["native"]["app"]["name"].string, selected: model.selected == item["id"].string || model.marked.contains(item["id"].string)) {
+                        let pin = model.state["delivery"]["pins"][item["id"].string]
+                        let app = item["native"]["app"]["name"].string
+                        let subtitle = pin == .null ? (app.isEmpty ? item["pathname"].string : app) : AnnotationCollection.deliveryTitle(pin)
+                        EntryListRow(title: item["comment"].string, subtitle: subtitle, selected: model.selected == item["id"].string || model.marked.contains(item["id"].string)) {
                             pick(item["id"].string)
                         } icon: {
                             Text("\(item["number"].int)").font(.kitDetail.weight(.semibold)).monospacedDigit()

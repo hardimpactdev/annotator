@@ -1,3 +1,4 @@
+import SwiftUI
 import AppKit
 import Testing
 import AnnotatorCore
@@ -90,5 +91,63 @@ import AnnotatorCore
         let day = DateFormatter(); day.locale = Locale(identifier: "en_US_POSIX"); day.timeZone = calendar.timeZone; day.dateFormat = "yyyy-MM-dd"
         #expect(MenuAnnotationRow.timestamp(older.timeIntervalSince1970 * 1000, now: now, calendar: calendar) == fresh.string(from: older) + " - " + day.string(from: older))
         #expect(MenuAnnotationRow.timestamp(0, now: now, calendar: calendar) == "")
+    }
+}
+
+@MainActor @Test func batchControlsAndScreenshotChoiceAreScopedToTheEditor() async {
+    let model = AppModel()
+    model.demo = true
+    let row: JSON = .object(["projectId": .string("shop")])
+    model.state["delivery"] = .object(["projects": .array([row])])
+    #expect(model.batches.isEmpty)
+    model.state["delivery"]["external"] = .bool(true)
+    #expect(model.batches == [row])
+    model.page = "project:another"
+    #expect(model.batches.isEmpty)
+    var calls: [String] = []
+    model.demoRequest = { command, args in
+        calls.append(command)
+        #expect(args["excludeScreenshot"] == .bool(true))
+        throw BridgeError("Disk full")
+    }
+    model.comment = "Keep this draft"
+    model.excludeScreenshot = true
+    await model.submit()
+    #expect(calls == ["submit_comment"])
+    #expect(model.commentError == "Disk full")
+    #expect(model.comment == "Keep this draft")
+    model.event("comment-opened", .null)
+    #expect(!model.excludeScreenshot)
+}
+
+@MainActor @Test func batchCommandsCarryTheSelectedDestination() async {
+    let model = AppModel()
+    model.demo = true
+    let destination: JSON = .object(["processorId": .string("mock"), "destinationKey": .string("one")])
+    model.state["delivery"] = .object(["destination": destination])
+    var actions = Set<String>()
+    model.demoRequest = { command, arguments in
+        #expect(command == "batch_control")
+        #expect(arguments["destination"] == destination)
+        #expect(arguments["projectId"] == .string("project"))
+        actions.insert(arguments["action"]?.string ?? "")
+        return .null
+    }
+    model.batchControl("sendNow", projectID: .string("project"))
+    model.batchControl("pause", projectID: .string("project"), paused: true)
+    for _ in 0..<20 where actions.count < 2 { await Task.yield() }
+    #expect(actions == ["pause", "sendNow"])
+}
+
+@MainActor @Test func deliveryControlsFitTheLibraryColumnInBothStates() {
+    let model = AppModel()
+    model.demo = true
+    for paused in [true, false] {
+        let batch: JSON = .object(["projectId": .string("project"), "name": .string("Store"),
+            "paused": .bool(paused), "pending": .number(2), "ready": .number(2),
+            "deadline": .number((Date().timeIntervalSince1970 + 300) * 1000)])
+        let view = NSHostingView(rootView: BatchControls(model: model, batch: batch))
+        #expect(view.fittingSize.width <= 268)
+        #expect(view.fittingSize.height > 44)
     }
 }

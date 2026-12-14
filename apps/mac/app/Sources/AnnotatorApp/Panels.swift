@@ -23,6 +23,7 @@ import AnnotatorCore
     func hideComment() { commentGeneration += 1; commentPanel?.orderOut(nil) }
     func showComment(_ frame: JSON) {
         let panel = commentPanel ?? makeComment()
+        panel.setContentSize(NSSize(width: 420, height: model.externalProcessor ? 280 : 240))
         commentGeneration += 1; let generation = commentGeneration
         func rect(_ value: NSRect) -> JSON { .object(["x": .number(value.minX), "y": .number(value.minY), "width": .number(value.width), "height": .number(value.height)]) }
         let screens = NSScreen.screens.map { JSON.object(["frame": rect($0.frame), "visible": rect($0.visibleFrame)]) }
@@ -92,6 +93,13 @@ struct CommentView: View {
                 .padding(8).background(Color.kitSurface, in: RoundedRectangle(cornerRadius: Kit.Radius.row))
                 .overlay(RoundedRectangle(cornerRadius: Kit.Radius.row).strokeBorder(Color.kitSeparator, lineWidth: 0.5))
                 .accessibilityLabel("Comment")
+            if model.externalProcessor {
+                HStack {
+                    Text("Exclude screenshot").font(.kitLabel)
+                    Spacer()
+                    KitSwitch("Exclude screenshot", isOn: $model.excludeScreenshot).disabled(model.commentBusy)
+                }
+            }
             if let error = model.voice.error ?? model.commentError { KitGroup { KitNotice(error, tone: .error) } }
             HStack(spacing: 10) {
                 if model.target["dictation"] != .null {

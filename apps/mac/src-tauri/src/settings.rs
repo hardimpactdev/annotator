@@ -85,6 +85,7 @@ pub fn key_name(code: u32) -> String {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
+    pub processor: crate::processor::Selection,
     pub server_auto_start: bool,
     #[serde(rename = "serverURL")]
     pub server_url: String,
@@ -98,6 +99,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            processor: Default::default(),
             server_auto_start: true,
             server_url: DEFAULT_SERVER_URL.into(),
             operator_enabled: true,
@@ -121,7 +123,7 @@ impl Settings {
     }
 
     pub fn server(&self) -> Option<url::Url> {
-        service_url::parse(&self.server_url)
+        service_url::loopback(&self.server_url)
     }
 
     /// Operator carries the Local API token, so its URL must be on this machine.
@@ -146,7 +148,7 @@ impl Settings {
     }
 
     pub fn save(&self, file: &Path) -> Result<(), String> {
-        write_atomic(file, &serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?)
+        crate::pending::durable_write(file, &serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?)
     }
 
     /// Applies an edit like SettingsView.apply: invalid URLs and an invalid shortcut keep the old value.
@@ -228,7 +230,7 @@ mod tests {
         for key in ["serverAutoStart", "serverURL", "operatorEnabled", "operatorAutoStart", "hotkey"] {
             assert!(json.get(key).is_some(), "{key}");
         }
-        assert_eq!(json.as_object().unwrap().len(), 5);
+        assert_eq!(json.as_object().unwrap().len(), 6);
         assert_eq!(json["hotkey"], serde_json::json!({"keyCode": 0, "modifiers": 2304}));
     }
 

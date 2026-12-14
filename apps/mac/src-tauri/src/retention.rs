@@ -1,4 +1,5 @@
-//! Server-wide retention, independent of the selected project or library filter.
+//! Only queue records expire. Processor receipts belong to the separate outbox
+//! journal and are never removed or unreserved by this pass.
 use crate::annotations::{AnnotationClient, Item, QueueError};
 use serde_json::Value;
 

@@ -16,3 +16,17 @@ public enum AnnotationCollection {
         switch value { case "todo": "To do"; case "in_progress": "In progress"; case "done": "Done"; default: value.replacingOccurrences(of: "_", with: " ").capitalized }
     }
 }
+
+extension AnnotationCollection {
+    /// Delivery is keyed by capture id outside the queue. It never replaces local status.
+    public static func deliveryTitle(_ pin: JSON) -> String {
+        switch pin["remote"]["state"].string {
+        case "handedOff": "Handed off"
+        case "inProgress": "In progress"
+        case "needsInput": "Needs input"
+        case "done": "Done"
+        case "needsAttention": "Needs attention"
+        default: statusTitle(pin["phase"].string)
+        }
+    }
+}

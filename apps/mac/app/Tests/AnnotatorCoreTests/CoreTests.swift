@@ -340,3 +340,17 @@ import Testing
     #expect(AnnotationCollection.items(items, page: "open", projects: [], search: "").map { $0["status"].string } == ["in_progress", "todo"])
     #expect(AnnotationCollection.statusTitle("cancelled") == "Cancelled")
 }
+
+@Test func remoteDeliveryNeverChangesLocalClassification() {
+    for (state, title) in ["handedOff": "Handed off", "inProgress": "In progress", "needsInput": "Needs input",
+                            "done": "Done", "needsAttention": "Needs attention"] {
+        let pin: JSON = .object(["remote": .object(["state": .string(state)])])
+        #expect(AnnotationCollection.deliveryTitle(pin) == title)
+        for status in ["todo", "in_progress", "done", "cancelled"] {
+            let item: JSON = .object(["status": .string(status), "delivery": pin])
+            let open = status == "todo" || status == "in_progress"
+            #expect(AnnotationCollection.isOpen(item) == open)
+            #expect(AnnotationCollection.items([item], page: open ? "open" : "done", projects: [], search: "") == [item])
+        }
+    }
+}

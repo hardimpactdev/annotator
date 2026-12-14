@@ -137,6 +137,10 @@ private struct ProjectDetail: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                if model.externalProcessor {
+                    ProjectDelivery(model: model, projectID: project["id"])
+                        .id(project["id"])
+                }
                 KitGroup("Annotations") {
                     KitFieldRow("Open", value: "\(annotations.filter(AnnotationCollection.isOpen).count)", copyable: false)
                     KitFieldRow("Finished", value: "\(annotations.filter { !AnnotationCollection.isOpen($0) }.count)", copyable: false)

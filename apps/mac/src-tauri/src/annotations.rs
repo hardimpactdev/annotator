@@ -15,6 +15,8 @@ pub enum PostResult {
     Deleted,
     /// 413: over the server's size limit. Do not resend.
     TooLarge,
+    /// The server asked us to wait before trying again.
+    RateLimited(Option<u64>),
     /// Another 4xx. Do not resend.
     Rejected(u16, String),
     /// 5xx. Try again later.
@@ -30,7 +32,7 @@ impl PostResult {
 
     /// Whether a later retry can succeed.
     pub fn is_retryable(&self) -> bool {
-        matches!(self, PostResult::ServerError(..) | PostResult::Unreachable(_))
+        matches!(self, PostResult::ServerError(..) | PostResult::Unreachable(_) | PostResult::RateLimited(_) | PostResult::Rejected(408, _))
     }
 
     pub fn message(&self) -> String {
@@ -40,6 +42,7 @@ impl PostResult {
             PostResult::Existing(n) => format!("Already on the server{}.", number(n)),
             PostResult::Deleted => "The server says this annotation was deleted. It was not sent again.".into(),
             PostResult::TooLarge => "The server rejected the annotation: it is over 10 MiB.".into(),
+            PostResult::RateLimited(_) => "The queue is busy. Annotator will retry.".into(),
             PostResult::Rejected(status, message) => format!("The server rejected the annotation ({status}): {message}"),
             PostResult::ServerError(status, message) => format!("Server error ({status}): {message}. Saved locally; it will retry."),
             PostResult::Unreachable(message) => format!("Server unreachable: {message}. Saved locally; it will retry."),
@@ -154,6 +157,14 @@ pub fn error_message(body: &[u8]) -> Option<String> {
     serde_json::from_slice::<Value>(body).ok()?.get("error")?.as_str().map(String::from)
 }
 
+pub fn retry_after(response: &reqwest::Response) -> Option<u64> {
+    let value = response.headers().get("retry-after")?.to_str().ok()?;
+    value.parse().ok().or_else(|| {
+        let until = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+        Some((until.timestamp() - chrono::Utc::now().timestamp()).max(0) as u64)
+    })
+}
+
 /// Talks to an `@nckrtl/annotator` server at `base`, such as `http://127.0.0.1:29703/annotations`.
 #[derive(Clone)]
 pub struct AnnotationClient {
@@ -186,6 +197,9 @@ impl AnnotationClient {
             Err(error) => return PostResult::Unreachable(describe(&error)),
         };
         let status = response.status().as_u16();
+        if status == 429 {
+            return PostResult::RateLimited(retry_after(&response));
+        }
         let data = response.bytes().await.unwrap_or_default();
         let message = error_message(&data).unwrap_or_else(|| status_text(status));
         let number = || serde_json::from_slice::<Value>(&data).ok().and_then(|v| v["data"]["number"].as_i64());

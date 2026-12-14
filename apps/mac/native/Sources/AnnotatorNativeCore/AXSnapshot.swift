@@ -160,8 +160,10 @@ public struct Target: Sendable, Equatable {
     public var path: [AXElementInfo]
     /// `AXURL` of the enclosing web area, or the URL reported by an offscreen surface.
     public var webUrl: String?
-    /// The enclosing web area on screen, in global top-left points: the page's viewport.
+    /// The innermost viewport, used for element hit testing.
     public var webArea: CGRect?
+    /// A drag can span sibling frames within the outer page.
+    public var outerWebArea: CGRect?
     /// The DOM element, from Chrome DevTools or an offscreen surface hit-test endpoint.
     public var dom: DOMInfo?
     /// The offscreen webview surface that answered the hit test, when any.
@@ -170,7 +172,7 @@ public struct Target: Sendable, Equatable {
     public init(
         mode: AnnotationMode, app: AppInfo, window: WindowInfo, frame: CGRect,
         element: AXElementInfo? = nil, path: [AXElementInfo] = [], webUrl: String? = nil,
-        webArea: CGRect? = nil, dom: DOMInfo? = nil, surface: SurfaceInfo? = nil
+        webArea: CGRect? = nil, outerWebArea: CGRect? = nil, dom: DOMInfo? = nil, surface: SurfaceInfo? = nil
     ) {
         self.mode = mode
         self.app = app
@@ -180,6 +182,7 @@ public struct Target: Sendable, Equatable {
         self.path = path
         self.webUrl = webUrl
         self.webArea = webArea
+        self.outerWebArea = outerWebArea
         self.dom = dom
         self.surface = surface
     }
@@ -187,7 +190,7 @@ public struct Target: Sendable, Equatable {
     /// Keep the drag, its owner and the viewport, without attaching the element under the midpoint.
     public func region(_ rect: CGRect) -> Target {
         Target(mode: .region, app: app, window: window, frame: rect,
-            webUrl: URLSanitizer.sanitize(webUrl), webArea: webArea, surface: surface)
+            webUrl: URLSanitizer.sanitize(webUrl), webArea: outerWebArea ?? webArea, surface: surface)
     }
 
     public var pathLabels: [String] { path.map(\.label) }

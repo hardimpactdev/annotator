@@ -19,7 +19,9 @@ final class CapturePrivacyTests: XCTestCase {
             "session_id", "sid", "code", "sig", "signature", "api_key", "apikey", "access_token",
             "refresh_token", "id_token", "bridge_token", "bridgetoken", "conn_token", "conntoken",
             "jwt", "nonce", "state", "custom_token", "custom_secret", "custom_key", "custom_password",
-            "customToken", "customSecret",
+            "customToken", "customSecret", "X-Amz-Signature", "X-Amz-Credential", "X-Amz-Security-Token",
+            "X-Goog-Signature", "X-Goog-Credential", "api-key", "x-api-key", "accessKey", "privateKey",
+            "clientSecret", "authorization", "credential", "credentials", "X%2DAmz%2DCredential",
         ]
         for name in names {
             let url = "https://example.test/?\(name.uppercased())=synthetic&page=2&\(name)=duplicate"
@@ -28,6 +30,45 @@ final class CapturePrivacyTests: XCTestCase {
         XCTAssertEqual(URLSanitizer.sanitize("https://example.test/?%74oken=synthetic#private"), "https://example.test/")
         XCTAssertEqual(URLSanitizer.sanitize("https://example.test/?monkey=x&tab=a%26b&tab=c+d&flag"),
             "https://example.test/?monkey=x&tab=a%26b&tab=c+d&flag")
+    }
+
+    func testLongQueryKeepsRoutingPathInBothURLFields() {
+        let route = "https://example.test:8443/dashboards/team%2Fmetrics"
+        let url = route + "?token=synthetic&filter=" + String(repeating: "x", count: 1100)
+        let record = annotation(Target(mode: .element, app: app, window: window, frame: window.frame, webUrl: url))
+        XCTAssertEqual(record.url, route)
+        XCTAssertEqual(record.native.webUrl, route)
+    }
+
+    func testLongPathPreservesEncodedSeparatorsAndWholeUTF8Characters() throws {
+        let base = "https://example.test/a%2Fb/"
+        for remaining in 0..<9 {
+            let route = base + String(repeating: "p", count: 1000 - base.count - remaining)
+            let url = route + "%E2%82%AC/more?page=2"
+            let sanitized = try XCTUnwrap(URLSanitizer.sanitize(url))
+            XCTAssertEqual(sanitized, route)
+            XCTAssertEqual(URLSanitizer.sanitize(sanitized), sanitized)
+        }
+    }
+
+    func testRegionCanSpanAnIframeButStaysInsidePageAndSurface() {
+        let page = CGRect(x: -880, y: 120, width: 500, height: 400)
+        let iframe = CGRect(x: -700, y: 240, width: 100, height: 80)
+        var hit = Target(mode: .element, app: app, window: window, frame: iframe,
+            path: [AXElementInfo(role: "AXWebArea"), AXElementInfo(role: "AXWebArea")],
+            webArea: iframe, outerWebArea: page)
+        let drag = iframe.insetBy(dx: -50, dy: -50)
+        XCTAssertEqual(hit.captureBounds, iframe)
+        let region = hit.region(drag)
+        XCTAssertEqual(region.captureBounds, page)
+        XCTAssertEqual(region.captureRect(on: display), drag.offsetBy(dx: -display.minX, dy: 0))
+        XCTAssertEqual(annotation(region).native.crossesWindowBoundary, false)
+        XCTAssertEqual(annotation(hit.region(page.insetBy(dx: -1, dy: 0))).native.crossesWindowBoundary, true)
+
+        let panel = iframe.insetBy(dx: -20, dy: -20)
+        hit.surface = SurfaceInfo(id: "panel", frame: panel)
+        XCTAssertEqual(hit.region(drag).captureBounds, panel)
+        XCTAssertEqual(annotation(hit.region(drag)).native.crossesWindowBoundary, true)
     }
 
     func testAXURLAndRegionDoNotLeakSecrets() throws {

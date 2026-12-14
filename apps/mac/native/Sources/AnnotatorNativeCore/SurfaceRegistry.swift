@@ -547,14 +547,15 @@ public actor SurfaceClient {
             return nil
         }
 
-        guard let hit = await requestHit(surface: surface, point: point) else {
+        guard let hit = await requestHit(surface: surface, point: point),
+            let info = surface.verifiedInfo(for: hit)
+        else {
             recentFailures[key] = FailureRecord(failedAt: Date(), stamp: stamp)
             return nil
         }
         recentFailures[key] = nil
 
-        guard let info = surface.verifiedInfo(for: hit),
-            let (dom, frame) = hit.toDOMInfo(surfaceFrame: surface.frame, windowFrame: window.frame) else {
+        guard let (dom, frame) = hit.toDOMInfo(surfaceFrame: surface.frame, windowFrame: window.frame) else {
             return nil
         }
         var resolvedWindow = window

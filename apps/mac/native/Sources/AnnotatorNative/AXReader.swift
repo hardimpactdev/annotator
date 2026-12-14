@@ -185,17 +185,19 @@ final class AXReader: @unchecked Sendable {
         }
         let windowWebURL = webURL(of: root, requireScheme: true)
         var targets: [Target] = []
-        var queue: [(AXUIElement, [AXElementInfo], String?, CGRect?)] = [(root, [], nil, nil)]
+        var queue: [(AXUIElement, [AXElementInfo], String?, CGRect?, CGRect?)] = [(root, [], nil, nil, nil)]
         var index = 0
         while index < queue.count {
             guard index < 5_000, Date() < deadline else { return nil }
-            let (element, parents, inheritedWebURL, inheritedWebArea) = queue[index]
+            let (element, parents, inheritedWebURL, inheritedWebArea, inheritedOuterArea) = queue[index]
             index += 1
             let node = read(element)
             let path = parents + [node.info]
             var currentWebURL = inheritedWebURL
             var currentWebArea = inheritedWebArea
+            var outerArea = inheritedOuterArea
             if node.info.role == "AXWebArea" {
+                if outerArea == nil { outerArea = node.frame ?? windowInfo.frame }
                 if let areaFrame = node.frame { currentWebArea = areaFrame }
                 if let candidate = webURL(of: element) {
                     if candidate != "about:blank" || currentWebURL == nil {
@@ -209,9 +211,10 @@ final class AXReader: @unchecked Sendable {
             if let frame = node.frame?.intersection(windowInfo.frame), Geometry.isUsable(frame) {
                 targets.append(Target(
                     mode: .element, app: found.app, window: windowInfo, frame: frame,
-                    element: node.info, path: path, webUrl: currentWebURL, webArea: currentWebArea))
+                    element: node.info, path: path, webUrl: currentWebURL, webArea: currentWebArea,
+                    outerWebArea: outerArea))
             }
-            queue.append(contentsOf: node.children.map { ($0, path, currentWebURL, currentWebArea) })
+            queue.append(contentsOf: node.children.map { ($0, path, currentWebURL, currentWebArea, outerArea) })
         }
         return (windowInfo, targets)
     }
@@ -315,7 +318,7 @@ final class AXReader: @unchecked Sendable {
             found.window.title = title
         }
 
-        let (webUrl, webAreaFrame) = resolveWebArea(in: chain, path: path)
+        let (webUrl, webAreaFrame, outerArea) = resolveWebArea(in: chain, path: path)
 
         // Large scroll content can extend past the window; clip to what is visible.
         guard let frame = frame(of: hit)?.intersection(found.window.frame), Geometry.isUsable(frame) else {
@@ -323,21 +326,24 @@ final class AXReader: @unchecked Sendable {
         }
         return Target(
             mode: .element, app: found.app, window: found.window, frame: frame,
-            element: path.last, path: path, webUrl: webUrl, webArea: webAreaFrame)
+            element: path.last, path: path, webUrl: webUrl, webArea: webAreaFrame,
+            outerWebArea: outerArea ?? (webAreaFrame == nil ? nil : found.window.frame))
     }
 
     /// Reads the enclosing `AXWebArea` frame and page URL (`AXURL`, then `AXDocument`).
     /// Walks nested web areas innermost-first so iframes with `about:blank` inherit the outer page URL,
     /// and falls back to an `AXWindow` URL only when the hit is inside an `AXWebArea`.
-    private func resolveWebArea(in chain: [AXUIElement], path: [AXElementInfo]) -> (url: String?, frame: CGRect?) {
+    private func resolveWebArea(
+        in chain: [AXUIElement], path: [AXElementInfo]
+    ) -> (url: String?, frame: CGRect?, outerFrame: CGRect?) {
+        let areas = path.indices.filter { path[$0].role == "AXWebArea" }
+        guard let outer = areas.first else { return (nil, nil, nil) }
+        let outerFrame = frame(of: chain[outer])
         var webAreaFrame: CGRect?
         var webUrl: String?
-        var sawWebArea = false
-        for index in stride(from: chain.count - 1, through: 0, by: -1) {
-            guard path[index].role == "AXWebArea" else { continue }
-            sawWebArea = true
+        for index in areas.reversed() {
             let area = chain[index]
-            if webAreaFrame == nil { webAreaFrame = frame(of: area) }
+            if webAreaFrame == nil { webAreaFrame = index == outer ? outerFrame : frame(of: area) }
             if let candidate = webURL(of: area) {
                 if candidate != "about:blank" {
                     webUrl = candidate
@@ -346,12 +352,12 @@ final class AXReader: @unchecked Sendable {
                 if webUrl == nil { webUrl = candidate }
             }
         }
-        if sawWebArea, webUrl == nil || webUrl == "about:blank", let windowElement = chain.first,
+        if webUrl == nil || webUrl == "about:blank", let windowElement = chain.first,
             path.first?.role == kAXWindowRole, let windowURL = webURL(of: windowElement, requireScheme: true)
         {
             webUrl = windowURL
         }
-        return (webUrl, webAreaFrame)
+        return (webUrl, webAreaFrame, outerFrame)
     }
 
     /// Reads `AXURL` then `AXDocument` as either `CFURL` or `CFString`.

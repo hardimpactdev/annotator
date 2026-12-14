@@ -131,16 +131,16 @@ Return `200 OK` with a JSON object (max 64 KiB) when a DOM element is hit, or `2
 | `documentUrl` | Explicit document URL. Takes precedence over `url`. |
 | `surfaceKind`, `panelId`, `environmentId`, `threadId`, `isPreviewRoute` | Same types as in the manifest. The reply overrides the manifest for each field it supplies. |
 
-Annotator rejects a missing or mismatched advertised identity. It uses only frozen context for that surface, so a newer tab cannot supply the DOM or URL. A v1 publisher without identity fields cannot detect these changes.
+Annotator rejects a missing or mismatched advertised identity. It uses only frozen context for that surface, so a newer tab cannot supply the DOM or URL. After a mismatch, hover requests pause for one second or until the manifest changes. Clicks and Option-drags can still retry. A v1 publisher without identity fields cannot detect these changes.
 
 Only the ownership fields and `documentGeneration` join the existing `native.surface` fields. IDs are trimmed and must contain 1–200 ASCII letters, digits, dots, underscores, colons or hyphens. Invalid ownership values are omitted. Session IDs, manifest generations, endpoints and bearer tokens stay local.
 
-Annotator removes credentials, fragments and sensitive query parameters from surface and Accessibility URLs before setting both `url` and `native.webUrl`. For example, `http://127.0.0.1:8080/view?bridge_token=example&page=2#details` becomes `http://127.0.0.1:8080/view?page=2`. An unusable URL leaves `native.webUrl` null and uses the app URL for routing.
+Annotator removes credentials, fragments and sensitive query parameters from surface and Accessibility URLs before setting both `url` and `native.webUrl`. For example, `http://127.0.0.1:8080/view?bridge_token=example&page=2#details` becomes `http://127.0.0.1:8080/view?page=2`. If the sanitized URL exceeds 1,000 characters, Annotator drops the query first and shortens the path only if needed. An unusable URL leaves `native.webUrl` null and uses the app URL for routing.
 
 ## 4. Overlay, Record & Fallback
 
 - **Overlay:** highlights the exact DOM `frame` with label `<App> · <Surface> · <element> [· <Component>]`.
 - **Annotation record:** keeps both the DOM fields (`element`, `elementPath`, `url`, `component`, `react`, `components`, `appearance`, `native.dom`) and full parent desktop app context (`native.app`, `native.window`, `native.surface`, and any `native.ax` path).
 - **Fallback:** missing manifests, invalid manifests and v1 misses use Accessibility. For a surface with session or generation checks, a failed hit uses the frozen Accessibility data or the window clipped to the surface.
-- **Option-drag:** the midpoint selects the primary window and registered surface or Accessibility web area. The region keeps the URL and surface context without attaching a DOM element. The original drag stays in `boundingBox`. For regions, `native.crossesWindowBoundary` is true if any part extends outside that window or viewport, and false otherwise. Other modes omit it.
+- **Option-drag:** the midpoint selects the primary window and registered surface or Accessibility web area. A drag can span iframes within the outer page viewport. The region keeps the URL and surface context without attaching a DOM element. The original drag stays in `boundingBox`. For regions, `native.crossesWindowBoundary` is true if any part extends outside that window or viewport, and false otherwise. Other modes omit it.
 - **Screenshot:** the crop stays inside the display, window and any narrower surface or web area. Only element captures add up to 24 points of padding inside those bounds.

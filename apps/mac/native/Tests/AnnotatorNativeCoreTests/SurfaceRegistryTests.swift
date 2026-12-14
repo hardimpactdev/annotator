@@ -535,6 +535,33 @@ final class SurfacePrivacyTests: XCTestCase {
         XCTAssertNil(try XCTUnwrap(current.validated).verifiedInfo(for: missing))
     }
 
+    func testIdentityMismatchThrottlesHoverButAllowsExplicitSelection() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let server = try LocalHTTPServer { _ in
+            .json(200, #"""
+            {"tag":"div","frame":{"x":110,"y":110,"width":40,"height":40},
+             "sessionId":"current","generation":2}
+            """#)
+        }
+        defer { server.stop() }
+        let registry = SurfaceRegistry(directory: dir)
+        let client = SurfaceClient(registry: registry, timeout: 1, cooldown: 60)
+        var panel = descriptor("panel", size: 400, endpoint: server.urlString)
+        panel.sessionId = "current"
+        panel.generation = 1
+        try write([panel], to: registry)
+        for _ in 0..<3 {
+            let hover = await client.hitTest(at: point, app: app, window: window, allowCooldown: true)
+            XCTAssertNil(hover)
+        }
+        XCTAssertEqual(server.recordedRequests().count, 1)
+        let click = await client.hitTest(at: point, app: app, window: window)
+        XCTAssertNil(click)
+        XCTAssertEqual(server.recordedRequests().count, 2)
+    }
+
     func testRegionFromPanelHitUsesSanitizedDocumentAndOwnershipOnly() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

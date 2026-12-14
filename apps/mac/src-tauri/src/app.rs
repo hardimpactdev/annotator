@@ -97,8 +97,10 @@ fn local_server(settings: &Settings) -> Option<LocalServer> {
 // MARK: - Setup
 
 pub fn setup(app: &crate::runtime::AppHandle) {
-    let settings = Settings::load(&Settings::file());
-    let outbox = Outbox::open(PendingStore::standard(), Registry::builtin(), &settings.destination());
+    let mut settings = Settings::load(&Settings::file());
+    let registry = Registry::builtin();
+    settings.use_available_processor(&registry);
+    let outbox = Outbox::open(PendingStore::standard(), registry, &settings.destination());
     let changed = app.clone();
     let reachable = app.clone();
     let queue = QueueMonitor::new(move || queue_changed(&changed), move || {
@@ -717,7 +719,7 @@ pub fn save_settings(app: &crate::runtime::AppHandle, new: Settings) -> Result<S
     let state = shared(app);
     let (old, merged) = with(app, |core| -> Result<_, String> {
         if new.server_url != core.settings.server_url && new.server().is_none() {
-            return Err("Use a local annotation server on this Mac.".into());
+            return Err("Use an HTTPS annotation server or a local HTTP server on this Mac.".into());
         }
         let merged = core.settings.merged(new);
         state.outbox.validate(&merged.processor)?;

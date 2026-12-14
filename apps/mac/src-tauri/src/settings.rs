@@ -123,7 +123,17 @@ impl Settings {
     }
 
     pub fn server(&self) -> Option<url::Url> {
-        service_url::loopback(&self.server_url)
+        service_url::parse(&self.server_url)
+    }
+
+    /// Only resolve the selection for new captures. Never reinterpret the
+    /// processor recorded in a journal entry after a downgrade.
+    pub fn use_available_processor(&mut self, registry: &crate::processor::Registry) {
+        if !registry.contains(&self.processor.processor_id) {
+            crate::log(&format!("Unknown annotation processor {:?}. Using Local/MCP for new captures.",
+                self.processor.processor_id));
+            self.processor = Default::default();
+        }
     }
 
     /// Operator carries the Local API token, so its URL must be on this machine.

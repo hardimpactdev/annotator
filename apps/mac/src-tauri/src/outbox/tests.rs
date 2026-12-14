@@ -8,6 +8,7 @@ use std::time::Duration;
 #[derive(Default)]
 struct Mock {
     active: Mutex<bool>,
+    health_checks: Mutex<usize>,
     failures: Mutex<VecDeque<Failure>>,
     submissions: Mutex<Vec<(String, String, Vec<Capture>)>>,
     uploads: Mutex<Vec<String>>,
@@ -32,6 +33,7 @@ impl AnnotationProcessor for Mock {
         "mock"
     }
     fn health(&self, _: &Destination) -> Result<(), Failure> {
+        *self.health_checks.lock().unwrap() += 1;
         Ok(())
     }
     fn resolve_target<'a>(&'a self, _: &'a Destination, project: &'a str, record: &'a Value) -> Response<'a, Target> {
@@ -288,36 +290,76 @@ async fn retry_after_and_backoff_preserve_uploads_and_batch_identity() {
 }
 
 #[tokio::test]
-async fn settings_changes_never_redirect_saved_work_or_release_remote_ownership() {
+async fn switching_hubs_does_not_redirect_or_release_queued_captures() {
     let f = Fixture::new();
     let outbox = f.open();
+    f.pin(&outbox, "p", "queued", false, 0);
+    f.drain(&outbox, 1).await;
     let mut other = f.dest.clone();
     other.selection.destination_key = "two".into();
+    let server = serve(vec![Reply::new(201, "{}")]);
+    for dest in [other, Destination { queue_url: server.url("/annotations").to_string(), ..f.dest.clone() }] {
+        outbox.step(&dest, 1_000_000).await.unwrap();
+        assert_eq!(outbox.view(&dest)["projects"], json!([]));
+        assert_eq!(f.batch(&outbox, "queued").project.destination, f.dest);
+        assert!(f.batch(&outbox, "queued").phase == Phase::HeldBatching);
+    }
+    assert!(server.paths().is_empty());
+    assert!(f.mock.submissions.lock().unwrap().is_empty());
+    assert_eq!(claim(&f.dest, "queued").await, 409);
+    f.drain(&outbox, 1_000_002).await;
+    assert_eq!(f.mock.submissions.lock().unwrap().len(), 1);
+}
+
+async fn claim(dest: &Destination, id: &str) -> u16 {
+    crate::http::short()
+        .post(format!("{}/claim", dest.queue_url))
+        .json(&json!({"id":id,"claimHolder":"agent"}))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+#[tokio::test]
+async fn disable_returns_unaccepted_pins_to_mcp_but_never_accepted_work() {
+    let f = Fixture::new();
+    let outbox = f.open();
     let local = Destination { selection: Selection::default(), ..f.dest.clone() };
     f.pin(&outbox, "p", "sent", true, 0);
     f.drain(&outbox, 300_000).await;
-    f.pin(&outbox, "p", "queued", false, 310_000);
-    f.drain(&outbox, 310_000).await;
+
+    // A processor can explicitly reject intake for retry after reserving a batch.
+    f.pin(&outbox, "retry", "retry", true, 301_000);
+    f.mock.failures.lock().unwrap().push_back(Failure::Retry("Rate limited".into(), Some(120)));
+    f.drain(&outbox, 601_000).await;
+    assert_eq!(f.batch(&outbox, "retry").phase, Phase::Retryable);
+    for id in ["one", "two"] {
+        f.pin(&outbox, "p", id, false, 610_000);
+    }
+    f.drain(&outbox, 610_000).await;
+    assert_eq!(f.batch(&outbox, "one").pins.len(), 2);
+    f.pin(&outbox, "r", "resolving", true, 610_001);
+    outbox.step(&f.dest, 610_001).await.unwrap();
+    assert_eq!(f.batch(&outbox, "resolving").phase, Phase::Resolving);
+    f.pin(&outbox, "s", "saved", true, 610_002);
+    for id in ["sent", "one", "two", "retry", "resolving"] {
+        assert_eq!(claim(&local, id).await, 409);
+    }
+    outbox.step(&local, 610_003).await.unwrap();
     let outbox = f.open();
-    for dest in [&other, &local] {
-        assert!(!outbox.step(dest, 1_000_000).await.unwrap());
-        assert_eq!(outbox.view(dest)["projects"], json!([]));
+    for _ in 0..4 {
+        assert!(outbox.step(&local, 610_004).await.unwrap());
     }
-    assert_eq!(f.mock.submissions.lock().unwrap().len(), 1);
-    let client = crate::http::short();
-    let claim = |id: &str| {
-        client.post(format!("{}/claim", local.queue_url)).json(&json!({"id":id,"claimHolder":"agent"})).send()
-    };
-    for id in ["sent", "queued"] {
-        let reply = claim(id).await.unwrap();
-        assert_eq!(reply.status(), 409);
-        assert_eq!(reply.json::<Value>().await.unwrap()["code"], "annotation_reserved");
+    assert!(!outbox.step(&local, 1_000_000).await.unwrap());
+    for id in ["one", "two", "retry", "resolving", "saved"] {
+        assert_eq!(claim(&local, id).await, 200, "{id}");
+        assert!(!outbox.contains(id));
     }
-    outbox.save(&local, "p", &json!({"id":"new","comment":"local"}), false, 1_000_001).unwrap();
-    outbox.step(&local, 1_000_001).await.unwrap();
-    assert_eq!(claim("new").await.unwrap().status(), 200);
-    assert_eq!(f.batch(&outbox, "queued").phase, Phase::HeldBatching);
-    f.drain(&outbox, 1_000_002).await;
+    assert_eq!(claim(&local, "sent").await, 409);
+    assert_eq!(f.batch(&outbox, "sent").phase, Phase::Accepted);
+    f.drain(&outbox, 1_000_000).await;
     assert_eq!(f.mock.submissions.lock().unwrap().len(), 2);
 }
 
@@ -354,7 +396,7 @@ async fn receipt_and_status_survive_retention_without_resubmitting() {
 }
 
 #[tokio::test]
-async fn reservation_conflict_never_dispatches_and_standalone_is_loopback_only() {
+async fn reservation_conflict_never_dispatches() {
     let server = serve(vec![Reply::new(201, "{}"), Reply::new(409, "{}")]);
     let mut f = Fixture::new();
     f.dest.queue_url = server.url("/annotations").to_string();
@@ -364,34 +406,56 @@ async fn reservation_conflict_never_dispatches_and_standalone_is_loopback_only()
     assert_eq!(server.paths(), ["/annotations", "/annotations/reserve"]);
     assert_eq!(f.batch(&outbox, "one").phase, Phase::NeedsAttention);
     assert!(f.mock.submissions.lock().unwrap().is_empty());
-    assert_eq!(Settings::default().processor.processor_id, LOCAL);
-    let external = Settings { server_url: "https://example.test/annotations".into(), ..Settings::default() };
-    assert!(external.server().is_none());
-    assert!(Local.health(&external.destination()).is_err());
 }
 
 #[tokio::test]
-async fn local_legacy_import_retry_and_rejection_are_pinned_to_original_queue() {
-    let server = serve(vec![Reply::new(500, "{}"), Reply::new(201, "{}"), Reply::new(422, "{}")]);
-    let other = serve(vec![Reply::new(201, "{}")]);
+async fn standalone_accepts_https_or_loopback_http_and_only_contacts_the_queue() {
+    let f = Fixture::new();
+    let outbox = f.open();
+    let settings = Settings { server_url: "https://queue.example.test/annotations".into(), ..Settings::default() };
+    assert_eq!(settings.processor.processor_id, LOCAL);
+    let https = settings.destination();
+    assert_eq!(settings.server().unwrap(), https.client().unwrap().base);
+    Local.health(&https).unwrap();
+    let unsafe_url = Settings { server_url: "http://queue.example.test/annotations".into(), ..Settings::default() };
+    assert!(unsafe_url.server().is_none());
+    assert!(unsafe_url.destination().client().is_err());
+    let local = Settings { server_url: f.dest.queue_url.clone(), ..Settings::default() }.destination();
+    outbox.save(&local, "p", &json!({"id":"new","comment":"local"}), false, 0).unwrap();
+    outbox.step(&local, 0).await.unwrap();
+    assert_eq!(claim(&local, "new").await, 200);
+    assert!(f.mock.submissions.lock().unwrap().is_empty());
+    assert!(f.mock.uploads.lock().unwrap().is_empty());
+    assert_eq!(*f.mock.health_checks.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn local_queue_change_retargets_pending_and_retryable_captures_even_after_restart() {
+    let server = serve(vec![Reply::new(500, "{}")]);
+    let other = serve(vec![Reply::new(201, "{}"), Reply::new(201, "{}"), Reply::new(422, "{}")]);
     let local = Destination { queue_url: server.url("/annotations").to_string(), selection: Selection::default() };
     let store = PendingStore { root: temp_dir("legacy") };
     store.save("old", br#"{"id":"old","comment":"legacy"}"#).unwrap();
     let outbox = Outbox::open(store.clone(), Registry::builtin(), &local);
     assert_eq!(store.pending_count(), 0);
-    outbox.step(&local, 0).await.unwrap();
-    assert_eq!(outbox.view(&local)["pending"], 1);
+    let start = now();
+    outbox.step(&local, start).await.unwrap();
+    outbox.save(&local, "p", &json!({"id":"new","comment":"fixture"}), false, start + 1).unwrap();
     let switched = Destination { queue_url: other.url("/annotations").to_string(), ..local.clone() };
+    assert_eq!(outbox.view(&switched)["pending"], 2);
+    assert!(outbox.step(&switched, start + 2).await.unwrap());
     let outbox = Outbox::open(store.clone(), Registry::builtin(), &switched);
-    assert!(!outbox.step(&switched, 10_000).await.unwrap());
-    assert!(other.paths().is_empty());
-    outbox.retry_local(&local).unwrap();
-    outbox.step(&local, 1).await.unwrap();
-    assert_eq!(outbox.view(&local)["pending"], 0);
-    outbox.save(&local, "p", &json!({"id":"bad","comment":"fixture"}), false, 2).unwrap();
-    outbox.step(&local, 2).await.unwrap();
+    assert!(outbox.step(&switched, start + 3).await.unwrap());
+    assert_eq!(outbox.view(&switched)["pending"], 0);
+    assert_eq!(server.paths(), ["/annotations"]);
+    assert_eq!(other.paths(), ["/annotations"; 2]);
+    for (index, id) in ["old", "new"].iter().enumerate() {
+        let body: Value = serde_json::from_slice(&other.request(index).body).unwrap();
+        assert_eq!(body["id"], *id);
+    }
+    outbox.save(&switched, "p", &json!({"id":"bad","comment":"fixture"}), false, start + 4).unwrap();
+    outbox.step(&switched, start + 4).await.unwrap();
     assert_eq!(store.failed_count(), 1);
-    assert_eq!(server.paths(), ["/annotations"; 3]);
 }
 
 #[tokio::test]
@@ -434,4 +498,119 @@ fn broken_journal_is_never_replaced_by_a_new_capture() {
     assert!(outbox.save(&local, "p", &json!({"id":"x"}), false, 0).is_err());
     assert!(outbox.view(&local)["error"].is_string());
     assert_eq!(std::fs::read(file).unwrap(), b"{");
+}
+
+#[tokio::test]
+async fn missing_and_corrupt_files_are_quarantined_without_stalling_delivery() {
+    let f = Fixture::new();
+    let local = Destination { selection: Selection::default(), ..f.dest.clone() };
+    let outbox = f.open();
+    for id in ["missing", "corrupt", "wrong", "good"] {
+        outbox.save(&local, "p", &json!({"id":id, "comment":"fixture"}), false, 0).unwrap();
+    }
+    outbox.files.remove("missing");
+    outbox.files.save("corrupt", b"{").unwrap();
+    outbox.files.save("wrong", br#"{"id":"other","comment":"mismatch"}"#).unwrap();
+    for _ in 0..4 {
+        assert!(outbox.step(&local, 0).await.unwrap());
+    }
+    let outbox = f.open();
+    assert!(!outbox.step(&local, 900_000).await.unwrap());
+    for id in ["missing", "corrupt", "wrong"] {
+        let batch = f.batch(&outbox, id);
+        assert_eq!(batch.phase, Phase::NeedsAttention);
+        assert!(batch.error.unwrap().contains(id));
+    }
+    assert_eq!(outbox.view(&local)["pending"], 0);
+    assert!(outbox.view(&local)["error"].is_string());
+    assert_eq!(claim(&local, "good").await, 200);
+}
+
+#[tokio::test]
+async fn done_receipts_expire_only_thirty_days_after_completion() {
+    let f = Fixture::new();
+    let outbox = f.open();
+    f.pin(&outbox, "shop", "done", true, 0);
+    f.drain(&outbox, 300_000).await;
+    f.mock.statuses.lock().unwrap().push_back(RemoteState::Done);
+    let completed = 7 * 86_400_000;
+    f.drain(&outbox, completed).await;
+    f.pin(&outbox, "shop", "active", true, completed);
+    f.drain(&outbox, completed + 300_000).await;
+    let local = Destination { selection: Selection::default(), ..f.dest.clone() };
+    outbox.step(&local, completed + DONE_RETENTION_MS).await.unwrap();
+    assert!(outbox.contains("done"));
+    outbox.step(&local, completed + DONE_RETENTION_MS + 1).await.unwrap();
+    let outbox = f.open();
+    assert!(!outbox.contains("done"));
+    assert!(outbox.contains("active"));
+    assert_eq!(claim(&local, "done").await, 409);
+}
+
+#[tokio::test]
+async fn downgrade_falls_back_only_for_new_captures() {
+    let f = Fixture::new();
+    let outbox = f.open();
+    f.pin(&outbox, "shop", "old", true, 0);
+    f.drain(&outbox, 0).await;
+    let before = serde_json::to_value(f.batch(&outbox, "old")).unwrap();
+    let file = f.store.root.join("settings.json");
+    Settings { processor: f.dest.selection.clone(), server_url: f.dest.queue_url.clone(), ..Settings::default() }
+        .save(&file)
+        .unwrap();
+    let mut settings = Settings::load(&file);
+    let registry = Registry::builtin();
+    settings.use_available_processor(&registry);
+    assert_eq!(settings.processor, Selection::default());
+    let local = settings.destination();
+    let downgraded = Outbox::open(f.store.clone(), registry, &local);
+    downgraded.save(&local, "p", &json!({"id":"fresh","comment":"new"}), false, 1).unwrap();
+    downgraded.step(&local, 1_000_000).await.unwrap();
+    assert_eq!(claim(&local, "fresh").await, 200);
+    assert_eq!(claim(&local, "old").await, 409);
+    assert_eq!(serde_json::to_value(f.batch(&downgraded, "old")).unwrap(), before);
+}
+
+#[tokio::test]
+async fn disable_retries_release_on_the_original_queue_after_a_restart() {
+    let queue = serve(vec![
+        Reply::new(201, "{}"),
+        Reply::new(200, r#"{"data":{"id":"pin","status":"todo","reservedBy":"annotator:pin"}}"#),
+        Reply::new(503, "{}"),
+        Reply::new(200, r#"{"data":{"id":"pin","status":"todo"}}"#),
+    ]);
+    let mut f = Fixture::new();
+    let local = Destination { selection: Selection::default(), ..f.dest.clone() };
+    f.dest.queue_url = queue.url("/annotations").to_string();
+    let outbox = f.open();
+    f.pin(&outbox, "p", "pin", true, 0);
+    f.drain(&outbox, 1).await;
+    assert!(outbox.step(&local, 2).await.unwrap());
+    let outbox = f.open();
+    assert!(!outbox.step(&local, 3).await.unwrap());
+    assert!(outbox.step(&local, 10_000).await.unwrap());
+    assert!(!outbox.contains("pin"));
+    assert_eq!(
+        queue.paths(),
+        ["/annotations", "/annotations/reserve", "/annotations/unreserve", "/annotations/unreserve"]
+    );
+    assert_eq!(queue.request(1).body, queue.request(3).body);
+    assert_eq!(queue.request(3).method, "POST");
+}
+
+#[tokio::test]
+async fn unknown_intake_outcome_keeps_ownership_until_reconciled() {
+    let f = Fixture::new();
+    let outbox = f.open();
+    let local = Destination { selection: Selection::default(), ..f.dest.clone() };
+    f.pin(&outbox, "p", "uncertain", true, 0);
+    f.mock.failures.lock().unwrap().push_back(Failure::Unconfirmed("Lost reply".into()));
+    f.drain(&outbox, 300_000).await;
+    let outbox = f.open();
+    outbox.step(&local, 400_000).await.unwrap();
+    assert_eq!(claim(&local, "uncertain").await, 409);
+    f.drain(&outbox, 400_001).await;
+    assert_eq!(f.batch(&outbox, "uncertain").phase, Phase::Accepted);
+    let calls = f.mock.submissions.lock().unwrap();
+    assert_eq!(calls[0].0, calls[1].0);
 }

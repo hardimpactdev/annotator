@@ -12,6 +12,7 @@ pub const LOCAL: &str = "local";
 #[serde(rename_all = "camelCase")]
 pub struct Selection {
     pub processor_id: String,
+    #[serde(default)]
     pub destination_key: String,
 }
 impl Default for Selection {
@@ -33,9 +34,9 @@ impl Destination {
         self.selection.processor_id == LOCAL
     }
     pub fn client(&self) -> Result<AnnotationClient, Failure> {
-        crate::service_url::loopback(&self.queue_url)
+        crate::service_url::parse(&self.queue_url)
             .map(AnnotationClient::new)
-            .ok_or_else(|| Failure::Permanent("The annotation queue must be on this Mac.".into()))
+            .ok_or_else(|| Failure::Permanent("The annotation queue URL is invalid.".into()))
     }
 }
 
@@ -68,6 +69,11 @@ pub struct Status {
 
 #[derive(Debug)]
 pub enum Failure {
+    /// The payload cannot be archived as a valid refused queue record.
+    Capture(String),
+    /// Intake may have succeeded. Replay the same batch, never release it to MCP.
+    Unconfirmed(String),
+    /// A retryable refusal, with an optional delay in seconds.
     Retry(String, Option<u64>),
     Permanent(String),
 }
@@ -142,6 +148,9 @@ impl Registry {
     pub fn register(&mut self, processor: Arc<dyn AnnotationProcessor>) {
         self.0.insert(processor.id(), processor);
     }
+    pub fn contains(&self, id: &str) -> bool {
+        self.0.contains_key(id)
+    }
     pub fn get(&self, selection: &Selection) -> Result<Arc<dyn AnnotationProcessor>, String> {
         if selection.processor_id != LOCAL && selection.destination_key.trim().is_empty() {
             return Err("Choose a processor destination.".into());
@@ -171,9 +180,19 @@ impl Local {
 
     /// The queue grants ownership only to a todo item. A local claim between create
     /// and reserve wins. Never hand off unless the server echoes our reservation.
-    pub async fn reserve(destination: &Destination, id: &str, owner: &str) -> Result<(), Failure> {
+    pub async fn reserve(destination: &Destination, id: &str) -> Result<(), Failure> {
+        Self::reservation(destination, id, true).await
+    }
+
+    pub async fn unreserve(destination: &Destination, id: &str) -> Result<(), Failure> {
+        Self::reservation(destination, id, false).await
+    }
+
+    async fn reservation(destination: &Destination, id: &str, reserve: bool) -> Result<(), Failure> {
+        let action = if reserve { "reserve" } else { "unreserve" };
+        let owner = format!("annotator:{id}");
         let mut url = destination.client()?.base;
-        url.path_segments_mut().unwrap().pop_if_empty().push("reserve");
+        url.path_segments_mut().unwrap().pop_if_empty().push(action);
         let response = crate::http::short()
             .post(url)
             .json(&json!({"id":id,"reservedBy":owner}))
@@ -181,7 +200,7 @@ impl Local {
             .await
             .map_err(|e| Failure::Retry(crate::annotations::describe(&e), None))?;
         let code = response.status().as_u16();
-        let message = format!("Could not reserve the local annotation ({code}).");
+        let message = format!("Could not {action} the local annotation ({code}).");
         if code == 408 || code == 429 || code >= 500 {
             let delay = crate::annotations::retry_after(&response);
             return Err(Failure::Retry(message, delay));
@@ -191,7 +210,8 @@ impl Local {
         }
         let value: Value = response.json().await.map_err(|_| Failure::Retry(message.clone(), None))?;
         let data = &value["data"];
-        if data["id"] != id || data["status"] != "todo" || data["reservedBy"] != owner {
+        let expected_owner = if reserve { Value::String(owner) } else { Value::Null };
+        if data["id"] != id || data["status"] != "todo" || data["reservedBy"] != expected_owner {
             return Err(Failure::Permanent(message));
         }
         Ok(())

@@ -12,6 +12,8 @@ use std::sync::Mutex;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+const DONE_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
 pub fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -90,6 +92,9 @@ struct Batch {
     retry_at: Option<i64>,
     error: Option<String>,
     remote: Option<Status>,
+    done_at: Option<i64>,
+    #[serde(default)]
+    releasing: bool,
 }
 
 impl Batch {
@@ -114,7 +119,24 @@ impl Batch {
             retry_at: None,
             error: None,
             remote: None,
+            done_at: None,
+            releasing: false,
         }
+    }
+
+    fn held_for(&self, project: &Project) -> bool {
+        !self.releasing && self.phase == Phase::HeldBatching && &self.project == project
+    }
+
+    fn follows_queue(&self, destination: &Destination) -> bool {
+        self.project.destination.local()
+            && destination.local()
+            && self.project.destination != *destination
+            && matches!(self.phase, Phase::Saved | Phase::Retryable)
+    }
+
+    fn done(&self) -> bool {
+        self.remote.as_ref().is_some_and(|s| s.state == RemoteState::Done)
     }
 
     fn schedule(&mut self, timing: &Timing) {
@@ -129,21 +151,29 @@ impl Batch {
         self.deadline = None;
     }
 
+    fn backoff(&mut self, message: String, after: Option<u64>, at: i64) {
+        self.error = Some(message);
+        let backoff = (5u64 << self.attempts.min(10)).min(3600);
+        self.attempts = self.attempts.saturating_add(1);
+        let delay = after.unwrap_or_default().max(backoff).min(i64::MAX as u64 / 1000);
+        self.retry_at = Some(at.saturating_add(delay as i64 * 1000));
+    }
+
     fn fail(&mut self, error: Failure, at: i64) {
         match error {
-            Failure::Permanent(message) => {
+            Failure::Permanent(message) | Failure::Capture(message) => {
                 self.error = Some(message);
                 self.retry_at = None;
                 if self.remote.is_none() {
                     self.phase = Phase::NeedsAttention;
                 }
             }
+            Failure::Unconfirmed(message) => {
+                // Stay in Uploading, just as on restart after a lost reply.
+                self.backoff(message, None, at);
+            }
             Failure::Retry(message, after) => {
-                self.error = Some(message);
-                let backoff = (5u64 << self.attempts.min(10)).min(3600);
-                self.attempts = self.attempts.saturating_add(1);
-                let delay = after.unwrap_or_default().max(backoff).min(i64::MAX as u64 / 1000);
-                self.retry_at = Some(at.saturating_add(delay as i64 * 1000));
+                self.backoff(message, after, at);
                 if self.remote.is_none() {
                     self.resume = Some(self.phase);
                     self.phase = Phase::Retryable;
@@ -157,6 +187,7 @@ impl Batch {
 struct Journal {
     batches: Vec<Batch>,
     policies: Vec<Policy>,
+    last_external: Option<Selection>,
 }
 
 impl Journal {
@@ -175,14 +206,12 @@ impl Journal {
         // A late resolution may run after sleep or a slow upload. Never extend a
         // batch whose deadline had already passed when this pin was captured.
         let captured = batch.pins[0].captured_at;
-        for held in self.batches.iter_mut().filter(|b| b.project == batch.project && b.phase == Phase::HeldBatching) {
+        for held in self.batches.iter_mut().filter(|b| b.held_for(&batch.project)) {
             if held.deadline.is_some_and(|deadline| deadline <= captured) {
                 held.freeze();
             }
         }
-        if let Some(held) =
-            self.batches.iter_mut().find(|b| b.project == batch.project && b.phase == Phase::HeldBatching)
-        {
+        if let Some(held) = self.batches.iter_mut().find(|b| b.held_for(&batch.project)) {
             held.pins.append(&mut batch.pins);
             held.active_interactive = target.active_interactive;
             held.schedule(&timing);
@@ -225,13 +254,17 @@ impl Outbox {
                 b.pins.is_empty()
                     || b.pins.iter().any(|p| !is_valid_id(&p.id))
                     || (b.phase == Phase::Accepted) != b.remote.is_some()
+                    || b.releasing && (b.remote.is_some() || b.project.destination.local())
                     || b.phase == Phase::Retryable
                         && !matches!(b.resume, Some(Phase::Saved | Phase::Resolving | Phase::Uploading))
+                        && !(b.releasing && b.resume == Some(Phase::HeldBatching))
             }) {
                 return Err("The outbox has an invalid batch. Its files have been kept.".into());
             }
             // A crash after committing the receipt can leave a redundant image.
-            for b in j.batches.iter().filter(|b| b.phase == Phase::Accepted) {
+            for b in j.batches.iter().filter(|b| {
+                b.phase == Phase::Accepted && registry.contains(&b.project.destination.selection.processor_id)
+            }) {
                 for p in &b.pins {
                     files.remove(&p.id);
                 }
@@ -239,7 +272,7 @@ impl Outbox {
             Ok(j)
         });
         let outbox = Self { store, files, registry, journal: Mutex::new(journal), wake: Notify::new() };
-        // Pre-outbox pending files were always local. Pin them to the startup queue.
+        // Pre-outbox pending files were always Local and follow the configured queue.
         let local = Destination { selection: Selection::default(), queue_url: destination.queue_url.clone() };
         for (id, body) in outbox.store.pending() {
             let Ok(record) = serde_json::from_slice::<Value>(&body) else { continue };
@@ -304,6 +337,9 @@ impl Outbox {
                 return Err("This capture was already saved.".into());
             }
             self.files.save(record.id(), &serde_json::to_vec(record).map_err(|e| e.to_string())?)?;
+            if !destination.local() {
+                journal.last_external = Some(destination.selection.clone());
+            }
             journal.batches.push(batch);
             Ok(())
         })?;
@@ -326,7 +362,7 @@ impl Outbox {
                     let batch = journal
                         .batches
                         .iter_mut()
-                        .find(|b| b.project == project && b.phase == Phase::HeldBatching)
+                        .find(|b| b.held_for(&project))
                         .ok_or("There is no pending batch.")?;
                     batch.freeze();
                     return Ok(());
@@ -337,9 +373,7 @@ impl Outbox {
                         return Err("Delivery times must be positive.".into());
                     }
                     policy.timing = timing;
-                    for batch in
-                        journal.batches.iter_mut().filter(|b| b.project == project && b.phase == Phase::HeldBatching)
-                    {
+                    for batch in journal.batches.iter_mut().filter(|b| b.held_for(&project)) {
                         batch.schedule(&policy.timing);
                     }
                 }
@@ -353,22 +387,72 @@ impl Outbox {
     }
 
     pub fn retry_local(&self, destination: &Destination) -> Result<(), String> {
-        if self.journal.lock().unwrap().as_ref().is_ok_and(|j| {
-            j.batches
-                .iter()
-                .any(|b| b.project.destination == *destination && destination.local() && b.phase == Phase::Retryable)
-        }) {
+        let retry = |b: &Batch| {
+            b.phase == Phase::Retryable
+                && b.retry_at.is_some()
+                && (b.releasing && self.registry.contains(&b.project.destination.selection.processor_id)
+                    || destination.local() && b.project.destination == *destination)
+        };
+        if self.journal.lock().unwrap().as_ref().is_ok_and(|j| j.batches.iter().any(retry)) {
             self.edit(|j| {
-                for b in &mut j.batches {
-                    if b.project.destination == *destination && b.phase == Phase::Retryable {
-                        b.retry_at = None;
-                    }
+                for b in j.batches.iter_mut().filter(|b| retry(b)) {
+                    b.retry_at = None;
                 }
                 Ok(())
             })?;
         }
         self.wake.notify_one();
         Ok(())
+    }
+
+    /// Reconcile between requests, so a response already in flight commits
+    /// before a switch to Local can release any reservations. Persist release
+    /// intent before the first HTTP request, including across restart.
+    fn reconcile(&self, destination: &Destination, at: i64) -> Result<bool, String> {
+        let active = (!destination.local()).then_some(&destination.selection);
+        let cutoff = at.saturating_sub(DONE_RETENTION_MS);
+        let terminal = |b: &Batch| b.done() && self.registry.contains(&b.project.destination.selection.processor_id);
+        {
+            let guard = self.journal.lock().unwrap();
+            let j = guard.as_ref().map_err(Clone::clone)?;
+            let previous = j.last_external.as_ref().filter(|s| self.registry.contains(&s.processor_id));
+            if previous == active
+                && !j
+                    .batches
+                    .iter()
+                    .any(|b| b.follows_queue(destination) || terminal(b) && b.done_at.is_none_or(|done| done < cutoff))
+            {
+                return Ok(false);
+            }
+        }
+        self.edit(|j| {
+            let previous = std::mem::replace(&mut j.last_external, active.cloned());
+            let disabled = previous.filter(|s| destination.local() && self.registry.contains(&s.processor_id));
+            j.batches.retain_mut(|b| {
+                if terminal(b) {
+                    // Older journals have no completion timestamp. Start their
+                    // retention clock when first seen, never at capture time.
+                    return *b.done_at.get_or_insert(at) >= cutoff;
+                }
+                if b.follows_queue(destination) {
+                    b.project.destination = destination.clone();
+                    b.retry_at = None;
+                    b.attempts = 0;
+                    b.error = None;
+                } else if disabled.as_ref() == Some(&b.project.destination.selection)
+                    && b.remote.is_none()
+                    && !b.releasing
+                    && matches!(b.phase, Phase::Saved | Phase::Resolving | Phase::HeldBatching | Phase::Retryable)
+                {
+                    b.releasing = true;
+                    b.deadline = None;
+                    b.retry_at = None;
+                    b.attempts = 0;
+                }
+                true
+            });
+            Ok(true)
+        })
     }
 
     /// Bridge projection. The queue retains sole ownership of the local status.
@@ -388,15 +472,23 @@ impl Outbox {
             .collect();
         let mut pending = 0;
         let mut error = None;
+        let mut attention = None;
         for batch in &journal.batches {
-            if batch.project.destination != *destination {
+            if batch.releasing && !self.registry.contains(&batch.project.destination.selection.processor_id) {
                 continue;
             }
-            if destination.local() {
-                pending += batch.pins.len();
-                if batch.error.is_some() {
-                    error = batch.error.clone();
+            if batch.releasing || destination.local() && batch.project.destination.local() {
+                if batch.phase == Phase::NeedsAttention {
+                    attention = batch.error.clone();
+                } else {
+                    pending += batch.pins.len();
+                    if batch.error.is_some() {
+                        error = batch.error.clone();
+                    }
                 }
+                continue;
+            }
+            if batch.project.destination != *destination {
                 continue;
             }
             let policy = journal.policy(&batch.project);
@@ -434,7 +526,7 @@ impl Outbox {
             projects.into_values().filter(|row| row["pending"] != 0 || row["paused"] == true).collect();
         json!({"external":!destination.local(),"projects":visible,"pins":pins,"pending":pending,
             "destination":destination,"policies":policies,"defaults":Timing::default(),
-            "failed":self.store.failed_count(),"lastError":error})
+            "failed":self.store.failed_count(),"lastError":error,"error":attention})
     }
 
     /// The scheduler is the only caller. Freeze under the journal lock before
@@ -446,7 +538,14 @@ impl Outbox {
             .batches
             .iter()
             .filter(|b| {
-                if b.project.destination != *destination || b.retry_at.is_some_and(|time| time > at) {
+                if b.retry_at.is_some_and(|time| time > at) {
+                    return false;
+                }
+                if b.releasing {
+                    return b.phase != Phase::NeedsAttention
+                        && self.registry.contains(&b.project.destination.selection.processor_id);
+                }
+                if b.project.destination != *destination {
                     return false;
                 }
                 if b.phase == Phase::Accepted {
@@ -472,7 +571,7 @@ impl Outbox {
         };
         let mut job = batch.clone();
         drop(guard);
-        if job.phase == Phase::HeldBatching {
+        if !job.releasing && job.phase == Phase::HeldBatching {
             let frozen = self.edit(|j| {
                 if j.policy(&job.project).paused {
                     return Ok(false);
@@ -496,8 +595,12 @@ impl Outbox {
     }
 
     fn capture(&self, pin: &Pin, screenshot: bool) -> Result<Capture, Failure> {
-        let bytes = self.files.read(&pin.id).map_err(Failure::Permanent)?;
-        let mut record: Value = serde_json::from_slice(&bytes).map_err(|e| Failure::Permanent(e.to_string()))?;
+        let invalid = |reason: String| Failure::Capture(format!("Cannot read capture {}: {reason}", pin.id));
+        let bytes = self.files.read(&pin.id).map_err(invalid)?;
+        let mut record: Value = serde_json::from_slice(&bytes).map_err(|e| invalid(e.to_string()))?;
+        if record.id() != pin.id || !record["comment"].is_string() {
+            return Err(invalid("Invalid capture data.".into()));
+        }
         if !screenshot || pin.exclude_screenshot {
             record = without_screenshot(&record);
         }
@@ -512,16 +615,25 @@ impl Outbox {
 
     async fn perform(&self, batch: &Batch) -> Result<Progress, Failure> {
         let dest = &batch.project.destination;
+        let first = &batch.pins[0];
+        if batch.releasing {
+            // Saved may have crashed after create or reserve. Idempotently make
+            // sure the original queue has the record, then release only our owner.
+            if batch.phase == Phase::Saved {
+                Local::post(dest, &self.capture(first, true)?.record).await?;
+            }
+            Local::unreserve(dest, &first.id).await?;
+            return Ok(Progress::Released);
+        }
         let processor = self.registry.get(&dest.selection).map_err(Failure::Permanent)?;
         if batch.phase != Phase::Saved || dest.local() {
             processor.health(dest)?;
         }
-        let first = &batch.pins[0];
         match batch.phase {
             Phase::Saved if !dest.local() => {
                 let capture = self.capture(first, true)?;
                 Local::post(dest, &capture.record).await?;
-                Local::reserve(dest, &first.id, &format!("annotator:{}", first.id)).await?;
+                Local::reserve(dest, &first.id).await?;
                 Ok(Progress::Reserved)
             }
             Phase::Resolving => {
@@ -563,10 +675,14 @@ impl Outbox {
     }
 
     pub async fn step(&self, destination: &Destination, at: i64) -> Result<bool, String> {
-        let Some(job) = self.next(destination, at)? else { return Ok(false) };
+        let changed = self.reconcile(destination, at)?;
+        let Some(job) = self.next(destination, at)? else { return Ok(changed) };
         let started = std::time::Instant::now();
         let result = match tokio::time::timeout(std::time::Duration::from_secs(60), self.perform(&job)).await {
             Ok(result) => result,
+            Err(_) if !job.releasing && job.phase == Phase::Uploading => {
+                Err(Failure::Unconfirmed("The processor did not confirm delivery.".into()))
+            }
             Err(_) => Err(Failure::Retry("The processor timed out.".into(), None)),
         };
         let completed = at.saturating_add(started.elapsed().as_secs() as i64 * 1000);
@@ -578,17 +694,34 @@ impl Outbox {
             b.retry_at = None;
             b.error = None;
             if let Err(failure) = result {
-                if destination.local() && matches!(failure, Failure::Permanent(_)) {
+                if job.project.destination.local() && matches!(failure, Failure::Permanent(_)) {
                     let id = &job.pins[0].id;
-                    durable_write(&self.store.failed_directory().join(format!("{id}.json")), &self.files.read(id)?)?;
-                    j.batches.remove(index);
-                    return Ok(true);
+                    let file = self.store.failed_directory().join(format!("{id}.json"));
+                    match self.files.read(id).and_then(|bytes| durable_write(&file, &bytes)) {
+                        Ok(()) => {
+                            j.batches.remove(index);
+                            return Ok(true);
+                        }
+                        Err(error) => {
+                            b.fail(Failure::Capture(format!("Cannot archive capture {id}: {error}")), completed);
+                            return Ok(false);
+                        }
+                    }
                 }
                 b.fail(failure, completed);
                 return Ok(false);
             }
             b.attempts = 0;
             match result.unwrap() {
+                Progress::Released => {
+                    // Commit one unreserve at a time. A retry never replays a
+                    // different pin or returns a released batch to dispatch.
+                    b.pins.remove(0);
+                    if b.pins.is_empty() {
+                        j.batches.remove(index);
+                    }
+                    return Ok(true);
+                }
                 Progress::Local => {
                     j.batches.remove(index);
                     return Ok(true);
@@ -600,7 +733,9 @@ impl Outbox {
                 }
                 Progress::Status(status) => {
                     b.phase = Phase::Accepted;
-                    if status.state != RemoteState::Done {
+                    if status.state == RemoteState::Done {
+                        b.done_at = Some(completed);
+                    } else {
                         b.retry_at = Some(completed + 30_000);
                     }
                     b.remote = Some(status);
@@ -610,7 +745,8 @@ impl Outbox {
             Ok(false)
         })?;
         if remove {
-            for pin in &job.pins {
+            let count = if job.releasing { 1 } else { job.pins.len() };
+            for pin in &job.pins[..count] {
                 self.files.remove(&pin.id);
             }
         }
@@ -620,6 +756,7 @@ impl Outbox {
 
 enum Progress {
     Local,
+    Released,
     Reserved,
     Resolved(Target),
     Uploaded(String, String),

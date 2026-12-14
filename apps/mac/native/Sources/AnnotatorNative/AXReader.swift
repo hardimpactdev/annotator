@@ -119,6 +119,7 @@ final class AXReader: @unchecked Sendable {
         let deadline = Date().addingTimeInterval(1.5)
 
         var frozen = FrozenElements()
+        var foundFocusedWindow = false
         for info in list {
             guard let layer = info[kCGWindowLayer as String] as? Int,
                 (0..<20).contains(layer) || AXReader.menuLayers.contains(layer),
@@ -127,7 +128,11 @@ final class AXReader: @unchecked Sendable {
             var window = FrozenWindow(
                 id: found.window.id, frame: found.window.frame, app: found.app, window: found.window)
             let isMenu = menuLayers.contains(layer) && found.window.frame.height > 40
-            let isFocused = found.app.pid == focusedPid && focusedFrame.map { Self.same($0, found.window.frame) } == true
+            let isFocused = !foundFocusedWindow && !isMenu
+                && found.app.pid == focusedPid
+                && focusedFrame.map { Self.same($0, found.window.frame) } == true
+            if isFocused { foundFocusedWindow = true }
+            window.focused = isFocused
             if isFocused, let focusedApp {
                 enableElectronAccessibility(focusedApp, pid: found.app.pid, bundleURL: found.bundleURL)
             }

@@ -130,14 +130,116 @@ public struct ValidatedSurface: Sendable, Equatable {
     }
 }
 
+/// Optional local control endpoint advertised in `~/.annotator/surfaces/<pid>.json`
+/// for on-demand capture activation and deactivation (e.g. Annotator Chrome Bridge).
+public struct SurfaceControl: Codable, Sendable, Equatable {
+    public var sessionId: String
+    public var activateUrl: String
+    public var deactivateUrl: String
+    public var token: String
+    public var surfaceKind: String?
+
+    public init(
+        sessionId: String,
+        activateUrl: String,
+        deactivateUrl: String,
+        token: String,
+        surfaceKind: String? = nil
+    ) {
+        self.sessionId = sessionId
+        self.activateUrl = activateUrl
+        self.deactivateUrl = deactivateUrl
+        self.token = token
+        self.surfaceKind = surfaceKind
+    }
+
+    public var validated: ValidatedSurfaceControl? {
+        let trimmedSession = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSession.isEmpty,
+            !trimmedToken.isEmpty,
+            let activate = ServiceURL.loopbackHTTP(activateUrl),
+            let deactivate = ServiceURL.loopbackHTTP(deactivateUrl)
+        else { return nil }
+        return ValidatedSurfaceControl(
+            sessionId: trimmedSession,
+            activateURL: activate,
+            deactivateURL: deactivate,
+            token: trimmedToken,
+            surfaceKind: surfaceKind
+        )
+    }
+}
+
+/// Validated on-demand capture control endpoint for a process manifest.
+public struct ValidatedSurfaceControl: Sendable, Equatable {
+    public var sessionId: String
+    public var activateURL: URL
+    public var deactivateURL: URL
+    public var token: String
+    public var surfaceKind: String?
+
+    public init(
+        sessionId: String,
+        activateURL: URL,
+        deactivateURL: URL,
+        token: String,
+        surfaceKind: String? = nil
+    ) {
+        self.sessionId = sessionId
+        self.activateURL = activateURL
+        self.deactivateURL = deactivateURL
+        self.token = token
+        self.surfaceKind = surfaceKind
+    }
+}
+
+/// Visible window hint sent during on-demand capture activation so a bridge can bind
+/// strictly to the matching frontmost focused on-screen window.
+public struct SurfaceWindowHint: Codable, Sendable, Equatable {
+    public var windowId: UInt32
+    public var frame: SurfaceFrame
+    public var focused: Bool?
+
+    public init(windowId: UInt32, frame: SurfaceFrame, focused: Bool? = nil) {
+        self.windowId = windowId
+        self.frame = frame
+        self.focused = focused
+    }
+}
+
+/// Request body sent to `POST <activateUrl>` when Annotator enters capture mode.
+public struct SurfaceCaptureActivateRequest: Codable, Sendable, Equatable {
+    public var captureId: String
+    public var callerPid: Int32?
+    public var windows: [SurfaceWindowHint]
+
+    public init(captureId: String, callerPid: Int32? = nil, windows: [SurfaceWindowHint] = []) {
+        self.captureId = captureId
+        self.callerPid = callerPid
+        self.windows = windows
+    }
+}
+
+/// Request body sent to `POST <deactivateUrl>` when Annotator leaves capture mode.
+public struct SurfaceCaptureDeactivateRequest: Codable, Sendable, Equatable {
+    public var captureId: String
+
+    public init(captureId: String) {
+        self.captureId = captureId
+    }
+}
+
 /// Per-process manifest at `~/.annotator/surfaces/<pid>.json`.
 public struct SurfaceManifest: Codable, Sendable, Equatable {
     public var pid: Int32
     public var surfaces: [SurfaceDescriptor]
+    public var control: SurfaceControl?
 
-    public init(pid: Int32, surfaces: [SurfaceDescriptor]) {
+    public init(pid: Int32, surfaces: [SurfaceDescriptor], control: SurfaceControl? = nil) {
         self.pid = pid
         self.surfaces = surfaces
+        self.control = control
     }
 }
 
@@ -396,10 +498,12 @@ public final class SurfaceRegistry: @unchecked Sendable {
     private var cache: [Int32: CachedManifest] = [:]
 
     private struct CachedManifest {
+        var ino: UInt64
         var mtimeSec: Int
         var mtimeNsec: Int
         var size: Int64
         var surfaces: [ValidatedSurface]
+        var control: ValidatedSurfaceControl?
     }
 
     public init(directory: URL = SurfaceRegistry.defaultDirectory) {
@@ -414,33 +518,45 @@ public final class SurfaceRegistry: @unchecked Sendable {
         directory.appendingPathComponent("\(pid).json", isDirectory: false)
     }
 
-    /// Validated surfaces for `pid`, cached by file mtime and size. Returns `[]` when missing,
+    /// Validated surfaces for `pid`, cached by file inode, mtime and size. Returns `[]` when missing,
     /// malformed, oversized, non-regular, or when the manifest's `pid` does not match.
     public func surfaces(for pid: Int32) -> [ValidatedSurface] {
-        guard pid > 0 else { return [] }
+        load(for: pid).surfaces
+    }
+
+    /// Validated on-demand capture control endpoint for `pid`, if advertised.
+    public func control(for pid: Int32) -> ValidatedSurfaceControl? {
+        load(for: pid).control
+    }
+
+    private func load(for pid: Int32) -> (surfaces: [ValidatedSurface], control: ValidatedSurfaceControl?) {
+        guard pid > 0 else { return ([], nil) }
         let fileURL = manifestURL(for: pid)
         var st = stat()
         guard stat(fileURL.path, &st) == 0 else {
             lock.withLock { cache[pid] = nil }
-            return []
+            return ([], nil)
         }
         // Only read regular files within the size cap (never block on a FIFO or device).
         let isRegular = (st.st_mode & S_IFMT) == S_IFREG
         guard isRegular, st.st_size > 0, st.st_size <= Self.maxManifestBytes else {
             lock.withLock { cache[pid] = nil }
-            return []
+            return ([], nil)
         }
+        let ino = UInt64(st.st_ino)
         let mtimeSec = Int(st.st_mtimespec.tv_sec)
         let mtimeNsec = Int(st.st_mtimespec.tv_nsec)
         let size = Int64(st.st_size)
         if let hit = lock.withLock({ cache[pid] }),
-            hit.mtimeSec == mtimeSec, hit.mtimeNsec == mtimeNsec, hit.size == size
+            hit.ino == ino, hit.mtimeSec == mtimeSec, hit.mtimeNsec == mtimeNsec, hit.size == size
         {
-            return hit.surfaces
+            return (hit.surfaces, hit.control)
         }
         let loaded = Self.readAndValidate(fileURL: fileURL, expectedPID: pid)
         lock.withLock {
-            cache[pid] = CachedManifest(mtimeSec: mtimeSec, mtimeNsec: mtimeNsec, size: size, surfaces: loaded)
+            cache[pid] = CachedManifest(
+                ino: ino, mtimeSec: mtimeSec, mtimeNsec: mtimeNsec, size: size,
+                surfaces: loaded.surfaces, control: loaded.control)
         }
         return loaded
     }
@@ -476,19 +592,21 @@ public final class SurfaceRegistry: @unchecked Sendable {
     }
 
     /// The file's current modification signature, used to invalidate endpoint failure cooldowns on rewrite.
-    func manifestStamp(for pid: Int32) -> (Int, Int, Int64)? {
+    func manifestStamp(for pid: Int32) -> (UInt64, Int, Int, Int64)? {
         guard pid > 0 else { return nil }
         var st = stat()
         guard stat(manifestURL(for: pid).path, &st) == 0 else { return nil }
-        return (Int(st.st_mtimespec.tv_sec), Int(st.st_mtimespec.tv_nsec), Int64(st.st_size))
+        return (UInt64(st.st_ino), Int(st.st_mtimespec.tv_sec), Int(st.st_mtimespec.tv_nsec), Int64(st.st_size))
     }
 
-    private static func readAndValidate(fileURL: URL, expectedPID: Int32) -> [ValidatedSurface] {
+    private static func readAndValidate(
+        fileURL: URL, expectedPID: Int32
+    ) -> (surfaces: [ValidatedSurface], control: ValidatedSurfaceControl?) {
         guard let data = try? Data(contentsOf: fileURL), data.count <= maxManifestBytes,
             let manifest = try? JSONDecoder().decode(SurfaceManifest.self, from: data),
             manifest.pid == expectedPID
-        else { return [] }
-        return manifest.surfaces.compactMap(\.validated)
+        else { return ([], nil) }
+        return (manifest.surfaces.compactMap(\.validated), manifest.control?.validated)
     }
 }
 
@@ -513,31 +631,47 @@ public struct ResolvedTarget: Sendable, Equatable {
 /// Any error, timeout, redirect, or invalid response returns `nil` so callers fall back cleanly to AX.
 public actor SurfaceClient {
     public static let defaultTimeout: TimeInterval = 0.15
+    public static let defaultActivationTimeout: TimeInterval = 0.4
     public static let maxResponseBytes = 64 * 1024
 
     public let registry: SurfaceRegistry
     public let timeout: TimeInterval
+    public let activationTimeout: TimeInterval
     private let cooldown: TimeInterval
     private let session: URLSession
 
     private struct FailureRecord {
         var failedAt: Date
-        var stamp: (Int, Int, Int64)?
+        var stamp: (UInt64, Int, Int, Int64)?
+    }
+
+    private struct ActiveCaptureLease: Sendable {
+        var pid: Int32
+        var captureId: String
+        var control: ValidatedSurfaceControl
+    }
+
+    private struct ActivationResponse: Decodable, Sendable {
+        var active: Bool
     }
 
     private var recentFailures: [String: FailureRecord] = [:]
+    private var activeCaptures: [ActiveCaptureLease] = []
 
     public init(
         registry: SurfaceRegistry = SurfaceRegistry(),
         timeout: TimeInterval = SurfaceClient.defaultTimeout,
-        cooldown: TimeInterval = 1.0
+        cooldown: TimeInterval = 1.0,
+        activationTimeout: TimeInterval = SurfaceClient.defaultActivationTimeout
     ) {
         self.registry = registry
         self.timeout = timeout
         self.cooldown = cooldown
+        self.activationTimeout = activationTimeout
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = timeout
-        configuration.timeoutIntervalForResource = timeout
+        let maxTimeout = max(timeout, activationTimeout)
+        configuration.timeoutIntervalForRequest = maxTimeout
+        configuration.timeoutIntervalForResource = maxTimeout
         configuration.waitsForConnectivity = false
         configuration.httpShouldSetCookies = false
         configuration.urlCache = nil
@@ -548,6 +682,146 @@ public actor SurfaceClient {
     public func snapshot(for windows: [FrozenWindow]) -> [Int32: [ValidatedSurface]] {
         let pids = Set(windows.compactMap { $0.app?.pid })
         return Dictionary(uniqueKeysWithValues: pids.map { ($0, registry.surfaces(for: $0)) })
+    }
+
+    /// Selects the single activation window hint for `pid` from front-to-back `windows`.
+    /// Requires a positively AX-focused window (`focused == true`). Skips only small unfocused
+    /// transient auxiliary child windows (such as Chrome's link-hover status bubble, tab hover card,
+    /// or download bubble) attached to that focused window; never falls through past an equal-bounds,
+    /// large, or unrelated window to a hidden regular window.
+    public static func activationHint(for pid: Int32, in windows: [FrozenWindow]) -> SurfaceWindowHint? {
+        guard pid > 0 else { return nil }
+        let owned = windows.filter { $0.app?.pid == pid && !$0.menu && Geometry.isUsable($0.frame) }
+        guard let focusedIndex = owned.firstIndex(where: \.focused) else { return nil }
+        let focusedWindow = owned[focusedIndex]
+        for preceding in owned[..<focusedIndex] {
+            guard isTransientAuxiliaryWindow(preceding.frame, of: focusedWindow.frame) else {
+                return nil
+            }
+        }
+        return SurfaceWindowHint(
+            windowId: focusedWindow.id,
+            frame: SurfaceFrame(
+                x: focusedWindow.frame.minX,
+                y: focusedWindow.frame.minY,
+                width: focusedWindow.frame.width,
+                height: focusedWindow.frame.height
+            ),
+            focused: true
+        )
+    }
+
+    private static func isTransientAuxiliaryWindow(_ candidate: CGRect, of focused: CGRect) -> Bool {
+        guard candidate.width < focused.width, candidate.height < focused.height else {
+            return false
+        }
+        let candidateArea = candidate.width * candidate.height
+        let focusedArea = focused.width * focused.height
+        guard focusedArea > 0, candidateArea < focusedArea * 0.5 else {
+            return false
+        }
+        return candidate.intersects(focused.insetBy(dx: -40, dy: -40))
+    }
+
+    /// Activates any on-demand surface bridges visible in `windows` (such as Annotator Chrome Bridge),
+    /// waits briefly for each bridge to publish its current surface, and returns the frozen manifest map.
+    public func beginCapture(for windows: [FrozenWindow]) async -> [Int32: [ValidatedSurface]] {
+        if !activeCaptures.isEmpty {
+            await endCapture()
+        }
+
+        var seenPids = Set<Int32>()
+        var orderedPids: [Int32] = []
+        for window in windows {
+            guard let pid = window.app?.pid, pid > 0, seenPids.insert(pid).inserted else { continue }
+            orderedPids.append(pid)
+        }
+
+        // Only activate a bridge when its AX-focused window is positively identified without a
+        // full-size/unrelated occluding window ahead of it.
+        let controllable: [(pid: Int32, control: ValidatedSurfaceControl, hints: [SurfaceWindowHint])] =
+            orderedPids.compactMap { pid in
+                guard let control = registry.control(for: pid),
+                    let hint = Self.activationHint(for: pid, in: windows)
+                else { return nil }
+                return (pid, control, [hint])
+            }
+
+        if !controllable.isEmpty {
+            let callerPid = getpid()
+            let activateTimeout = self.activationTimeout
+            let session = self.session
+
+            let outcomes = await withTaskGroup(
+                of: (ActiveCaptureLease, Bool).self,
+                returning: [(ActiveCaptureLease, Bool)].self
+            ) { group in
+                for item in controllable {
+                    let captureId = UUID().uuidString.lowercased()
+                    let lease = ActiveCaptureLease(pid: item.pid, captureId: captureId, control: item.control)
+                    let payload = SurfaceCaptureActivateRequest(
+                        captureId: captureId, callerPid: callerPid, windows: item.hints)
+                    group.addTask {
+                        let activated = await Self.sendControlActivate(
+                            control: item.control,
+                            payload: payload,
+                            timeout: activateTimeout,
+                            session: session
+                        )
+                        return (lease, activated)
+                    }
+                }
+                var results: [(ActiveCaptureLease, Bool)] = []
+                for await pair in group {
+                    results.append(pair)
+                }
+                return results
+            }
+
+            for (lease, activated) in outcomes {
+                if activated {
+                    activeCaptures.append(lease)
+                } else if registry.control(for: lease.pid) == lease.control {
+                    // Best-effort cleanup if the bridge answered slowly after our timeout.
+                    let session = self.session
+                    let deactivateTimeout = min(self.activationTimeout, 0.25)
+                    Task {
+                        await Self.sendControlDeactivate(
+                            control: lease.control,
+                            captureId: lease.captureId,
+                            timeout: deactivateTimeout,
+                            session: session
+                        )
+                    }
+                }
+            }
+        }
+
+        return snapshot(for: windows)
+    }
+
+    /// Deactivates all on-demand surface bridges started by `beginCapture(for:)`.
+    public func endCapture() async {
+        let leases = activeCaptures
+        activeCaptures = []
+        guard !leases.isEmpty else { return }
+
+        let deactivateTimeout = min(self.activationTimeout, 0.3)
+        let session = self.session
+        await withTaskGroup(of: Void.self) { group in
+            for lease in leases {
+                // Re-verify the manifest still owns this exact control session before sending its bearer.
+                guard registry.control(for: lease.pid) == lease.control else { continue }
+                group.addTask {
+                    await Self.sendControlDeactivate(
+                        control: lease.control,
+                        captureId: lease.captureId,
+                        timeout: deactivateTimeout,
+                        session: session
+                    )
+                }
+            }
+        }
     }
 
     public func surface(
@@ -732,10 +1006,89 @@ public actor SurfaceClient {
         return try? JSONDecoder().decode(SurfaceHit.self, from: data)
     }
 
-    private func sameStamp(_ a: (Int, Int, Int64)?, _ b: (Int, Int, Int64)?) -> Bool {
+    private static func sendControlActivate(
+        control: ValidatedSurfaceControl,
+        payload: SurfaceCaptureActivateRequest,
+        timeout: TimeInterval,
+        session: URLSession
+    ) async -> Bool {
+        guard let url = ServiceURL.loopbackHTTP(control.activateURL.absoluteString),
+            let body = try? JSONEncoder().encode(payload)
+        else { return false }
+
+        var mutableRequest = URLRequest(
+            url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: timeout)
+        mutableRequest.httpMethod = "POST"
+        mutableRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        mutableRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+        mutableRequest.setValue("Bearer \(control.token)", forHTTPHeaderField: "Authorization")
+        mutableRequest.httpBody = body
+        let request = mutableRequest
+
+        let deadlineNanos = UInt64(max(0.01, timeout) * 1_000_000_000)
+        let data: Data? = await withTaskGroup(of: Data?.self) { group in
+            group.addTask {
+                do {
+                    let (data, response) = try await session.data(for: request)
+                    guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                        !data.isEmpty, data.count <= Self.maxResponseBytes
+                    else { return nil }
+                    return data
+                } catch {
+                    return nil
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: deadlineNanos)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+
+        guard let data, let decoded = try? JSONDecoder().decode(ActivationResponse.self, from: data) else {
+            return false
+        }
+        return decoded.active
+    }
+
+    private static func sendControlDeactivate(
+        control: ValidatedSurfaceControl,
+        captureId: String,
+        timeout: TimeInterval,
+        session: URLSession
+    ) async {
+        guard let url = ServiceURL.loopbackHTTP(control.deactivateURL.absoluteString),
+            let body = try? JSONEncoder().encode(SurfaceCaptureDeactivateRequest(captureId: captureId))
+        else { return }
+
+        var mutableRequest = URLRequest(
+            url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: timeout)
+        mutableRequest.httpMethod = "POST"
+        mutableRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        mutableRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+        mutableRequest.setValue("Bearer \(control.token)", forHTTPHeaderField: "Authorization")
+        mutableRequest.httpBody = body
+        let request = mutableRequest
+
+        let deadlineNanos = UInt64(max(0.01, timeout) * 1_000_000_000)
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                _ = try? await session.data(for: request)
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: deadlineNanos)
+            }
+            _ = await group.next()
+            group.cancelAll()
+        }
+    }
+
+    private func sameStamp(_ a: (UInt64, Int, Int, Int64)?, _ b: (UInt64, Int, Int, Int64)?) -> Bool {
         switch (a, b) {
         case (nil, nil): return true
-        case let (lhs?, rhs?): return lhs.0 == rhs.0 && lhs.1 == rhs.1 && lhs.2 == rhs.2
+        case let (lhs?, rhs?): return lhs.0 == rhs.0 && lhs.1 == rhs.1 && lhs.2 == rhs.2 && lhs.3 == rhs.3
         default: return false
         }
     }

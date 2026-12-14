@@ -151,17 +151,32 @@ private enum CompanionNativeFrameIO {
         var token: String?
     }
 
-    struct SurfaceAckFrame: Decodable, Sendable {
+    struct CaptureActivateRequestFrame: Decodable, Sendable {
         var type: String
-        var active: Bool?
+        var requestId: String?
+        var captureId: String?
+        var targetWindows: [WindowHintPayload]?
+    }
+
+    struct WindowHintPayload: Decodable, Sendable {
+        var windowId: UInt32?
+        var frame: RectPayload
+        var focused: Bool?
+    }
+
+    struct CaptureDeactivateFrame: Decodable, Sendable {
+        var type: String
+        var captureId: String?
+        var reason: String?
     }
 
     struct HitTestRequestFrame: Decodable, Sendable {
         var type: String
         var requestId: String?
+        var captureId: String?
     }
 
-    struct RectPayload: Encodable, Sendable {
+    struct RectPayload: Codable, Sendable {
         var x: Double
         var y: Double
         var width: Double
@@ -183,9 +198,12 @@ private enum CompanionNativeFrameIO {
         var zoom: Double
     }
 
-    struct SurfaceUpdateFrame: Encodable, Sendable {
+    struct CaptureActivatedFrame: Encodable, Sendable {
         var type: String
+        var requestId: String
+        var captureId: String
         var active: Bool
+        var matchedWindowId: UInt32?
         var surface: SurfacePayload
     }
 
@@ -280,12 +298,48 @@ private enum CompanionNativeFrameIO {
         }
     }
 
-    /// Synchronously answers two live hit_test_request frames (pre-reflow and post-reflow)
-    /// using only Sendable POSIX descriptors and typed Codable wire structs.
-    static func serveTwoReflowHits(readFD: Int32, writeFD: Int32) throws {
+    /// Synchronously handles on-demand `capture_activate`, two live `hit_test_request` frames
+    /// (pre-reflow and post-reflow), and final `capture_deactivate` using only Sendable POSIX descriptors.
+    static func serveOnDemandCaptureAndTwoReflowHits(readFD: Int32, writeFD: Int32) throws {
+        let activate = try readFrame(CaptureActivateRequestFrame.self, from: readFD)
+        guard activate.type == "capture_activate",
+              let activateReqId = activate.requestId,
+              let captureId = activate.captureId,
+              activate.targetWindows?.count == 1,
+              activate.targetWindows?.first?.focused == true
+        else {
+            throw NSError(domain: "CompanionNativeFrameIO", code: 10)
+        }
+        let matchedWindowId = activate.targetWindows?.first?.windowId
+        let activatedReply = CaptureActivatedFrame(
+            type: "capture_activated",
+            requestId: activateReqId,
+            captureId: captureId,
+            active: true,
+            matchedWindowId: matchedWindowId,
+            surface: SurfacePayload(
+                surfaceId: "chrome-win-1-tab-9",
+                generation: 1,
+                documentGeneration: 1,
+                chromeWindowId: 1,
+                tabId: 9,
+                origin: "https://example.test",
+                pathname: "/pricing",
+                documentUrl: "https://example.test/pricing",
+                label: "Chrome",
+                windowBounds: RectPayload(x: 100, y: 40, width: 1000, height: 788),
+                frame: RectPayload(x: 100, y: 128, width: 1000, height: 700),
+                zoom: 1
+            )
+        )
+        try writeFrame(activatedReply, to: writeFD)
+
         for hitIndex in 0..<2 {
             let req = try readFrame(HitTestRequestFrame.self, from: readFD)
-            guard req.type == "hit_test_request", let requestId = req.requestId else {
+            guard req.type == "hit_test_request",
+                  let requestId = req.requestId,
+                  req.captureId == captureId
+            else {
                 throw NSError(domain: "CompanionNativeFrameIO", code: 4)
             }
             let boxX = hitIndex == 0 ? 40.0 : 220.0
@@ -325,6 +379,11 @@ private enum CompanionNativeFrameIO {
                 )
             )
             try writeFrame(response, to: writeFD)
+        }
+
+        let deactivate = try readFrame(CaptureDeactivateFrame.self, from: readFD)
+        guard deactivate.type == "capture_deactivate", deactivate.captureId == captureId else {
+            throw NSError(domain: "CompanionNativeFrameIO", code: 11)
         }
     }
 }
@@ -1032,8 +1091,112 @@ final class ChromeBridgeContractTests: XCTestCase {
         XCTAssertEqual(panelFallback.target.frame, panelWindow.frame.intersection(panelFrame))
     }
 
-    /// Runs a live round-trip from Swift `SurfaceClient` (using production 150 ms timeout budget)
-    /// to the real built Node `apps/chrome/dist/companion/host.mjs` over loopback HTTP + Native Messaging.
+    func testActivationHintSkipsTransientAuxiliaryBubblesWithoutFallingThroughToHiddenWindows() {
+        let mainFrame = CGRect(x: 100, y: 40, width: 1000, height: 788)
+        let mainWin = FrozenWindow(
+            id: 7001, frame: mainFrame, app: chromeApp,
+            window: WindowInfo(title: "Pricing", id: 7001, frame: mainFrame), focused: true
+        )
+        let hiddenSameBounds = FrozenWindow(
+            id: 7002, frame: mainFrame, app: chromeApp,
+            window: WindowInfo(title: "Hidden", id: 7002, frame: mainFrame), focused: false
+        )
+        // Small transient Chrome link-hover status bubble & tab hover card attached to mainWin.
+        let statusBubble = FrozenWindow(
+            id: 7090, frame: CGRect(x: 100, y: 806, width: 280, height: 22), app: chromeApp,
+            window: WindowInfo(title: nil, id: 7090, frame: CGRect(x: 100, y: 806, width: 280, height: 22)),
+            focused: false
+        )
+        let tabHoverCard = FrozenWindow(
+            id: 7091, frame: CGRect(x: 180, y: 76, width: 240, height: 110), app: chromeApp,
+            window: WindowInfo(title: nil, id: 7091, frame: CGRect(x: 180, y: 76, width: 240, height: 110)),
+            focused: false
+        )
+
+        // 1. Small unfocused auxiliary bubbles before focused main window -> selects focused mainWin.
+        let withBubbles = SurfaceClient.activationHint(
+            for: chromeApp.pid, in: [statusBubble, tabHoverCard, mainWin, hiddenSameBounds]
+        )
+        XCTAssertEqual(withBubbles?.windowId, 7001)
+        XCTAssertEqual(withBubbles?.focused, true)
+
+        // 2. Unfocused identical-bounds window preceding a focused window -> declines (no fallthrough).
+        let occludedSameBounds = SurfaceClient.activationHint(
+            for: chromeApp.pid, in: [hiddenSameBounds, mainWin]
+        )
+        XCTAssertNil(occludedSameBounds)
+
+        // 3. Large unfocused window (>=50% area) preceding focused window -> declines.
+        let largeOccluding = FrozenWindow(
+            id: 7092, frame: CGRect(x: 120, y: 60, width: 850, height: 650), app: chromeApp,
+            window: WindowInfo(title: "Other", id: 7092, frame: CGRect(x: 120, y: 60, width: 850, height: 650)),
+            focused: false
+        )
+        XCTAssertNil(SurfaceClient.activationHint(for: chromeApp.pid, in: [largeOccluding, mainWin]))
+
+        // 4. Separate unrelated small window far from focused window -> declines.
+        let distantSmall = FrozenWindow(
+            id: 7093, frame: CGRect(x: 1600, y: 600, width: 240, height: 140), app: chromeApp,
+            window: WindowInfo(title: "PiP", id: 7093, frame: CGRect(x: 1600, y: 600, width: 240, height: 140)),
+            focused: false
+        )
+        XCTAssertNil(SurfaceClient.activationHint(for: chromeApp.pid, in: [distantSmall, mainWin]))
+
+        // 5. Unfocused Chrome (no focused window at all) -> declines.
+        XCTAssertNil(SurfaceClient.activationHint(for: chromeApp.pid, in: [statusBubble, hiddenSameBounds]))
+
+        // 6. Focused popup or Incognito in front (index 0 focused) -> returns index 0 (not hidden mainWin);
+        //    Chrome extension then rejects non-normal / unfocused normal window.
+        let focusedFrontPopup = FrozenWindow(
+            id: 8001, frame: CGRect(x: 200, y: 120, width: 500, height: 400), app: chromeApp,
+            window: WindowInfo(title: "Popup", id: 8001, frame: CGRect(x: 200, y: 120, width: 500, height: 400)),
+            focused: true
+        )
+        let mainUnfocused = FrozenWindow(
+            id: 7001, frame: mainFrame, app: chromeApp,
+            window: WindowInfo(title: "Pricing", id: 7001, frame: mainFrame), focused: false
+        )
+        let popupHint = SurfaceClient.activationHint(for: chromeApp.pid, in: [focusedFrontPopup, mainUnfocused])
+        XCTAssertEqual(popupHint?.windowId, 8001)
+    }
+
+    func testSurfaceControlRejectsNonLoopbackAndEmptyFields() {
+        let valid = SurfaceControl(
+            sessionId: "sess-1",
+            activateUrl: "http://127.0.0.1:49100/capture/activate",
+            deactivateUrl: "http://127.0.0.1:49100/capture/deactivate",
+            token: "bearer-1",
+            surfaceKind: "browser"
+        )
+        XCTAssertNotNil(valid.validated)
+
+        let badRemote = SurfaceControl(
+            sessionId: "sess-1",
+            activateUrl: "https://evil.example/capture/activate",
+            deactivateUrl: "http://127.0.0.1:49100/capture/deactivate",
+            token: "bearer-1"
+        )
+        XCTAssertNil(badRemote.validated)
+
+        let badQuery = SurfaceControl(
+            sessionId: "sess-1",
+            activateUrl: "http://127.0.0.1:49100/capture/activate?x=1",
+            deactivateUrl: "http://127.0.0.1:49100/capture/deactivate",
+            token: "bearer-1"
+        )
+        XCTAssertNil(badQuery.validated)
+
+        let badToken = SurfaceControl(
+            sessionId: "sess-1",
+            activateUrl: "http://127.0.0.1:49100/capture/activate",
+            deactivateUrl: "http://127.0.0.1:49100/capture/deactivate",
+            token: "   "
+        )
+        XCTAssertNil(badToken.validated)
+    }
+
+    /// Runs a live on-demand capture round-trip from Swift `SurfaceClient` (`beginCapture` -> 2 live hits ->
+    /// `endCapture`, using production timeouts) to the real built Node `apps/chrome/dist/companion/host.mjs`.
     func testLiveCompanionProcessRoundTripWithSwiftSurfaceClient() async throws {
         let required = ProcessInfo.processInfo.environment["ANNOTATOR_REQUIRE_CHROME_COMPANION_TEST"] == "1"
         let repoRoot = URL(fileURLWithPath: #filePath)
@@ -1094,42 +1257,41 @@ final class ChromeBridgeContractTests: XCTestCase {
             "Bearer token field must never appear in ready frame"
         )
 
-        // Send active surface_update with realistic 88 pt top browser chrome inside 1000x788 window.
-        let surfaceUpdate = CompanionNativeFrameIO.SurfaceUpdateFrame(
-            type: "surface_update",
-            active: true,
-            surface: CompanionNativeFrameIO.SurfacePayload(
-                surfaceId: "chrome-win-1-tab-9",
-                generation: 1,
-                documentGeneration: 1,
-                chromeWindowId: 1,
-                tabId: 9,
-                origin: "https://example.test",
-                pathname: "/pricing",
-                documentUrl: "https://example.test/pricing",
-                label: "Chrome",
-                windowBounds: CompanionNativeFrameIO.RectPayload(x: 100, y: 40, width: 1000, height: 788),
-                frame: CompanionNativeFrameIO.RectPayload(x: 100, y: 128, width: 1000, height: 700),
-                zoom: 1
-            )
-        )
-        try CompanionNativeFrameIO.writeFrame(surfaceUpdate, to: writeFD)
+        let registry = SurfaceRegistry(directory: surfacesDir)
+        // While idle, companion advertises control endpoint ONLY and ZERO active surfaces!
+        XCTAssertTrue(registry.surfaces(for: fakeChromePid).isEmpty, "Idle companion must publish zero surfaces")
+        XCTAssertNotNil(registry.control(for: fakeChromePid), "Idle companion must publish local control endpoint")
 
-        let ack = try CompanionNativeFrameIO.readFrame(CompanionNativeFrameIO.SurfaceAckFrame.self, from: readFD)
-        XCTAssertEqual(ack.type, "surface_ack")
-        XCTAssertEqual(ack.active, true)
-
-        // Responder handles 2 live hits (before reflow and after reflow) within the 150 ms production timeout.
-        // Captures only Sendable Int32 descriptors and delegates to a typed synchronous helper.
+        // Responder handles on-demand activation, 2 live hits (pre/post reflow), and deactivation.
         let responder = Task.detached {
-            try CompanionNativeFrameIO.serveTwoReflowHits(readFD: readFD, writeFD: writeFD)
+            try CompanionNativeFrameIO.serveOnDemandCaptureAndTwoReflowHits(readFD: readFD, writeFD: writeFD)
         }
 
-        let registry = SurfaceRegistry(directory: surfacesDir)
-        // Production timeout budget (0.15 s = 150 ms).
+        // Production timeout budget (0.15 s hit-test, 0.4 s activation).
         let client = SurfaceClient(registry: registry, timeout: SurfaceClient.defaultTimeout)
         let app = AppInfo(name: "Google Chrome", bundleId: "com.google.Chrome", pid: fakeChromePid)
         let window = WindowInfo(title: "Pricing", id: 7001, frame: CGRect(x: 100, y: 40, width: 1000, height: 788))
+        let unfocusedWindow = FrozenWindow(id: window.id, frame: window.frame, app: app, window: window, focused: false)
+
+        // Unfocused frontmost Chrome window must decline to AX without activating Chrome.
+        let unfocusedMap = await client.beginCapture(for: [unfocusedWindow])
+        XCTAssertTrue(unfocusedMap[fakeChromePid]?.isEmpty ?? true, "Unfocused Chrome window must not activate")
+        XCTAssertTrue(registry.surfaces(for: fakeChromePid).isEmpty)
+
+        // Focused frontmost Chrome window activates cleanly even when a small unfocused transient
+        // auxiliary child (e.g. Chrome link-hover status bubble) precedes it in CGWindowList order,
+        // forwarding ONLY the single focused window hint (7001) and never the lower hidden window (7002).
+        let statusBubble = FrozenWindow(
+            id: 7099, frame: CGRect(x: 100, y: 806, width: 260, height: 22), app: app,
+            window: WindowInfo(title: nil, id: 7099, frame: CGRect(x: 100, y: 806, width: 260, height: 22)),
+            focused: false
+        )
+        let frozenWindow = FrozenWindow(id: window.id, frame: window.frame, app: app, window: window, focused: true)
+        let lowerWindow = FrozenWindow(id: 7002, frame: window.frame, app: app, window: WindowInfo(title: "Hidden", id: 7002, frame: window.frame), focused: false)
+        let activatedMap = await client.beginCapture(for: [statusBubble, frozenWindow, lowerWindow])
+        let activatedSurfaces = try XCTUnwrap(activatedMap[fakeChromePid])
+        XCTAssertEqual(activatedSurfaces.count, 1)
+        XCTAssertEqual(activatedSurfaces[0].windowId, 7001, "Window hint ID must bind without JXA")
 
         // Hit 1 (pre-reflow).
         let hitResult1 = await client.hitTest(at: CGPoint(x: 190, y: 208), app: app, window: window)
@@ -1144,16 +1306,24 @@ final class ChromeBridgeContractTests: XCTestCase {
         // Hit 2 (post-reflow: moved + resized button, same fractional anchor).
         let hitResult2 = await client.hitTest(at: CGPoint(x: 400, y: 463), app: app, window: window)
         let target2 = try XCTUnwrap(hitResult2)
-        try await responder.value
         XCTAssertEqual(target2.dom?.selector, "#buy-plan")
         XCTAssertEqual(target2.webAnchor?.fx, 0.25)
         XCTAssertEqual(target2.webAnchor?.fy, 0.75)
         XCTAssertEqual(target2.frame, CGRect(x: 320, y: 418, width: 320, height: 60))
 
-        // Close stdin -> companion deletes manifest -> subsequent lookup falls back cleanly to nil.
+        // Native capture dismissal path (Esc / cancel / selection -> endCapture).
+        await client.endCapture()
+        try await responder.value
+        XCTAssertTrue(registry.surfaces(for: fakeChromePid).isEmpty, "endCapture must revert manifest to idle")
+        XCTAssertNotNil(registry.control(for: fakeChromePid), "Control endpoint must stay ready for next ⌥⌘A")
+        let afterEnd = await client.hitTest(at: CGPoint(x: 190, y: 208), app: app, window: window)
+        XCTAssertNil(afterEnd, "Post-dismissal hit-test must return nil")
+
+        // Close stdin -> companion deletes manifest completely.
         try stdinPipe.fileHandleForWriting.close()
         proc.waitUntilExit()
         XCTAssertTrue(registry.surfaces(for: fakeChromePid).isEmpty)
+        XCTAssertNil(registry.control(for: fakeChromePid))
     }
 
     private static func findNodeExecutable() -> URL? {

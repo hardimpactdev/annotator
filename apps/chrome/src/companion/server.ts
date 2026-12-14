@@ -1,10 +1,13 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { WebAnchor } from "@nckrtl/annotator/web-anchor";
-import type { ChromeSurfaceHit, HitFailureReason } from "../shared/protocol";
+import type { CaptureWindowHint, ChromeSurfaceHit, HitFailureReason } from "../shared/protocol";
 import { isUsableRect, sanitizeDocumentUrl, truncate } from "../shared/sanitize";
 
 const MAX_REQUEST_BODY_BYTES = 4096;
+const MAX_CAPTURE_ID_LENGTH = 128;
+const MAX_WINDOW_HINTS = 16;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 
 export type HitTestQuery = {
     surfaceId: string;
@@ -29,6 +32,28 @@ export type HitTestDispatchResult =
     | { ok: true; hit: ChromeSurfaceHit }
     | { ok: false; reason: HitFailureReason | "timeout" };
 
+export type CaptureActivateRequest = {
+    captureId: string;
+    callerPid?: number;
+    windows: CaptureWindowHint[];
+};
+
+export type CaptureActivateResult =
+    | {
+          active: true;
+          sessionId: string;
+          captureId: string;
+          surfaceId: string;
+          generation: number;
+          windowId?: number;
+      }
+    | {
+          active: false;
+          sessionId: string;
+          captureId: string;
+          reason: string;
+      };
+
 export type LoopbackServerOptions = {
     token: string;
     sessionId: string;
@@ -37,6 +62,8 @@ export type LoopbackServerOptions = {
         query: HitTestQuery,
         surface: ActiveSurfaceContext,
     ) => Promise<HitTestDispatchResult>;
+    onCaptureActivate?: (req: CaptureActivateRequest) => Promise<CaptureActivateResult>;
+    onCaptureDeactivate?: (captureId: string | undefined) => Promise<void>;
 };
 
 function constantTimeEquals(a: string, b: string): boolean {
@@ -45,7 +72,12 @@ function constantTimeEquals(a: string, b: string): boolean {
     return timingSafeEqual(hashA, hashB);
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>): void {
+function sendJson(
+    res: ServerResponse,
+    status: number,
+    body: unknown,
+    extraHeaders?: Record<string, string>,
+): void {
     const data = JSON.stringify(body);
     res.writeHead(status, {
         "Content-Type": "application/json",
@@ -83,6 +115,54 @@ function readBoundedBody(req: IncomingMessage, maxBytes: number): Promise<string
         });
         req.on("error", reject);
     });
+}
+
+function parseOptionalCaptureId(raw: unknown): string | null | undefined {
+    if (raw === undefined) return undefined;
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > MAX_CAPTURE_ID_LENGTH || CONTROL_CHAR_RE.test(trimmed)) {
+        return null;
+    }
+    return trimmed;
+}
+
+function parseWindowHints(raw: unknown): CaptureWindowHint[] | null {
+    if (raw === undefined) return [];
+    if (!Array.isArray(raw)) return null;
+    const hints: CaptureWindowHint[] = [];
+    for (const item of raw.slice(0, MAX_WINDOW_HINTS)) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+        const record = item as Record<string, unknown>;
+        if (!isUsableRect(record.frame)) return null;
+        let windowId: number | undefined;
+        if (record.windowId !== undefined) {
+            if (
+                typeof record.windowId !== "number" ||
+                !Number.isInteger(record.windowId) ||
+                record.windowId <= 0
+            ) {
+                return null;
+            }
+            windowId = record.windowId;
+        }
+        let focused: boolean | undefined;
+        if (record.focused !== undefined) {
+            if (typeof record.focused !== "boolean") return null;
+            focused = record.focused;
+        }
+        hints.push({
+            ...(windowId !== undefined ? { windowId } : {}),
+            ...(focused !== undefined ? { focused } : {}),
+            frame: {
+                x: record.frame.x,
+                y: record.frame.y,
+                width: record.frame.width,
+                height: record.frame.height,
+            },
+        });
+    }
+    return hints;
 }
 
 function validateWebAnchor(anchor: unknown, expectedPathname: string): WebAnchor | undefined {
@@ -171,7 +251,8 @@ export function sanitizeCompanionHit(
 }
 
 /**
- * Loopback-only authenticated HTTP server for Annotator's `POST /hit-test` surface contract.
+ * Loopback-only authenticated HTTP server for Annotator's on-demand capture control
+ * (`POST /capture/activate`, `POST /capture/deactivate`) and `POST /hit-test` contract.
  */
 export class LoopbackHitTestServer {
     private readonly server: Server;
@@ -195,6 +276,14 @@ export class LoopbackHitTestServer {
 
     get hitTestUrl(): string {
         return `http://127.0.0.1:${this.boundPort}/hit-test`;
+    }
+
+    get activateUrl(): string {
+        return `http://127.0.0.1:${this.boundPort}/capture/activate`;
+    }
+
+    get deactivateUrl(): string {
+        return `http://127.0.0.1:${this.boundPort}/capture/deactivate`;
     }
 
     async start(): Promise<number> {
@@ -238,8 +327,13 @@ export class LoopbackHitTestServer {
             return;
         }
 
-        // 3. Enforce exact method and path (no query parameters).
-        if (req.url !== "/hit-test") {
+        // 3. Enforce exact path (no query parameters) and POST method.
+        const route = req.url;
+        if (
+            route !== "/hit-test" &&
+            route !== "/capture/activate" &&
+            route !== "/capture/deactivate"
+        ) {
             sendJson(res, 404, { error: "not_found" });
             return;
         }
@@ -273,7 +367,7 @@ export class LoopbackHitTestServer {
 
         let parsed: Record<string, unknown>;
         try {
-            const value = JSON.parse(rawBody);
+            const value = rawBody.trim() ? JSON.parse(rawBody) : {};
             if (!value || typeof value !== "object" || Array.isArray(value)) {
                 sendJson(res, 400, { error: "invalid_body" });
                 return;
@@ -284,6 +378,78 @@ export class LoopbackHitTestServer {
             return;
         }
 
+        if (route === "/capture/activate") {
+            await this.handleCaptureActivate(parsed, res);
+            return;
+        }
+        if (route === "/capture/deactivate") {
+            await this.handleCaptureDeactivate(parsed, res);
+            return;
+        }
+
+        await this.handleHitTest(parsed, res);
+    }
+
+    private async handleCaptureActivate(
+        parsed: Record<string, unknown>,
+        res: ServerResponse,
+    ): Promise<void> {
+        if (!this.options.onCaptureActivate) {
+            sendJson(res, 501, { error: "not_supported" });
+            return;
+        }
+        const captureId = parseOptionalCaptureId(parsed.captureId);
+        if (captureId === null) {
+            sendJson(res, 400, { error: "invalid_capture_id" });
+            return;
+        }
+        let callerPid: number | undefined;
+        if (parsed.callerPid !== undefined) {
+            if (
+                typeof parsed.callerPid !== "number" ||
+                !Number.isInteger(parsed.callerPid) ||
+                parsed.callerPid <= 0
+            ) {
+                sendJson(res, 400, { error: "invalid_caller_pid" });
+                return;
+            }
+            callerPid = parsed.callerPid;
+        }
+        const windows = parseWindowHints(parsed.windows);
+        if (windows === null) {
+            sendJson(res, 400, { error: "invalid_windows" });
+            return;
+        }
+
+        const result = await this.options.onCaptureActivate({
+            captureId: captureId ?? randomUUID(),
+            ...(callerPid !== undefined ? { callerPid } : {}),
+            windows,
+        });
+        sendJson(res, 200, result);
+    }
+
+    private async handleCaptureDeactivate(
+        parsed: Record<string, unknown>,
+        res: ServerResponse,
+    ): Promise<void> {
+        if (!this.options.onCaptureDeactivate) {
+            sendJson(res, 501, { error: "not_supported" });
+            return;
+        }
+        const captureId = parseOptionalCaptureId(parsed.captureId);
+        if (captureId === null) {
+            sendJson(res, 400, { error: "invalid_capture_id" });
+            return;
+        }
+        await this.options.onCaptureDeactivate(captureId);
+        sendJson(res, 200, { active: false, sessionId: this.options.sessionId });
+    }
+
+    private async handleHitTest(
+        parsed: Record<string, unknown>,
+        res: ServerResponse,
+    ): Promise<void> {
         const surfaceId = typeof parsed.surfaceId === "string" ? parsed.surfaceId.trim() : "";
         const x = parsed.x;
         const y = parsed.y;

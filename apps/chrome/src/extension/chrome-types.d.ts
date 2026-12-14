@@ -54,6 +54,7 @@ declare namespace chrome {
             height?: number;
         }
         function get(windowId: number): Promise<Window>;
+        function getAll(queryOptions?: { windowTypes?: string[] }): Promise<Window[]>;
         function getLastFocused(queryOptions?: { windowTypes?: string[] }): Promise<Window>;
         const onFocusChanged: {
             addListener(callback: (windowId: number) => void): void;
@@ -132,6 +133,7 @@ declare namespace chrome {
         const local: {
             get<T = Record<string, unknown>>(keys?: string | string[] | null): Promise<T>;
             set(items: Record<string, unknown>): Promise<void>;
+            remove(keys: string | string[]): Promise<void>;
         };
     }
 }

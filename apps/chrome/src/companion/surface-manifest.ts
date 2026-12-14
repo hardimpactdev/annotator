@@ -11,6 +11,14 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { isUsableRect, type Rect } from "../shared/sanitize";
 
+export type SurfaceControlEntry = {
+    sessionId: string;
+    activateUrl: string;
+    deactivateUrl: string;
+    token: string;
+    surfaceKind: "browser";
+};
+
 export type SurfaceManifestEntry = {
     id: string;
     label?: string;
@@ -27,13 +35,14 @@ export type SurfaceManifestEntry = {
 export type SurfaceManifestFile = {
     pid: number;
     surfaces: SurfaceManifestEntry[];
+    control?: SurfaceControlEntry;
 };
 
 export function defaultSurfacesDirectory(home = homedir()): string {
     return process.env.ANNOTATOR_SURFACES_DIR || join(home, ".annotator", "surfaces");
 }
 
-function isLoopbackHitTestUrl(raw: string): boolean {
+function isLoopbackHttpUrl(raw: string): boolean {
     try {
         const parsed = new URL(raw);
         if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
@@ -67,52 +76,32 @@ export class SurfaceManifestWriter {
         this.filePath = join(this.directory, `${this.chromePid}.json`);
     }
 
-    write(entry: SurfaceManifestEntry): void {
-        if (!entry.id.trim() || !entry.token.trim()) {
-            throw new Error("Surface manifest entry requires non-empty id and token");
+    private validateControl(control: SurfaceControlEntry): SurfaceControlEntry {
+        if (control.sessionId !== this.sessionId) {
+            throw new Error("Surface control sessionId mismatch");
         }
-        if (entry.sessionId !== this.sessionId) {
-            throw new Error("Surface manifest entry sessionId mismatch");
+        if (!control.token.trim()) {
+            throw new Error("Surface control requires a non-empty token");
         }
-        if (!Number.isInteger(entry.generation) || entry.generation < 0) {
-            throw new Error("Surface manifest entry requires nonnegative integer generation");
+        if (!isLoopbackHttpUrl(control.activateUrl) || !isLoopbackHttpUrl(control.deactivateUrl)) {
+            throw new Error("Surface control requires loopback activateUrl and deactivateUrl");
         }
-        if (!isUsableRect(entry.frame)) {
-            throw new Error("Surface manifest entry requires a usable frame");
-        }
-        if (!isLoopbackHitTestUrl(entry.hitTestUrl)) {
-            throw new Error("Surface manifest entry requires a loopback hitTestUrl");
-        }
+        return {
+            sessionId: control.sessionId,
+            activateUrl: control.activateUrl,
+            deactivateUrl: control.deactivateUrl,
+            token: control.token,
+            surfaceKind: "browser",
+        };
+    }
 
+    private writeAtomicPayload(payload: SurfaceManifestFile): void {
         mkdirSync(this.directory, { recursive: true, mode: 0o700 });
         try {
             chmodSync(this.directory, 0o700);
         } catch {
             // Best-effort directory permissions.
         }
-
-        const payload: SurfaceManifestFile = {
-            pid: this.chromePid,
-            surfaces: [
-                {
-                    id: entry.id,
-                    ...(entry.label ? { label: entry.label } : {}),
-                    ...(entry.windowId !== undefined ? { windowId: entry.windowId } : {}),
-                    frame: {
-                        x: entry.frame.x,
-                        y: entry.frame.y,
-                        width: entry.frame.width,
-                        height: entry.frame.height,
-                    },
-                    hitTestUrl: entry.hitTestUrl,
-                    token: entry.token,
-                    sessionId: entry.sessionId,
-                    generation: entry.generation,
-                    surfaceKind: "browser",
-                    ...(entry.zIndex !== undefined ? { zIndex: entry.zIndex } : {}),
-                },
-            ],
-        };
 
         const tmpPath = join(
             this.directory,
@@ -134,6 +123,63 @@ export class SurfaceManifestWriter {
     }
 
     /**
+     * Writes an idle manifest advertising only local on-demand capture control
+     * (`surfaces: []`) with zero page URLs, frames, or tab metadata.
+     */
+    writeIdle(control: SurfaceControlEntry): void {
+        const validatedControl = this.validateControl(control);
+        this.writeAtomicPayload({
+            pid: this.chromePid,
+            surfaces: [],
+            control: validatedControl,
+        });
+    }
+
+    write(entry: SurfaceManifestEntry, control?: SurfaceControlEntry): void {
+        if (!entry.id.trim() || !entry.token.trim()) {
+            throw new Error("Surface manifest entry requires non-empty id and token");
+        }
+        if (entry.sessionId !== this.sessionId) {
+            throw new Error("Surface manifest entry sessionId mismatch");
+        }
+        if (!Number.isInteger(entry.generation) || entry.generation < 0) {
+            throw new Error("Surface manifest entry requires nonnegative integer generation");
+        }
+        if (!isUsableRect(entry.frame)) {
+            throw new Error("Surface manifest entry requires a usable frame");
+        }
+        if (!isLoopbackHttpUrl(entry.hitTestUrl)) {
+            throw new Error("Surface manifest entry requires a loopback hitTestUrl");
+        }
+
+        const validatedControl = control ? this.validateControl(control) : undefined;
+        const payload: SurfaceManifestFile = {
+            pid: this.chromePid,
+            surfaces: [
+                {
+                    id: entry.id,
+                    ...(entry.label ? { label: entry.label } : {}),
+                    ...(entry.windowId !== undefined ? { windowId: entry.windowId } : {}),
+                    frame: {
+                        x: entry.frame.x,
+                        y: entry.frame.y,
+                        width: entry.frame.width,
+                        height: entry.frame.height,
+                    },
+                    hitTestUrl: entry.hitTestUrl,
+                    token: entry.token,
+                    sessionId: entry.sessionId,
+                    generation: entry.generation,
+                    surfaceKind: "browser",
+                    ...(entry.zIndex !== undefined ? { zIndex: entry.zIndex } : {}),
+                },
+            ],
+            ...(validatedControl ? { control: validatedControl } : {}),
+        };
+        this.writeAtomicPayload(payload);
+    }
+
+    /**
      * Removes `<chromePid>.json` only if it belongs to this companion's `sessionId`.
      * Never deletes a manifest owned by a newer companion session.
      */
@@ -146,10 +192,11 @@ export class SurfaceManifestWriter {
         }
         try {
             const parsed = JSON.parse(raw) as Partial<SurfaceManifestFile>;
-            const ownedByUs =
-                parsed.pid === this.chromePid &&
+            const ownedBySurface =
                 Array.isArray(parsed.surfaces) &&
                 parsed.surfaces.some((s) => s && s.sessionId === this.sessionId);
+            const ownedByControl = parsed.control?.sessionId === this.sessionId;
+            const ownedByUs = parsed.pid === this.chromePid && (ownedBySurface || ownedByControl);
             if (!ownedByUs) return false;
         } catch {
             return false;

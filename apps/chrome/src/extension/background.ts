@@ -2,6 +2,7 @@ import {
     NATIVE_HOST_NAME,
     PROTOCOL_VERSION,
     SURFACE_ID_PREFIX,
+    type CaptureWindowHint,
     type CompanionToExtensionMessage,
     type ExtensionToCompanionMessage,
     type HitFailureReason,
@@ -17,22 +18,21 @@ import {
     type Rect,
 } from "../shared/sanitize";
 import { validateViewportGeometry, viewportFramesMatch } from "../shared/viewport";
+import { selectTargetWindow, type WindowCandidate } from "../shared/window-selection";
 import { runDomHitTest } from "./probe-runner";
 
 const STORAGE_KEYS = {
     enabled: "bridgeEnabled",
-    allowedOrigins: "allowedOrigins",
+    legacyAllowedOrigins: "allowedOrigins",
 } as const;
+
+const FOCUS_RECONNECT_COOLDOWN_MS = 30_000;
 
 type PopupRequest =
     | { type: "popup_get_state"; currentOrigin?: string | null }
-    | { type: "popup_set_enabled"; enabled: boolean }
-    | { type: "popup_allow_origin"; origin: string }
-    | { type: "popup_revoke_origin"; origin: string }
-    | { type: "popup_resync" };
+    | { type: "popup_set_enabled"; enabled: boolean };
 
 let bridgeEnabled = true;
-let allowedOrigins: string[] = [];
 let initialized = false;
 
 let port: chrome.runtime.Port | null = null;
@@ -42,30 +42,15 @@ let companionChromePid: number | null = null;
 let lastNativeError: string | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectAttempts = 0;
+let lastFocusReconnectAt = 0;
 
+let captureActive = false;
+let activeCaptureId: string | null = null;
 let generation = 0;
 let documentGeneration = 0;
-let syncSequence = 0;
+let activationSequence = 0;
 let currentSurface: SurfaceStateDescriptor | null = null;
-let lastBoundWindowId: number | null = null;
 let lastDeclineReason: string | null = null;
-let recoveryTimer: ReturnType<typeof setTimeout> | null = null;
-
-function clearRecoveryTimer(): void {
-    if (recoveryTimer !== null) {
-        clearTimeout(recoveryTimer);
-        recoveryTimer = null;
-    }
-}
-
-function scheduleViewportRecovery(): void {
-    clearRecoveryTimer();
-    if (!bridgeEnabled || allowedOrigins.length === 0) return;
-    recoveryTimer = setTimeout(() => {
-        recoveryTimer = null;
-        void syncActiveSurface("viewport-recovery");
-    }, 500);
-}
 
 function extractWindowBounds(win: chrome.windows.Window): Rect | undefined {
     if (
@@ -80,22 +65,39 @@ function extractWindowBounds(win: chrome.windows.Window): Rect | undefined {
     return undefined;
 }
 
+function toWindowCandidate(win: chrome.windows.Window): WindowCandidate | null {
+    if (typeof win.id !== "number") return null;
+    return {
+        id: win.id,
+        focused: win.focused === true,
+        incognito: win.incognito === true,
+        type: win.type,
+        state: win.state,
+        bounds: extractWindowBounds(win),
+    };
+}
+
 async function loadState(): Promise<void> {
     if (initialized) return;
     const stored = await chrome.storage.local.get<{
         bridgeEnabled?: unknown;
         allowedOrigins?: unknown;
-    }>([STORAGE_KEYS.enabled, STORAGE_KEYS.allowedOrigins]);
+    }>([STORAGE_KEYS.enabled, STORAGE_KEYS.legacyAllowedOrigins]);
     bridgeEnabled = typeof stored.bridgeEnabled === "boolean" ? stored.bridgeEnabled : true;
-    const rawOrigins = Array.isArray(stored.allowedOrigins) ? stored.allowedOrigins : [];
-    allowedOrigins = Array.from(new Set(rawOrigins.filter(isValidOrigin))).sort();
+    // Upgrade migration from 0.1.0: drop obsolete per-site allowlist gate and remove stored origins.
+    if (stored.allowedOrigins !== undefined) {
+        try {
+            await chrome.storage.local.remove(STORAGE_KEYS.legacyAllowedOrigins);
+        } catch {
+            // Best-effort cleanup of legacy storage key.
+        }
+    }
     initialized = true;
 }
 
 async function saveState(): Promise<void> {
     await chrome.storage.local.set({
         [STORAGE_KEYS.enabled]: bridgeEnabled,
-        [STORAGE_KEYS.allowedOrigins]: allowedOrigins,
     });
 }
 
@@ -107,13 +109,6 @@ async function hasHostPermission(origin: string): Promise<boolean> {
     } catch {
         return false;
     }
-}
-
-async function isOriginAuthorized(origin: string): Promise<boolean> {
-    if (!bridgeEnabled) return false;
-    if (!isValidOrigin(origin)) return false;
-    if (!allowedOrigins.includes(origin)) return false;
-    return hasHostPermission(origin);
 }
 
 function sendToCompanion(message: ExtensionToCompanionMessage): boolean {
@@ -136,7 +131,7 @@ function clearReconnectTimer(): void {
 
 function scheduleReconnect(): void {
     clearReconnectTimer();
-    if (!bridgeEnabled || allowedOrigins.length === 0) return;
+    if (!bridgeEnabled) return;
     if (reconnectAttempts >= 5) return;
     const delayMs = Math.min(10_000, 500 * 2 ** reconnectAttempts);
     reconnectAttempts += 1;
@@ -146,8 +141,19 @@ function scheduleReconnect(): void {
     }, delayMs);
 }
 
+function resetLocalCaptureState(bumpGeneration: boolean): void {
+    activationSequence += 1;
+    if (bumpGeneration && currentSurface !== null) {
+        generation += 1;
+    }
+    captureActive = false;
+    activeCaptureId = null;
+    currentSurface = null;
+}
+
 function disconnectCompanion(): void {
     clearReconnectTimer();
+    resetLocalCaptureState(true);
     const activePort = port;
     port = null;
     companionConnected = false;
@@ -162,9 +168,8 @@ function disconnectCompanion(): void {
     }
 }
 
-function ensureCompanionConnected(forceForStatus = false): boolean {
-    if (!bridgeEnabled && !forceForStatus) return false;
-    if (!forceForStatus && allowedOrigins.length === 0) return false;
+function ensureCompanionConnected(): boolean {
+    if (!bridgeEnabled) return false;
     if (port) return true;
 
     clearReconnectTimer();
@@ -184,6 +189,7 @@ function ensureCompanionConnected(forceForStatus = false): boolean {
                 companionSessionId = null;
                 companionChromePid = null;
                 lastNativeError = err;
+                resetLocalCaptureState(true);
                 scheduleReconnect();
             }
         });
@@ -202,13 +208,19 @@ function ensureCompanionConnected(forceForStatus = false): boolean {
     }
 }
 
-function clearActiveSurface(reason: string, bumpDocument = false): void {
+/**
+ * Invalidates an active capture surface mid-capture. Strictly a no-op while idle so no
+ * background signaling or URL/tab state ever leaves Chrome when Annotator is inactive.
+ */
+function invalidateActiveSurface(reason: string, bumpDocument = false): void {
+    if (!captureActive && currentSurface === null) return;
+    const capId = activeCaptureId;
     const hadSurface = currentSurface !== null;
+    activationSequence += 1;
+    captureActive = false;
+    activeCaptureId = null;
     currentSurface = null;
     lastDeclineReason = reason;
-    if (reason !== "ambiguous_viewport") {
-        clearRecoveryTimer();
-    }
     if (hadSurface) {
         generation += 1;
         if (bumpDocument) documentGeneration += 1;
@@ -216,11 +228,15 @@ function clearActiveSurface(reason: string, bumpDocument = false): void {
     sendToCompanion({
         type: "surface_update",
         active: false,
+        ...(capId ? { captureId: capId } : {}),
         reason,
     });
 }
 
-async function runIsolatedProbe(tabId: number, input: ProbeInput): Promise<ProbeResult | null> {
+async function runIsolatedProbe(
+    tabId: number,
+    input: ProbeInput,
+): Promise<{ status: "ok"; result: ProbeResult } | { status: "denied" } | { status: "error" }> {
     try {
         const results = await chrome.scripting.executeScript({
             target: { tabId },
@@ -229,72 +245,132 @@ async function runIsolatedProbe(tabId: number, input: ProbeInput): Promise<Probe
             args: [input],
         });
         const first = results[0]?.result;
-        if (!first || typeof first !== "object") return null;
-        return first;
-    } catch {
-        return null;
+        if (!first || typeof first !== "object") return { status: "error" };
+        return { status: "ok", result: first };
+    } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (/cannot access|permission|missing host|extensions gallery|restricted|tab was closed/i.test(msg)) {
+            return { status: "denied" };
+        }
+        return { status: "error" };
     }
 }
 
-async function resolveForegroundWindow(): Promise<chrome.windows.Window | null> {
+async function resolveTargetWindow(
+    targetWindows?: CaptureWindowHint[],
+): Promise<
+    | { ok: true; win: chrome.windows.Window; matchedWindowId?: number }
+    | { ok: false; reason: string }
+> {
+    let lastFocusedWin: chrome.windows.Window | null = null;
+    let normalWins: chrome.windows.Window[] = [];
     try {
-        const win = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
-        if (!win || typeof win.id !== "number") return null;
-        if (win.incognito || win.state === "minimized") return null;
-        return win;
+        const [last, allNormal] = await Promise.all([
+            chrome.windows.getLastFocused(),
+            chrome.windows.getAll({ windowTypes: ["normal"] }),
+        ]);
+        lastFocusedWin = last ?? null;
+        normalWins = Array.isArray(allNormal) ? allNormal : [];
     } catch {
-        return null;
+        return { ok: false, reason: "no-window" };
     }
+
+    const decision = selectTargetWindow({
+        targetWindows,
+        lastFocused: lastFocusedWin ? toWindowCandidate(lastFocusedWin) : null,
+        normalWindows: normalWins
+            .map(toWindowCandidate)
+            .filter((item): item is WindowCandidate => item !== null),
+    });
+    if (!decision.ok) {
+        return decision;
+    }
+
+    const chosen =
+        normalWins.find((w) => w.id === decision.windowId) ??
+        (lastFocusedWin?.id === decision.windowId ? lastFocusedWin : undefined);
+    if (!chosen || typeof chosen.id !== "number") {
+        return { ok: false, reason: "no-window" };
+    }
+    return {
+        ok: true,
+        win: chosen,
+        ...(decision.matchedCgWindowId !== undefined
+            ? { matchedWindowId: decision.matchedCgWindowId }
+            : {}),
+    };
 }
 
-async function syncActiveSurface(reason: string, bumpDocument = false): Promise<void> {
+async function handleCaptureActivate(
+    req: Extract<CompanionToExtensionMessage, { type: "capture_activate" }>,
+): Promise<void> {
     await loadState();
-    const seq = ++syncSequence;
+    const seq = ++activationSequence;
+
+    const replyInactive = (reason: string) => {
+        if (seq === activationSequence) {
+            if (currentSurface !== null) generation += 1;
+            captureActive = false;
+            activeCaptureId = null;
+            currentSurface = null;
+            lastDeclineReason = reason;
+        }
+        sendToCompanion({
+            type: "capture_activated",
+            requestId: req.requestId,
+            captureId: req.captureId,
+            active: false,
+            reason,
+        });
+    };
 
     if (!bridgeEnabled) {
-        clearActiveSurface("paused", bumpDocument);
-        disconnectCompanion();
+        replyInactive("paused");
         return;
     }
 
-    if (allowedOrigins.length === 0) {
-        clearActiveSurface("no-allowed-sites", bumpDocument);
+    const resolved = await resolveTargetWindow(req.targetWindows);
+    if (seq !== activationSequence) return;
+    if (!resolved.ok || typeof resolved.win.id !== "number") {
+        replyInactive(resolved.ok ? "no-window" : resolved.reason);
         return;
     }
-
-    const win = await resolveForegroundWindow();
-    if (seq !== syncSequence) return;
-    if (!win || typeof win.id !== "number") {
-        clearActiveSurface("no-window", bumpDocument);
-        return;
-    }
-    lastBoundWindowId = win.id;
+    const win = resolved.win;
+    const winId = resolved.win.id;
+    const matchedWindowId = resolved.matchedWindowId;
 
     let activeTabs: chrome.tabs.Tab[];
     try {
-        activeTabs = await chrome.tabs.query({ active: true, windowId: win.id });
+        activeTabs = await chrome.tabs.query({ active: true, windowId: winId });
     } catch {
-        clearActiveSurface("tab-query-failed", bumpDocument);
+        replyInactive("tab-query-failed");
         return;
     }
-    if (seq !== syncSequence) return;
+    if (seq !== activationSequence) return;
 
     const tab = activeTabs[0];
     if (!tab || typeof tab.id !== "number" || tab.incognito) {
-        clearActiveSurface("no-eligible-tab", bumpDocument);
+        replyInactive("no-eligible-tab");
+        return;
+    }
+
+    if (typeof tab.url !== "string" || !tab.url.trim()) {
+        // Without the broad `tabs` permission, Chrome hides `tab.url` on restricted pages
+        // and sites where the user withheld or revoked host access.
+        replyInactive("permission_denied");
         return;
     }
 
     const cleanUrl = sanitizeDocumentUrl(tab.url);
     if (!cleanUrl) {
-        clearActiveSurface("unsupported-url", bumpDocument);
+        replyInactive("unsupported-url");
         return;
     }
 
-    const authorized = await isOriginAuthorized(cleanUrl.origin);
-    if (seq !== syncSequence) return;
-    if (!authorized) {
-        clearActiveSurface("origin-not-allowed", bumpDocument);
+    const permitted = await hasHostPermission(cleanUrl.origin);
+    if (seq !== activationSequence) return;
+    if (!permitted) {
+        replyInactive("permission_denied");
         return;
     }
 
@@ -305,22 +381,28 @@ async function syncActiveSurface(reason: string, bumpDocument = false): Promise<
     } catch {
         zoom = 1;
     }
-    if (seq !== syncSequence) return;
+    if (seq !== activationSequence) return;
 
     const outerWindowBounds = extractWindowBounds(win);
-    const measured = await runIsolatedProbe(tab.id, {
+    const probeOutcome = await runIsolatedProbe(tab.id, {
         mode: "measure",
         expectedOrigin: cleanUrl.origin,
         zoom,
         ...(outerWindowBounds ? { windowBounds: outerWindowBounds } : {}),
     });
-    if (seq !== syncSequence) return;
-    if (!measured || !measured.ok || measured.kind !== "measure") {
-        const decline = measured && !measured.ok ? measured.reason : "measure-failed";
-        clearActiveSurface(decline, bumpDocument);
-        if (decline === "ambiguous_viewport") {
-            scheduleViewportRecovery();
-        }
+    if (seq !== activationSequence) return;
+    if (probeOutcome.status === "denied") {
+        replyInactive("permission_denied");
+        return;
+    }
+    if (probeOutcome.status !== "ok") {
+        replyInactive("measure-failed");
+        return;
+    }
+    const measured = probeOutcome.result;
+    if (!measured.ok || measured.kind !== "measure") {
+        const decline = !measured.ok ? measured.reason : "measure-failed";
+        replyInactive(decline);
         return;
     }
 
@@ -333,63 +415,55 @@ async function syncActiveSurface(reason: string, bumpDocument = false): Promise<
         visualViewportScale: measured.visualViewportScale,
     });
     if (!validated.ok) {
-        clearActiveSurface(validated.reason, bumpDocument);
-        if (validated.reason === "ambiguous_viewport") {
-            scheduleViewportRecovery();
-        }
+        replyInactive(validated.reason);
         return;
     }
-    clearRecoveryTimer();
-    lastDeclineReason = null;
-    const frame = validated.frame;
 
-    const prev = currentSurface;
-    const sameDocument =
-        prev !== null &&
-        prev.chromeWindowId === win.id &&
-        prev.tabId === tab.id &&
-        prev.origin === measured.origin &&
-        prev.pathname === measured.pathname;
-    const sameGeometry =
-        sameDocument &&
-        prev !== null &&
-        Math.abs(prev.frame.x - frame.x) < 1 &&
-        Math.abs(prev.frame.y - frame.y) < 1 &&
-        Math.abs(prev.frame.width - frame.width) < 1 &&
-        Math.abs(prev.frame.height - frame.height) < 1 &&
-        Math.abs(prev.zoom - zoom) < 0.001;
-
-    if (sameGeometry && !bumpDocument && reason !== "companion-ready") {
+    if (!bridgeEnabled || seq !== activationSequence) {
+        replyInactive("superseded");
         return;
     }
 
     generation += 1;
-    if (!sameDocument || bumpDocument) {
-        documentGeneration += 1;
-    }
+    documentGeneration += 1;
+    lastDeclineReason = null;
 
     const surface: SurfaceStateDescriptor = {
-        surfaceId: `${SURFACE_ID_PREFIX}win-${win.id}-tab-${tab.id}`,
+        surfaceId: `${SURFACE_ID_PREFIX}win-${winId}-tab-${tab.id}`,
         generation,
         documentGeneration,
-        chromeWindowId: win.id,
+        chromeWindowId: winId,
         tabId: tab.id,
         origin: measured.origin,
         pathname: measured.pathname,
         documentUrl: measured.documentUrl,
         label: "Chrome",
         windowBounds,
-        frame,
+        frame: validated.frame,
         zoom,
     };
+
+    captureActive = true;
+    activeCaptureId = req.captureId;
     currentSurface = surface;
 
-    ensureCompanionConnected();
     sendToCompanion({
-        type: "surface_update",
+        type: "capture_activated",
+        requestId: req.requestId,
+        captureId: req.captureId,
         active: true,
         surface,
+        ...(matchedWindowId !== undefined ? { matchedWindowId } : {}),
     });
+}
+
+function handleCaptureDeactivate(
+    req: Extract<CompanionToExtensionMessage, { type: "capture_deactivate" }>,
+): void {
+    if (req.captureId && activeCaptureId && req.captureId !== activeCaptureId) {
+        return;
+    }
+    resetLocalCaptureState(true);
 }
 
 async function handleHitTestRequest(
@@ -406,11 +480,14 @@ async function handleHitTestRequest(
 
     await loadState();
     const expected = currentSurface;
-    if (!bridgeEnabled || !expected) {
-        replyError("stale");
-        return;
-    }
-    if (req.surfaceId !== expected.surfaceId || req.generation !== expected.generation) {
+    if (
+        !bridgeEnabled ||
+        !captureActive ||
+        !expected ||
+        activeCaptureId !== req.captureId ||
+        req.surfaceId !== expected.surfaceId ||
+        req.generation !== expected.generation
+    ) {
         replyError("stale");
         return;
     }
@@ -423,32 +500,37 @@ async function handleHitTestRequest(
             chrome.windows.get(expected.chromeWindowId),
         ]);
     } catch {
-        clearActiveSurface("tab-missing", true);
+        invalidateActiveSurface("tab-missing", true);
         replyError("stale");
         return;
     }
 
     if (!tab.active || tab.windowId !== expected.chromeWindowId || tab.incognito || win.incognito) {
-        clearActiveSurface("tab-inactive", true);
+        invalidateActiveSurface("tab-inactive", true);
         replyError("stale");
         return;
     }
     if (win.state === "minimized") {
-        clearActiveSurface("window-minimized");
+        invalidateActiveSurface("window-minimized");
         replyError("stale");
+        return;
+    }
+
+    if (typeof tab.url !== "string" || !tab.url.trim()) {
+        invalidateActiveSurface("origin-revoked", true);
+        replyError("unauthorized");
         return;
     }
 
     const liveUrl = sanitizeDocumentUrl(tab.url);
     if (!liveUrl || liveUrl.origin !== expected.origin || liveUrl.pathname !== expected.pathname) {
-        clearActiveSurface("url-changed", true);
-        void syncActiveSurface("url-changed", true);
+        invalidateActiveSurface("url-changed", true);
         replyError("stale");
         return;
     }
 
-    if (!(await isOriginAuthorized(expected.origin))) {
-        clearActiveSurface("origin-revoked", true);
+    if (!(await hasHostPermission(expected.origin))) {
+        invalidateActiveSurface("origin-revoked", true);
         replyError("unauthorized");
         return;
     }
@@ -461,21 +543,19 @@ async function handleHitTestRequest(
         liveZoom = expected.zoom;
     }
     if (Math.abs(liveZoom - expected.zoom) > 0.001) {
-        clearActiveSurface("zoom-changed");
-        void syncActiveSurface("zoom-changed");
+        invalidateActiveSurface("zoom-changed");
         replyError("stale");
         return;
     }
 
     const liveWindowBounds = extractWindowBounds(win);
     if (liveWindowBounds && !viewportFramesMatch(liveWindowBounds, expected.windowBounds)) {
-        clearActiveSurface("window-bounds-changed");
-        void syncActiveSurface("window-bounds-changed");
+        invalidateActiveSurface("window-bounds-changed");
         replyError("stale");
         return;
     }
 
-    const result = await runIsolatedProbe(expected.tabId, {
+    const probeOutcome = await runIsolatedProbe(expected.tabId, {
         mode: "hit",
         expectedOrigin: expected.origin,
         expectedPathname: expected.pathname,
@@ -488,6 +568,8 @@ async function handleHitTestRequest(
     });
 
     if (
+        !captureActive ||
+        activeCaptureId !== req.captureId ||
         !currentSurface ||
         currentSurface.surfaceId !== expected.surfaceId ||
         currentSurface.generation !== expected.generation
@@ -496,18 +578,25 @@ async function handleHitTestRequest(
         return;
     }
 
-    if (!result) {
+    if (probeOutcome.status === "denied") {
+        invalidateActiveSurface("origin-revoked", true);
+        replyError("unauthorized");
+        return;
+    }
+    if (probeOutcome.status !== "ok") {
         replyError("error");
         return;
     }
+
+    const result = probeOutcome.result;
     if (!result.ok) {
         replyError(result.reason);
         if (result.reason === "ambiguous_viewport") {
-            clearActiveSurface("ambiguous_viewport");
-            scheduleViewportRecovery();
+            invalidateActiveSurface("ambiguous_viewport");
         } else if (result.reason === "stale") {
-            clearActiveSurface("probe-stale", true);
-            void syncActiveSurface("probe-stale", true);
+            invalidateActiveSurface("probe-stale", true);
+        } else if (result.reason === "unauthorized") {
+            invalidateActiveSurface("origin-revoked", true);
         }
         return;
     }
@@ -540,123 +629,61 @@ async function handleCompanionMessage(raw: unknown): Promise<void> {
             companionChromePid = typeof msg.chromePid === "number" ? msg.chromePid : null;
             lastNativeError = null;
             reconnectAttempts = 0;
-            await syncActiveSurface("companion-ready");
+            // Stay completely idle on connect: zero tab queries, zero executeScript, zero URLs sent.
             break;
         case "ping":
             sendToCompanion({ type: "pong", ts: typeof msg.ts === "number" ? msg.ts : Date.now() });
             break;
+        case "capture_activate":
+            await handleCaptureActivate(msg);
+            break;
+        case "capture_deactivate":
+            handleCaptureDeactivate(msg);
+            break;
         case "hit_test_request":
             await handleHitTestRequest(msg);
             break;
-        case "surface_ack":
-            break;
-    }
-}
-
-async function pruneRevokedOrigins(): Promise<void> {
-    await loadState();
-    const kept: string[] = [];
-    let changed = false;
-    for (const origin of allowedOrigins) {
-        if (await hasHostPermission(origin)) {
-            kept.push(origin);
-        } else {
-            changed = true;
-        }
-    }
-    if (changed) {
-        allowedOrigins = kept;
-        await saveState();
     }
 }
 
 async function handlePopupMessage(request: PopupRequest): Promise<unknown> {
     await loadState();
-    await pruneRevokedOrigins();
 
     switch (request.type) {
         case "popup_get_state": {
             if (bridgeEnabled && !port) {
-                ensureCompanionConnected(true);
+                reconnectAttempts = 0;
+                ensureCompanionConnected();
             }
             const currentOrigin =
                 request.currentOrigin && isValidOrigin(request.currentOrigin)
                     ? request.currentOrigin
                     : null;
-            const currentOriginAllowed = currentOrigin
-                ? await isOriginAuthorized(currentOrigin)
+            const currentOriginPermitted = currentOrigin
+                ? await hasHostPermission(currentOrigin)
                 : false;
             return {
                 bridgeEnabled,
-                allowedOrigins,
                 connected: companionConnected,
+                captureActive,
                 lastError: lastNativeError,
                 extensionId: chrome.runtime.id,
-                activeSurface: currentSurface
-                    ? {
-                          origin: currentSurface.origin,
-                          pathname: currentSurface.pathname,
-                          generation: currentSurface.generation,
-                      }
-                    : null,
+                extensionVersion: chrome.runtime.getManifest().version,
                 declineReason: lastDeclineReason,
-                currentOriginAllowed,
+                currentOriginPermitted,
             };
         }
         case "popup_set_enabled": {
             bridgeEnabled = Boolean(request.enabled);
             await saveState();
             if (!bridgeEnabled) {
-                clearActiveSurface("paused");
+                invalidateActiveSurface("paused");
                 disconnectCompanion();
             } else {
-                ensureCompanionConnected(true);
-                await syncActiveSurface("resumed");
+                reconnectAttempts = 0;
+                ensureCompanionConnected();
             }
             return { ok: true, bridgeEnabled };
-        }
-        case "popup_allow_origin": {
-            const origin = request.origin;
-            if (!isValidOrigin(origin)) return { ok: false, error: "Unsupported site origin." };
-            const granted = await hasHostPermission(origin);
-            if (!granted) return { ok: false, error: "Site access was not granted." };
-            if (!allowedOrigins.includes(origin)) {
-                allowedOrigins = [...allowedOrigins, origin].sort();
-                await saveState();
-            }
-            ensureCompanionConnected();
-            await syncActiveSurface("origin-allowed", true);
-            return { ok: true, allowedOrigins };
-        }
-        case "popup_revoke_origin": {
-            const origin = request.origin;
-            allowedOrigins = allowedOrigins.filter((item) => item !== origin);
-            await saveState();
-            const pattern = originPermissionPattern(origin);
-            const stillUsedByAnotherPort =
-                pattern !== null &&
-                allowedOrigins.some((other) => originPermissionPattern(other) === pattern);
-            if (pattern && !stillUsedByAnotherPort) {
-                try {
-                    await chrome.permissions.remove({ origins: [pattern] });
-                } catch {
-                    // Ignore already-removed permissions.
-                }
-            }
-            if (currentSurface?.origin === origin) {
-                clearActiveSurface("origin-revoked", true);
-            }
-            if (allowedOrigins.length === 0) {
-                clearActiveSurface("no-allowed-sites", true);
-            } else {
-                await syncActiveSurface("origin-revoked");
-            }
-            return { ok: true, allowedOrigins };
-        }
-        case "popup_resync": {
-            ensureCompanionConnected(true);
-            await syncActiveSurface("manual-resync");
-            return { ok: true };
         }
     }
 }
@@ -679,76 +706,101 @@ chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
     return true;
 });
 
+// Active-capture invalidation listeners only. While Annotator is idle, every listener returns
+// immediately without querying tabs, inspecting URLs, or executing scripts.
 chrome.windows.onFocusChanged.addListener((windowId) => {
     if (windowId === chrome.windows.WINDOW_ID_NONE) return;
-    if (currentSurface && currentSurface.chromeWindowId !== windowId) {
-        clearActiveSurface("window-switched", true);
+    if (captureActive && currentSurface && currentSurface.chromeWindowId !== windowId) {
+        invalidateActiveSurface("window-switched", true);
+        return;
     }
-    void syncActiveSurface("window-focus-changed", true);
+    // Gentle reconnect retry if the companion was installed after Chrome launched (zero tab/URL reads).
+    if (
+        bridgeEnabled &&
+        !port &&
+        reconnectTimer === null &&
+        Date.now() - lastFocusReconnectAt >= FOCUS_RECONNECT_COOLDOWN_MS
+    ) {
+        lastFocusReconnectAt = Date.now();
+        reconnectAttempts = 0;
+        ensureCompanionConnected();
+    }
 });
 
 chrome.windows.onBoundsChanged.addListener((win) => {
-    if (typeof win.id !== "number") return;
-    if (win.state === "minimized" && currentSurface?.chromeWindowId === win.id) {
-        clearActiveSurface("window-minimized");
+    if (!captureActive || !currentSurface || typeof win.id !== "number") return;
+    if (currentSurface.chromeWindowId !== win.id) return;
+    if (win.state === "minimized") {
+        invalidateActiveSurface("window-minimized");
         return;
     }
-    if (currentSurface?.chromeWindowId === win.id || lastBoundWindowId === win.id) {
-        void syncActiveSurface("window-bounds-changed");
+    const nextBounds = extractWindowBounds(win);
+    if (nextBounds && !viewportFramesMatch(nextBounds, currentSurface.windowBounds)) {
+        invalidateActiveSurface("window-bounds-changed");
     }
 });
 
 chrome.windows.onRemoved.addListener((windowId) => {
-    if (currentSurface?.chromeWindowId === windowId) {
-        clearActiveSurface("window-closed", true);
+    if (!captureActive || !currentSurface) return;
+    if (currentSurface.chromeWindowId === windowId) {
+        invalidateActiveSurface("window-closed", true);
     }
-    void syncActiveSurface("window-closed", true);
 });
 
 chrome.tabs.onActivated.addListener((info) => {
-    if (currentSurface && currentSurface.tabId !== info.tabId) {
-        clearActiveSurface("tab-switched", true);
+    if (!captureActive || !currentSurface) return;
+    if (currentSurface.chromeWindowId === info.windowId && currentSurface.tabId !== info.tabId) {
+        invalidateActiveSurface("tab-switched", true);
     }
-    void syncActiveSurface("tab-activated", true);
 });
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-    const affectsCurrent = currentSurface?.tabId === tabId;
-    if (affectsCurrent && (changeInfo.status === "loading" || changeInfo.url !== undefined)) {
-        clearActiveSurface("navigating", true);
-    }
-    if (tab.active && (changeInfo.status === "complete" || changeInfo.url !== undefined)) {
-        void syncActiveSurface("tab-updated", changeInfo.url !== undefined || changeInfo.status === "complete");
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (!captureActive || !currentSurface) return;
+    if (
+        currentSurface.tabId === tabId &&
+        (changeInfo.status === "loading" || changeInfo.url !== undefined)
+    ) {
+        invalidateActiveSurface("navigating", true);
     }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-    if (currentSurface?.tabId === tabId) {
-        clearActiveSurface("tab-closed", true);
+    if (!captureActive || !currentSurface) return;
+    if (currentSurface.tabId === tabId) {
+        invalidateActiveSurface("tab-closed", true);
     }
-    void syncActiveSurface("tab-closed", true);
 });
 
 chrome.tabs.onZoomChange.addListener((info) => {
-    if (currentSurface?.tabId === info.tabId) {
-        void syncActiveSurface("zoom-changed");
+    if (!captureActive || !currentSurface) return;
+    if (currentSurface.tabId === info.tabId) {
+        invalidateActiveSurface("zoom-changed");
     }
 });
 
 chrome.permissions.onRemoved.addListener(() => {
-    void pruneRevokedOrigins().then(() => syncActiveSurface("permission-removed", true));
+    if (!captureActive || !currentSurface) return;
+    const activeOrigin = currentSurface.origin;
+    void hasHostPermission(activeOrigin).then((permitted) => {
+        if (!permitted && captureActive && currentSurface?.origin === activeOrigin) {
+            invalidateActiveSurface("origin-revoked", true);
+        }
+    });
 });
 
-chrome.permissions.onAdded.addListener(() => {
-    void syncActiveSurface("permission-added");
-});
+async function boot(): Promise<void> {
+    await loadState();
+    if (bridgeEnabled) {
+        ensureCompanionConnected();
+    }
+}
 
 chrome.runtime.onInstalled.addListener(() => {
-    void loadState().then(() => pruneRevokedOrigins()).then(() => syncActiveSurface("installed"));
+    void boot();
 });
 
 chrome.runtime.onStartup.addListener(() => {
-    void loadState().then(() => pruneRevokedOrigins()).then(() => syncActiveSurface("startup"));
+    void boot();
 });
 
-void loadState().then(() => pruneRevokedOrigins()).then(() => syncActiveSurface("boot"));
+void boot();

@@ -6,6 +6,12 @@ export const PROTOCOL_VERSION = 1;
 export const MAX_NATIVE_MESSAGE_BYTES = 64 * 1024;
 export const SURFACE_ID_PREFIX = "chrome-";
 
+export type CaptureWindowHint = {
+    windowId?: number;
+    frame: Rect;
+    focused?: boolean;
+};
+
 export type SurfaceStateDescriptor = {
     surfaceId: string;
     generation: number;
@@ -58,13 +64,24 @@ export type ExtensionToCompanionMessage =
           extensionVersion: string;
       }
     | {
-          type: "surface_update";
+          type: "capture_activated";
+          requestId: string;
+          captureId: string;
           active: true;
           surface: SurfaceStateDescriptor;
+          matchedWindowId?: number;
+      }
+    | {
+          type: "capture_activated";
+          requestId: string;
+          captureId: string;
+          active: false;
+          reason: string;
       }
     | {
           type: "surface_update";
           active: false;
+          captureId?: string;
           reason: string;
       }
     | {
@@ -92,14 +109,20 @@ export type CompanionToExtensionMessage =
           chromePid: number;
       }
     | {
-          type: "surface_ack";
-          active: boolean;
-          generation: number;
-          windowId?: number;
+          type: "capture_activate";
+          requestId: string;
+          captureId: string;
+          targetWindows?: CaptureWindowHint[];
+      }
+    | {
+          type: "capture_deactivate";
+          captureId: string;
+          reason: string;
       }
     | {
           type: "hit_test_request";
           requestId: string;
+          captureId: string;
           surfaceId: string;
           generation: number;
           localX: number;

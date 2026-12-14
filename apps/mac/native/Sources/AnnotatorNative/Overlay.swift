@@ -85,8 +85,11 @@ final class OverlayController {
             guard session == generation else { return }
             let mapped = recorded.windows.filter { $0.target != nil }
             emit(["type": "log", "message": "Mapped \(mapped.count) windows, \(mapped.map(\.elements.count).reduce(0, +)) elements in \(Int(Date().timeIntervalSince(started) * 1000)) ms"])
-            let manifests = await surfaces.snapshot(for: recorded.windows)
-            guard session == generation else { return }
+            let manifests = await surfaces.beginCapture(for: recorded.windows)
+            guard session == generation else {
+                await surfaces.endCapture()
+                return
+            }
             let captured: [Capture.Still]
             do {
                 captured = try await Capture.stills()
@@ -94,7 +97,10 @@ final class OverlayController {
                 captured = []
                 emit(["type": "log", "message": "The screen did not freeze: \(error)"])
             }
-            guard session == generation else { return }
+            guard session == generation else {
+                await surfaces.endCapture()
+                return
+            }
             preparing = false
             frozen = recorded
             frozenSurfaces = manifests
@@ -124,6 +130,8 @@ final class OverlayController {
         frozenSurfaces = [:]
         passive = false
         NSCursor.arrow.set()
+        let surfaces = self.surfaces
+        Task { await surfaces.endCapture() }
     }
 
     /// Annotator ended selection. With `keepBackdrop`, a frozen screen stays behind the comment.
@@ -144,7 +152,17 @@ final class OverlayController {
         watchdog.activity()
         state = .hovering(nil)
         redraw()
-        mouseMoved()
+        let session = generation
+        let windows = frozen.windows
+        Task {
+            let manifests = await surfaces.beginCapture(for: windows)
+            guard session == generation else {
+                await surfaces.endCapture()
+                return
+            }
+            frozenSurfaces = manifests
+            if case .hovering = state { mouseMoved() }
+        }
     }
 
     // MARK: - Events from the panels
@@ -290,6 +308,8 @@ final class OverlayController {
             passive = true
             watchdog.stop()
             queuedPoint = nil
+            let surfaces = self.surfaces
+            Task { await surfaces.endCapture() }
         }
         state = .frozen(target)
         redraw()

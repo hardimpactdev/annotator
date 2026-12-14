@@ -13,10 +13,12 @@ public struct FrozenWindow: Sendable, Equatable {
     public var elements: [Target]
     /// A menu or flyout. It closes once the comment panel takes focus, so only the map can answer for it.
     public var menu: Bool
+    /// Whether this window was the focused macOS app's focused window when annotate mode started.
+    public var focused: Bool
 
     public init(
         id: UInt32, frame: CGRect, app: AppInfo? = nil, window: WindowInfo? = nil,
-        target: Target? = nil, elements: [Target] = [], menu: Bool = false
+        target: Target? = nil, elements: [Target] = [], menu: Bool = false, focused: Bool = false
     ) {
         self.id = id
         self.frame = frame
@@ -25,6 +27,7 @@ public struct FrozenWindow: Sendable, Equatable {
         self.target = target
         self.elements = elements
         self.menu = menu
+        self.focused = focused
     }
 }
 

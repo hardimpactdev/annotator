@@ -168,7 +168,7 @@ describe("Native Messaging framing", () => {
 });
 
 describe("Surface manifest writer", () => {
-    it("writes atomic 0600 manifests and clears only its own session", () => {
+    it("writes atomic 0600 idle and active manifests and clears only its own session", () => {
         const dir = mkdtempSync(join(tmpdir(), "annotator-chrome-manifest-"));
         try {
             const w1 = new SurfaceManifestWriter({
@@ -176,17 +176,34 @@ describe("Surface manifest writer", () => {
                 chromePid: 43210,
                 sessionId: "sess-1",
             });
-            w1.write({
-                id: "chrome-win-1-tab-2",
-                label: "Chrome",
-                windowId: 77,
-                frame: { x: 100, y: 120, width: 1000, height: 700 },
-                hitTestUrl: "http://127.0.0.1:45678/hit-test",
-                token: "synthetic-token",
+            const control1 = {
                 sessionId: "sess-1",
-                generation: 3,
+                activateUrl: "http://127.0.0.1:45678/capture/activate",
+                deactivateUrl: "http://127.0.0.1:45678/capture/deactivate",
+                token: "synthetic-token",
                 surfaceKind: "browser",
-            });
+            };
+            w1.writeIdle(control1);
+            const idleData = JSON.parse(readFileSync(w1.filePath, "utf8"));
+            assert.equal(idleData.pid, 43210);
+            assert.deepEqual(idleData.surfaces, []);
+            assert.equal(idleData.control.sessionId, "sess-1");
+            assert.equal(idleData.control.surfaceKind, "browser");
+
+            w1.write(
+                {
+                    id: "chrome-win-1-tab-2",
+                    label: "Chrome",
+                    windowId: 77,
+                    frame: { x: 100, y: 120, width: 1000, height: 700 },
+                    hitTestUrl: "http://127.0.0.1:45678/hit-test",
+                    token: "synthetic-token",
+                    sessionId: "sess-1",
+                    generation: 3,
+                    surfaceKind: "browser",
+                },
+                control1,
+            );
 
             const st = statSync(w1.filePath);
             assert.equal(st.mode & 0o777, 0o600);
@@ -196,20 +213,19 @@ describe("Surface manifest writer", () => {
             assert.equal(data.surfaces[0].windowId, 77);
             assert.equal(data.surfaces[0].generation, 3);
             assert.equal(data.surfaces[0].surfaceKind, "browser");
+            assert.equal(data.control.activateUrl, control1.activateUrl);
 
-            // Newer session overwrites the file; older session must NOT delete it.
+            // Newer session overwrites the file (idle); older session must NOT delete it.
             const w2 = new SurfaceManifestWriter({
                 directory: dir,
                 chromePid: 43210,
                 sessionId: "sess-2",
             });
-            w2.write({
-                id: "chrome-win-1-tab-2",
-                frame: { x: 100, y: 120, width: 1000, height: 700 },
-                hitTestUrl: "http://127.0.0.1:45679/hit-test",
-                token: "synthetic-token-2",
+            w2.writeIdle({
                 sessionId: "sess-2",
-                generation: 1,
+                activateUrl: "http://127.0.0.1:45679/capture/activate",
+                deactivateUrl: "http://127.0.0.1:45679/capture/deactivate",
+                token: "synthetic-token-2",
                 surfaceKind: "browser",
             });
             assert.equal(w1.clear(), false);
@@ -428,23 +444,54 @@ describe("Loopback hit-test server security and stale-hit denial", () => {
 });
 
 describe("Native companion stdio round-trip and clean teardown", () => {
-    it("publishes manifest, proxies hit tests, and removes manifest on EOF", async () => {
+    it("stays idle with zero URLs, activates on demand, proxies hit tests, deactivates cleanly, and removes manifest on EOF", async () => {
         const surfacesDir = mkdtempSync(join(tmpdir(), "annotator-chrome-host-"));
         const extToHost = new PassThrough();
         const hostToExt = new PassThrough();
+        let windowResolverCalls = 0;
         const host = new NativeCompanionHost({
             stdin: extToHost,
             stdout: hostToExt,
             surfacesDir,
             chromePid: 54321,
-            windowIdResolver: async () => 9001,
+            windowIdResolver: async () => {
+                windowResolverCalls += 1;
+                return 9001;
+            },
         });
 
         const hostMessages = [];
+        let hitRequestsReceived = 0;
+        let deactivateRequestsReceived = 0;
         attachNativeReader(hostToExt, {
             onMessage: (msg) => {
                 hostMessages.push(msg);
-                if (msg.type === "hit_test_request") {
+                if (msg.type === "capture_activate") {
+                    writeNativeMessage(extToHost, {
+                        type: "capture_activated",
+                        requestId: msg.requestId,
+                        captureId: msg.captureId,
+                        active: true,
+                        matchedWindowId: msg.targetWindows?.[0]?.windowId,
+                        surface: {
+                            surfaceId: "chrome-win-1-tab-2",
+                            generation: 1,
+                            documentGeneration: 1,
+                            chromeWindowId: 1,
+                            tabId: 2,
+                            origin: "https://example.test",
+                            pathname: "/demo",
+                            documentUrl: "https://example.test/demo",
+                            label: "Chrome",
+                            windowBounds: { x: 0, y: 25, width: 1200, height: 800 },
+                            frame: { x: 0, y: 113, width: 1200, height: 712 },
+                            zoom: 1,
+                        },
+                    });
+                } else if (msg.type === "capture_deactivate") {
+                    deactivateRequestsReceived += 1;
+                } else if (msg.type === "hit_test_request") {
+                    hitRequestsReceived += 1;
                     writeNativeMessage(extToHost, {
                         type: "hit_test_response",
                         requestId: msg.requestId,
@@ -470,38 +517,102 @@ describe("Native companion stdio round-trip and clean teardown", () => {
             assert.equal(hostMessages[0].chromePid, 54321);
             assert.equal("token" in hostMessages[0], false, "Bearer token must never be sent to extension");
 
-            writeNativeMessage(extToHost, {
-                type: "surface_update",
-                active: true,
-                surface: {
-                    surfaceId: "chrome-win-1-tab-2",
-                    generation: 1,
-                    documentGeneration: 1,
-                    chromeWindowId: 1,
-                    tabId: 2,
-                    origin: "https://example.test",
-                    pathname: "/demo",
-                    documentUrl: "https://example.test/demo",
-                    label: "Chrome",
-                    windowBounds: { x: 0, y: 25, width: 1200, height: 800 },
-                    frame: { x: 0, y: 113, width: 1200, height: 712 },
-                    zoom: 1,
-                },
-            });
-
-            await new Promise((r) => setTimeout(r, 30));
+            // Idle manifest has surfaces: [] and control block, zero page URLs.
             assert.equal(existsSync(host.manifestPath), true);
-            const manifest = JSON.parse(readFileSync(host.manifestPath, "utf8"));
-            assert.equal(manifest.surfaces[0].windowId, 9001);
+            const idleManifest = JSON.parse(readFileSync(host.manifestPath, "utf8"));
+            assert.deepEqual(idleManifest.surfaces, []);
+            assert.equal(idleManifest.control.sessionId, host.sessionId);
+            assert.equal(idleManifest.control.surfaceKind, "browser");
+            assert.equal(JSON.stringify(idleManifest).includes("example.test"), false);
 
-            const url = new URL(manifest.surfaces[0].hitTestUrl);
+            const controlUrl = new URL(idleManifest.control.activateUrl);
+            const authHeaders = {
+                Host: controlUrl.host,
+                Authorization: `Bearer ${idleManifest.control.token}`,
+                "Content-Type": "application/json",
+            };
+
+            // Control endpoints enforce Origin, Host, method, and Bearer auth identically to /hit-test.
+            assert.equal(
+                (
+                    await httpRequest({
+                        port: Number(controlUrl.port),
+                        path: "/capture/activate",
+                        headers: { ...authHeaders, Origin: "https://evil.test" },
+                        body: "{}",
+                    })
+                ).status,
+                403,
+            );
+            assert.equal(
+                (
+                    await httpRequest({
+                        port: Number(controlUrl.port),
+                        path: "/capture/activate",
+                        headers: { Host: controlUrl.host, "Content-Type": "application/json" },
+                        body: "{}",
+                    })
+                ).status,
+                401,
+            );
+            assert.equal(
+                (
+                    await httpRequest({
+                        port: Number(controlUrl.port),
+                        path: "/capture/deactivate",
+                        method: "GET",
+                        headers: authHeaders,
+                    })
+                ).status,
+                405,
+            );
+
+            // Hit-test while idle must be rejected (409) without dispatching to extension.
+            const idleHitRes = await httpRequest({
+                port: Number(controlUrl.port),
+                path: "/hit-test",
+                headers: authHeaders,
+                body: JSON.stringify({
+                    surfaceId: "chrome-win-1-tab-2",
+                    x: 40,
+                    y: 150,
+                    localX: 40,
+                    localY: 37,
+                }),
+            });
+            assert.equal(idleHitRes.status, 409);
+            assert.equal(hitRequestsReceived, 0);
+
+            // Activate on demand with matching window hint -> reuses windowId without JXA spawn!
+            const actRes = await httpRequest({
+                port: Number(controlUrl.port),
+                path: "/capture/activate",
+                headers: authHeaders,
+                body: JSON.stringify({
+                    captureId: "cap-1",
+                    callerPid: process.pid,
+                    windows: [
+                        {
+                            windowId: 7777,
+                            frame: { x: 0, y: 25, width: 1200, height: 800 },
+                        },
+                    ],
+                }),
+            });
+            assert.equal(actRes.status, 200);
+            const actBody = JSON.parse(actRes.body);
+            assert.equal(actBody.active, true);
+            assert.equal(actBody.windowId, 7777);
+            assert.equal(windowResolverCalls, 0);
+
+            const activeManifest = JSON.parse(readFileSync(host.manifestPath, "utf8"));
+            assert.equal(activeManifest.surfaces.length, 1);
+            assert.equal(activeManifest.surfaces[0].windowId, 7777);
+
             const res = await httpRequest({
-                port: Number(url.port),
-                headers: {
-                    Host: url.host,
-                    Authorization: `Bearer ${manifest.surfaces[0].token}`,
-                    "Content-Type": "application/json",
-                },
+                port: Number(controlUrl.port),
+                path: "/hit-test",
+                headers: authHeaders,
                 body: JSON.stringify({
                     surfaceId: "chrome-win-1-tab-2",
                     x: 40,
@@ -518,6 +629,45 @@ describe("Native companion stdio round-trip and clean teardown", () => {
             assert.equal(hit.sessionId, host.sessionId);
             assert.equal(hit.generation, 1);
 
+            // Stale deactivate for another captureId must NOT tear down cap-1.
+            await httpRequest({
+                port: Number(controlUrl.port),
+                path: "/capture/deactivate",
+                headers: authHeaders,
+                body: JSON.stringify({ captureId: "cap-old" }),
+            });
+            assert.equal(
+                JSON.parse(readFileSync(host.manifestPath, "utf8")).surfaces.length,
+                1,
+            );
+
+            // Deactivate cap-1 -> reverts manifest to idle (surfaces: []) and stops hit testing.
+            const deactRes = await httpRequest({
+                port: Number(controlUrl.port),
+                path: "/capture/deactivate",
+                headers: authHeaders,
+                body: JSON.stringify({ captureId: "cap-1" }),
+            });
+            assert.equal(deactRes.status, 200);
+            const postDeactManifest = JSON.parse(readFileSync(host.manifestPath, "utf8"));
+            assert.deepEqual(postDeactManifest.surfaces, []);
+            assert.equal(postDeactManifest.control.sessionId, host.sessionId);
+            assert.equal(deactivateRequestsReceived, 1);
+
+            const afterDeactHit = await httpRequest({
+                port: Number(controlUrl.port),
+                path: "/hit-test",
+                headers: authHeaders,
+                body: JSON.stringify({
+                    surfaceId: "chrome-win-1-tab-2",
+                    x: 40,
+                    y: 150,
+                    localX: 40,
+                    localY: 37,
+                }),
+            });
+            assert.equal(afterDeactHit.status, 409);
+
             extToHost.end();
             await new Promise((r) => setTimeout(r, 30));
             assert.equal(existsSync(host.manifestPath), false);
@@ -527,7 +677,7 @@ describe("Native companion stdio round-trip and clean teardown", () => {
         }
     });
 
-    it("preserves 409 ambiguous_viewport and clears manifest when hit_test_response and surface_update(active:false) coalesce in one chunk", async () => {
+    it("preserves 409 ambiguous_viewport and reverts manifest to idle when hit_test_response and surface_update(active:false) coalesce in one chunk", async () => {
         const surfacesDir = mkdtempSync(join(tmpdir(), "annotator-chrome-coalesce-"));
         const extToHost = new PassThrough();
         const hostToExt = new PassThrough();
@@ -542,7 +692,28 @@ describe("Native companion stdio round-trip and clean teardown", () => {
         try {
             attachNativeReader(hostToExt, {
                 onMessage: (msg) => {
-                    if (msg.type === "hit_test_request") {
+                    if (msg.type === "capture_activate") {
+                        writeNativeMessage(extToHost, {
+                            type: "capture_activated",
+                            requestId: msg.requestId,
+                            captureId: msg.captureId,
+                            active: true,
+                            surface: {
+                                surfaceId: "chrome-win-1-tab-2",
+                                generation: 1,
+                                documentGeneration: 1,
+                                chromeWindowId: 1,
+                                tabId: 2,
+                                origin: "https://example.test",
+                                pathname: "/demo",
+                                documentUrl: "https://example.test/demo",
+                                label: "Chrome",
+                                windowBounds: { x: 0, y: 25, width: 1200, height: 800 },
+                                frame: { x: 0, y: 113, width: 1200, height: 712 },
+                                zoom: 1,
+                            },
+                        });
+                    } else if (msg.type === "hit_test_request") {
                         // Deliver both frames in a single Buffer write to force synchronous coalescing
                         // before server.ts's post-await microtask checks activeAfter.
                         const coalesced = Buffer.concat([
@@ -555,6 +726,7 @@ describe("Native companion stdio round-trip and clean teardown", () => {
                             encodeNativeMessage({
                                 type: "surface_update",
                                 active: false,
+                                captureId: msg.captureId,
                                 reason: "ambiguous_viewport",
                             }),
                         ]);
@@ -566,37 +738,27 @@ describe("Native companion stdio round-trip and clean teardown", () => {
             });
 
             await host.start();
-            writeNativeMessage(extToHost, {
-                type: "surface_update",
-                active: true,
-                surface: {
-                    surfaceId: "chrome-win-1-tab-2",
-                    generation: 1,
-                    documentGeneration: 1,
-                    chromeWindowId: 1,
-                    tabId: 2,
-                    origin: "https://example.test",
-                    pathname: "/demo",
-                    documentUrl: "https://example.test/demo",
-                    label: "Chrome",
-                    windowBounds: { x: 0, y: 25, width: 1200, height: 800 },
-                    frame: { x: 0, y: 113, width: 1200, height: 712 },
-                    zoom: 1,
-                },
-            });
+            const idle = JSON.parse(readFileSync(host.manifestPath, "utf8"));
+            const controlUrl = new URL(idle.control.activateUrl);
+            const authHeaders = {
+                Host: controlUrl.host,
+                Authorization: `Bearer ${idle.control.token}`,
+                "Content-Type": "application/json",
+            };
 
-            await new Promise((r) => setTimeout(r, 30));
-            assert.equal(existsSync(host.manifestPath), true);
-            const manifest = JSON.parse(readFileSync(host.manifestPath, "utf8"));
-            const url = new URL(manifest.surfaces[0].hitTestUrl);
+            const actRes = await httpRequest({
+                port: Number(controlUrl.port),
+                path: "/capture/activate",
+                headers: authHeaders,
+                body: JSON.stringify({ captureId: "cap-coalesce" }),
+            });
+            assert.equal(actRes.status, 200);
+            assert.equal(JSON.parse(actRes.body).active, true);
 
             const res = await httpRequest({
-                port: Number(url.port),
-                headers: {
-                    Host: url.host,
-                    Authorization: `Bearer ${manifest.surfaces[0].token}`,
-                    "Content-Type": "application/json",
-                },
+                port: Number(controlUrl.port),
+                path: "/hit-test",
+                headers: authHeaders,
                 body: JSON.stringify({
                     surfaceId: "chrome-win-1-tab-2",
                     x: 40,
@@ -609,11 +771,84 @@ describe("Native companion stdio round-trip and clean teardown", () => {
             });
             assert.equal(res.status, 409);
             assert.equal(JSON.parse(res.body).error, "ambiguous_viewport");
-            assert.equal(
-                existsSync(host.manifestPath),
-                false,
-                "Coalesced surface_update(active:false) must still clear the manifest",
+            const reverted = JSON.parse(readFileSync(host.manifestPath, "utf8"));
+            assert.deepEqual(
+                reverted.surfaces,
+                [],
+                "Coalesced surface_update(active:false) must revert manifest to idle surfaces: []",
             );
+            assert.equal(reverted.control.sessionId, host.sessionId);
+        } finally {
+            await host.stop();
+            rmSync(surfacesDir, { recursive: true, force: true });
+        }
+    });
+
+    it("auto-deactivates back to idle when the capture lease expires", async () => {
+        const surfacesDir = mkdtempSync(join(tmpdir(), "annotator-chrome-lease-"));
+        const extToHost = new PassThrough();
+        const hostToExt = new PassThrough();
+        const host = new NativeCompanionHost({
+            stdin: extToHost,
+            stdout: hostToExt,
+            surfacesDir,
+            chromePid: 54323,
+            captureLeaseMs: 80,
+            windowIdResolver: async () => 9003,
+        });
+
+        let leaseDeactivated = false;
+        attachNativeReader(hostToExt, {
+            onMessage: (msg) => {
+                if (msg.type === "capture_activate") {
+                    writeNativeMessage(extToHost, {
+                        type: "capture_activated",
+                        requestId: msg.requestId,
+                        captureId: msg.captureId,
+                        active: true,
+                        surface: {
+                            surfaceId: "chrome-win-1-tab-2",
+                            generation: 1,
+                            documentGeneration: 1,
+                            chromeWindowId: 1,
+                            tabId: 2,
+                            origin: "https://example.test",
+                            pathname: "/demo",
+                            documentUrl: "https://example.test/demo",
+                            label: "Chrome",
+                            windowBounds: { x: 0, y: 25, width: 1200, height: 800 },
+                            frame: { x: 0, y: 113, width: 1200, height: 712 },
+                            zoom: 1,
+                        },
+                    });
+                } else if (msg.type === "capture_deactivate" && msg.reason === "lease_expired") {
+                    leaseDeactivated = true;
+                }
+            },
+            onError: () => {},
+            onEnd: () => {},
+        });
+
+        try {
+            await host.start();
+            const idle = JSON.parse(readFileSync(host.manifestPath, "utf8"));
+            const controlUrl = new URL(idle.control.activateUrl);
+            const actRes = await httpRequest({
+                port: Number(controlUrl.port),
+                path: "/capture/activate",
+                headers: {
+                    Host: controlUrl.host,
+                    Authorization: `Bearer ${idle.control.token}`,
+                    "Content-Type": "application/json",
+                },
+                body: JSON.stringify({ captureId: "cap-lease" }),
+            });
+            assert.equal(actRes.status, 200);
+            assert.equal(JSON.parse(readFileSync(host.manifestPath, "utf8")).surfaces.length, 1);
+
+            await new Promise((r) => setTimeout(r, 150));
+            assert.equal(leaseDeactivated, true);
+            assert.deepEqual(JSON.parse(readFileSync(host.manifestPath, "utf8")).surfaces, []);
         } finally {
             await host.stop();
             rmSync(surfacesDir, { recursive: true, force: true });
@@ -658,18 +893,38 @@ describe("Install, status, uninstall, and versioned packaging", () => {
             ]);
             assert.equal(nativeManifest.path, installed.launcherPath);
 
-            // Seed one Chrome surface and one non-Chrome surface.
+            // Seed one active Chrome surface, one idle Chrome bridge manifest, and one non-Chrome surface.
             new SurfaceManifestWriter({
                 directory: surfacesDir,
                 chromePid: 11111,
                 sessionId: "s-chrome",
-            }).write({
-                id: "chrome-win-1-tab-1",
-                frame: { x: 0, y: 0, width: 400, height: 300 },
-                hitTestUrl: "http://127.0.0.1:40000/hit-test",
-                token: "super-secret-do-not-print",
-                sessionId: "s-chrome",
-                generation: 1,
+            }).write(
+                {
+                    id: "chrome-win-1-tab-1",
+                    frame: { x: 0, y: 0, width: 400, height: 300 },
+                    hitTestUrl: "http://127.0.0.1:40000/hit-test",
+                    token: "super-secret-do-not-print",
+                    sessionId: "s-chrome",
+                    generation: 1,
+                    surfaceKind: "browser",
+                },
+                {
+                    sessionId: "s-chrome",
+                    activateUrl: "http://127.0.0.1:40000/capture/activate",
+                    deactivateUrl: "http://127.0.0.1:40000/capture/deactivate",
+                    token: "super-secret-do-not-print",
+                    surfaceKind: "browser",
+                },
+            );
+            new SurfaceManifestWriter({
+                directory: surfacesDir,
+                chromePid: 11112,
+                sessionId: "s-chrome-idle",
+            }).writeIdle({
+                sessionId: "s-chrome-idle",
+                activateUrl: "http://127.0.0.1:40002/capture/activate",
+                deactivateUrl: "http://127.0.0.1:40002/capture/deactivate",
+                token: "another-secret-do-not-print",
                 surfaceKind: "browser",
             });
             const nonChromePath = join(surfacesDir, "22222.json");
@@ -690,13 +945,15 @@ describe("Install, status, uninstall, and versioned packaging", () => {
 
             const status = readBridgeStatus({ manifestDir, surfacesDir });
             assert.equal(status.installed, true);
+            assert.equal(status.readyChromeBridges.length, 2);
             assert.equal(status.activeChromeSurfaces.length, 1);
             assert.equal(JSON.stringify(status).includes("super-secret"), false);
+            assert.equal(JSON.stringify(status).includes("another-secret"), false);
 
             const removed = uninstallBridge({ installDir, manifestDir, surfacesDir });
             assert.equal(removed.removedManifest, true);
             assert.equal(removed.removedInstallDir, true);
-            assert.equal(removed.removedSurfaceFiles.length, 1);
+            assert.equal(removed.removedSurfaceFiles.length, 2);
             assert.equal(existsSync(nonChromePath), true, "Must preserve non-Chrome surfaces");
         } finally {
             rmSync(tempRoot, { recursive: true, force: true });
@@ -862,17 +1119,21 @@ describe("Self-contained probe bundle integrity", () => {
         const reconstructed = new Function(`return (${runDomHitTest.toString()})`)();
         assert.equal(typeof reconstructed, "function");
 
-        // Verify least-privilege MV3 manifest invariants.
+        // Verify MV3 manifest invariants (one-time http/https access, no <all_urls>, no tabs, no incognito, no content scripts).
         const manifest = JSON.parse(
             readFileSync(join(chromeAppDir, "dist", "extension", "manifest.json"), "utf8"),
         );
         assert.equal(manifest.manifest_version, 3);
+        assert.equal(manifest.version, "0.2.0");
         assert.equal(manifest.incognito, "not_allowed");
-        assert.equal(manifest.host_permissions, undefined);
+        assert.deepEqual(manifest.host_permissions, ["http://*/*", "https://*/*"]);
+        assert.equal(manifest.optional_host_permissions, undefined);
         assert.equal(manifest.content_scripts, undefined);
         assert.equal(manifest.externally_connectable, undefined);
         assert.equal(manifest.web_accessible_resources, undefined);
         assert.equal(manifest.permissions.includes("tabs"), false);
-        assert.deepEqual(manifest.optional_host_permissions, ["http://*/*", "https://*/*"]);
+        assert.equal(manifest.permissions.includes("nativeMessaging"), true);
+        assert.equal(manifest.permissions.includes("scripting"), true);
+        assert.equal(manifest.permissions.includes("storage"), true);
     });
 });

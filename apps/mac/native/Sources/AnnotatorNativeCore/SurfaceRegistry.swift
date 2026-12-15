@@ -627,6 +627,83 @@ public struct ResolvedTarget: Sendable, Equatable {
     }
 }
 
+/// How `SurfaceClient.diagnoseActivationHint` selected a single activation window hint.
+public enum ActivationHintSource: String, Sendable, Equatable {
+    case axFocused = "ax_focused"
+    case frontmostCG = "frontmost_cg"
+}
+
+/// Fixed diagnostic outcome of `SurfaceClient.diagnoseActivationHint`.
+public enum ActivationHintOutcome: Sendable, Equatable {
+    case invalidPid
+    case noFocusedWindow
+    case conflictingAXFocus
+    case occludedByPrecedingWindow
+    case hint(SurfaceWindowHint, source: ActivationHintSource)
+}
+
+/// Fixed allowlisted bridge decline codes (arbitrary response strings collapse to `.other`).
+public enum ControlDeclineCode: String, Sendable, Equatable {
+    case windowNotFocused = "window_not_focused"
+    case windowBoundsMismatch = "window_bounds_mismatch"
+    case windowAmbiguous = "window_ambiguous"
+    case windowMinimized = "window_minimized"
+    case incognitoWindow = "incognito_window"
+    case nonNormalWindow = "non_normal_window"
+    case noWindow = "no_window"
+    case noEligibleTab = "no_eligible_tab"
+    case permissionDenied = "permission_denied"
+    case unsupportedUrl = "unsupported_url"
+    case ambiguousViewport = "ambiguous_viewport"
+    case paused = "paused"
+    case timeout = "timeout"
+    case invalidSurface = "invalid_surface"
+    case other = "other"
+
+    public init(bridgeReason raw: String?) {
+        switch raw {
+        case "window-not-focused": self = .windowNotFocused
+        case "window-bounds-mismatch": self = .windowBoundsMismatch
+        case "window-ambiguous": self = .windowAmbiguous
+        case "window-minimized": self = .windowMinimized
+        case "incognito-window": self = .incognitoWindow
+        case "non-normal-window": self = .nonNormalWindow
+        case "no-window": self = .noWindow
+        case "no-eligible-tab": self = .noEligibleTab
+        case "permission_denied": self = .permissionDenied
+        case "unsupported-url": self = .unsupportedUrl
+        case "ambiguous_viewport": self = .ambiguousViewport
+        case "paused": self = .paused
+        case "timeout": self = .timeout
+        case "invalid_surface": self = .invalidSurface
+        default: self = .other
+        }
+    }
+}
+
+/// Fixed diagnostic outcome of a single loopback `/capture/activate` request.
+public enum ControlActivateOutcome: Sendable, Equatable {
+    case active
+    case declined(ControlDeclineCode)
+    case httpError
+    case timeout
+    case transportError
+    case invalidResponse
+    case invalidRequest
+
+    var logCode: String {
+        switch self {
+        case .active: return "ok"
+        case .declined(let code): return "declined_\(code.rawValue)"
+        case .httpError: return "http_error"
+        case .timeout: return "timeout"
+        case .transportError: return "transport_error"
+        case .invalidResponse: return "invalid_response"
+        case .invalidRequest: return "invalid_request"
+        }
+    }
+}
+
 /// Calls per-PID offscreen surface hit-test endpoints over loopback HTTP with a short timeout.
 /// Any error, timeout, redirect, or invalid response returns `nil` so callers fall back cleanly to AX.
 public actor SurfaceClient {
@@ -653,10 +730,19 @@ public actor SurfaceClient {
 
     private struct ActivationResponse: Decodable, Sendable {
         var active: Bool
+        var reason: String?
+    }
+
+    private enum ControlFetchResult: Sendable {
+        case response(Data, Int)
+        case transportError
+        case timeout
     }
 
     private var recentFailures: [String: FailureRecord] = [:]
     private var activeCaptures: [ActiveCaptureLease] = []
+    /// Bounded, privacy-safe diagnostic summary of the most recent `beginCapture(for:)` call.
+    public private(set) var lastCaptureDiagnostic: String = ""
 
     public init(
         registry: SurfaceRegistry = SurfaceRegistry(),
@@ -684,31 +770,108 @@ public actor SurfaceClient {
         return Dictionary(uniqueKeysWithValues: pids.map { ($0, registry.surfaces(for: $0)) })
     }
 
-    /// Selects the single activation window hint for `pid` from front-to-back `windows`.
-    /// Requires a positively AX-focused window (`focused == true`). Skips only small unfocused
-    /// transient auxiliary child windows (such as Chrome's link-hover status bubble, tab hover card,
-    /// or download bubble) attached to that focused window; never falls through past an equal-bounds,
-    /// large, or unrelated window to a hidden regular window.
-    public static func activationHint(for pid: Int32, in windows: [FrozenWindow]) -> SurfaceWindowHint? {
-        guard pid > 0 else { return nil }
-        let owned = windows.filter { $0.app?.pid == pid && !$0.menu && Geometry.isUsable($0.frame) }
-        guard let focusedIndex = owned.firstIndex(where: \.focused) else { return nil }
-        let focusedWindow = owned[focusedIndex]
-        for preceding in owned[..<focusedIndex] {
-            guard isTransientAuxiliaryWindow(preceding.frame, of: focusedWindow.frame) else {
-                return nil
-            }
+    /// Selects the single activation window hint for `pid` from front-to-back `windows`
+    /// and reports a fixed diagnostic outcome.
+    ///
+    /// - When AX positively confirmed a focused window (`focused == true`) on another process,
+    ///   always declines (`.conflictingAXFocus`) and never bypasses that focus evidence.
+    /// - When AX positively confirmed a focused window on `pid`, selects it only if every
+    ///   preceding window of `pid` is a small overlapping transient auxiliary child.
+    /// - Narrowly for `"browser"` bridges when no window in `windows` has AX focus (e.g. AX
+    ///   focused app/window/frame unavailable or AX-to-CG frame match failed) and `frontmostPid == pid`
+    ///   (captured via `NSWorkspace.shared.frontmostApplication` before the overlay), selects the
+    ///   single frontmost usable CG normal window of `pid` (skipping only small overlapping
+    ///   transient bubbles such as Chrome's link-hover status bubble) with `focused: nil` so
+    ///   Chrome itself must positively confirm active focus, normal type, non-incognito state,
+    ///   and matching bounds. Never falls through to hidden/lower windows or alters non-browser logic.
+    public static func diagnoseActivationHint(
+        for pid: Int32,
+        in windows: [FrozenWindow],
+        frontmostPid: Int32? = nil,
+        surfaceKind: String? = nil
+    ) -> ActivationHintOutcome {
+        guard pid > 0 else { return .invalidPid }
+
+        if let axFocused = windows.first(where: { !$0.menu && $0.focused && Geometry.isUsable($0.frame) }),
+            axFocused.app?.pid != pid
+        {
+            return .conflictingAXFocus
         }
-        return SurfaceWindowHint(
-            windowId: focusedWindow.id,
-            frame: SurfaceFrame(
-                x: focusedWindow.frame.minX,
-                y: focusedWindow.frame.minY,
-                width: focusedWindow.frame.width,
-                height: focusedWindow.frame.height
+
+        let owned = windows.filter { $0.app?.pid == pid && !$0.menu && Geometry.isUsable($0.frame) }
+        if let focusedIndex = owned.firstIndex(where: \.focused) {
+            let focusedWindow = owned[focusedIndex]
+            for preceding in owned[..<focusedIndex] {
+                guard isTransientAuxiliaryWindow(preceding.frame, of: focusedWindow.frame) else {
+                    return .occludedByPrecedingWindow
+                }
+            }
+            return .hint(
+                SurfaceWindowHint(
+                    windowId: focusedWindow.id,
+                    frame: SurfaceFrame(
+                        x: focusedWindow.frame.minX,
+                        y: focusedWindow.frame.minY,
+                        width: focusedWindow.frame.width,
+                        height: focusedWindow.frame.height
+                    ),
+                    focused: true
+                ),
+                source: .axFocused
+            )
+        }
+
+        guard surfaceKind == "browser", frontmostPid == pid, !owned.isEmpty else {
+            return .noFocusedWindow
+        }
+
+        let candidateIndex: Int
+        if let firstNonBubble = owned.firstIndex(where: { !isSmallTransientBubbleDimensions($0.frame) }),
+            firstNonBubble > 0,
+            owned[..<firstNonBubble].allSatisfy({ isSmallTransientBubble($0.frame, of: owned[firstNonBubble].frame) })
+        {
+            candidateIndex = firstNonBubble
+        } else {
+            candidateIndex = 0
+        }
+
+        let candidate = owned[candidateIndex]
+        return .hint(
+            SurfaceWindowHint(
+                windowId: candidate.id,
+                frame: SurfaceFrame(
+                    x: candidate.frame.minX,
+                    y: candidate.frame.minY,
+                    width: candidate.frame.width,
+                    height: candidate.frame.height
+                ),
+                focused: nil
             ),
-            focused: true
+            source: .frontmostCG
         )
+    }
+
+    /// Selects the single activation window hint for `pid` from front-to-back `windows`.
+    public static func activationHint(
+        for pid: Int32,
+        in windows: [FrozenWindow],
+        frontmostPid: Int32? = nil,
+        surfaceKind: String? = nil
+    ) -> SurfaceWindowHint? {
+        if case .hint(let hint, _) = diagnoseActivationHint(
+            for: pid, in: windows, frontmostPid: frontmostPid, surfaceKind: surfaceKind)
+        {
+            return hint
+        }
+        return nil
+    }
+
+    private static func isSmallTransientBubbleDimensions(_ rect: CGRect) -> Bool {
+        rect.width <= 450 && rect.height <= 120
+    }
+
+    private static func isSmallTransientBubble(_ candidate: CGRect, of target: CGRect) -> Bool {
+        isSmallTransientBubbleDimensions(candidate) && isTransientAuxiliaryWindow(candidate, of: target)
     }
 
     private static func isTransientAuxiliaryWindow(_ candidate: CGRect, of focused: CGRect) -> Bool {
@@ -723,9 +886,18 @@ public actor SurfaceClient {
         return candidate.intersects(focused.insetBy(dx: -40, dy: -40))
     }
 
+    /// Activates any on-demand surface bridges visible in `frozen`, using `frozen.frontmostPid`
+    /// for narrow browser fallback when AX focus/frame matching did not identify a focused window.
+    public func beginCapture(for frozen: FrozenElements) async -> [Int32: [ValidatedSurface]] {
+        await beginCapture(for: frozen.windows, frontmostPid: frozen.frontmostPid)
+    }
+
     /// Activates any on-demand surface bridges visible in `windows` (such as Annotator Chrome Bridge),
     /// waits briefly for each bridge to publish its current surface, and returns the frozen manifest map.
-    public func beginCapture(for windows: [FrozenWindow]) async -> [Int32: [ValidatedSurface]] {
+    public func beginCapture(
+        for windows: [FrozenWindow],
+        frontmostPid: Int32? = nil
+    ) async -> [Int32: [ValidatedSurface]] {
         if !activeCaptures.isEmpty {
             await endCapture()
         }
@@ -737,54 +909,67 @@ public actor SurfaceClient {
             orderedPids.append(pid)
         }
 
-        // Only activate a bridge when its AX-focused window is positively identified without a
-        // full-size/unrelated occluding window ahead of it.
-        let controllable: [(pid: Int32, control: ValidatedSurfaceControl, hints: [SurfaceWindowHint])] =
-            orderedPids.compactMap { pid in
-                guard let control = registry.control(for: pid),
-                    let hint = Self.activationHint(for: pid, in: windows)
-                else { return nil }
-                return (pid, control, [hint])
+        var diagnosticCodes: [String] = []
+        var controllable: [(pid: Int32, control: ValidatedSurfaceControl, hints: [SurfaceWindowHint], source: ActivationHintSource)] = []
+        for pid in orderedPids {
+            guard let control = registry.control(for: pid) else { continue }
+            switch Self.diagnoseActivationHint(
+                for: pid, in: windows, frontmostPid: frontmostPid, surfaceKind: control.surfaceKind)
+            {
+            case .hint(let hint, let source):
+                controllable.append((pid, control, [hint], source))
+            case .noFocusedWindow:
+                diagnosticCodes.append("skip_no_focus")
+            case .conflictingAXFocus:
+                diagnosticCodes.append("skip_ax_conflict")
+            case .occludedByPrecedingWindow:
+                diagnosticCodes.append("skip_occluded")
+            case .invalidPid:
+                diagnosticCodes.append("skip_invalid_pid")
             }
+        }
 
+        var attemptResults: [(lease: ActiveCaptureLease, outcome: ControlActivateOutcome, source: ActivationHintSource)] = []
         if !controllable.isEmpty {
             let callerPid = getpid()
             let activateTimeout = self.activationTimeout
             let session = self.session
 
-            let outcomes = await withTaskGroup(
-                of: (ActiveCaptureLease, Bool).self,
-                returning: [(ActiveCaptureLease, Bool)].self
+            attemptResults = await withTaskGroup(
+                of: (ActiveCaptureLease, ControlActivateOutcome, ActivationHintSource).self,
+                returning: [(lease: ActiveCaptureLease, outcome: ControlActivateOutcome, source: ActivationHintSource)].self
             ) { group in
                 for item in controllable {
                     let captureId = UUID().uuidString.lowercased()
                     let lease = ActiveCaptureLease(pid: item.pid, captureId: captureId, control: item.control)
                     let payload = SurfaceCaptureActivateRequest(
                         captureId: captureId, callerPid: callerPid, windows: item.hints)
+                    let source = item.source
                     group.addTask {
-                        let activated = await Self.sendControlActivate(
+                        let outcome = await Self.sendControlActivate(
                             control: item.control,
                             payload: payload,
                             timeout: activateTimeout,
                             session: session
                         )
-                        return (lease, activated)
+                        return (lease, outcome, source)
                     }
                 }
-                var results: [(ActiveCaptureLease, Bool)] = []
-                for await pair in group {
-                    results.append(pair)
+                var results: [(lease: ActiveCaptureLease, outcome: ControlActivateOutcome, source: ActivationHintSource)] = []
+                for await tuple in group {
+                    results.append((lease: tuple.0, outcome: tuple.1, source: tuple.2))
                 }
                 return results
             }
 
-            for (lease, activated) in outcomes {
-                if activated {
-                    activeCaptures.append(lease)
-                } else if registry.control(for: lease.pid) == lease.control {
+            for attempt in attemptResults {
+                if attempt.outcome == .active {
+                    activeCaptures.append(attempt.lease)
+                } else if registry.control(for: attempt.lease.pid) == attempt.lease.control {
                     // Best-effort cleanup if the bridge answered slowly after our timeout.
                     let session = self.session
                     let deactivateTimeout = min(self.activationTimeout, 0.25)
+                    let lease = attempt.lease
                     Task {
                         await Self.sendControlDeactivate(
                             control: lease.control,
@@ -797,7 +982,20 @@ public actor SurfaceClient {
             }
         }
 
-        return snapshot(for: windows)
+        let snapshots = snapshot(for: windows)
+        for attempt in attemptResults {
+            diagnosticCodes.append("\(attempt.source.rawValue):\(attempt.outcome.logCode)")
+        }
+
+        if diagnosticCodes.isEmpty {
+            lastCaptureDiagnostic = ""
+        } else if diagnosticCodes.count <= 4 {
+            lastCaptureDiagnostic = diagnosticCodes.joined(separator: ",")
+        } else {
+            lastCaptureDiagnostic = diagnosticCodes.prefix(4).joined(separator: ",") + ",+\(diagnosticCodes.count - 4)"
+        }
+
+        return snapshots
     }
 
     /// Deactivates all on-demand surface bridges started by `beginCapture(for:)`.
@@ -1011,10 +1209,10 @@ public actor SurfaceClient {
         payload: SurfaceCaptureActivateRequest,
         timeout: TimeInterval,
         session: URLSession
-    ) async -> Bool {
+    ) async -> ControlActivateOutcome {
         guard let url = ServiceURL.loopbackHTTP(control.activateURL.absoluteString),
             let body = try? JSONEncoder().encode(payload)
-        else { return false }
+        else { return .invalidRequest }
 
         var mutableRequest = URLRequest(
             url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: timeout)
@@ -1026,31 +1224,44 @@ public actor SurfaceClient {
         let request = mutableRequest
 
         let deadlineNanos = UInt64(max(0.01, timeout) * 1_000_000_000)
-        let data: Data? = await withTaskGroup(of: Data?.self) { group in
+        let fetchResult: ControlFetchResult = await withTaskGroup(of: ControlFetchResult.self) { group in
             group.addTask {
                 do {
                     let (data, response) = try await session.data(for: request)
-                    guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-                        !data.isEmpty, data.count <= Self.maxResponseBytes
-                    else { return nil }
-                    return data
+                    let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+                    return .response(data, statusCode)
                 } catch {
-                    return nil
+                    return .transportError
                 }
             }
             group.addTask {
                 try? await Task.sleep(nanoseconds: deadlineNanos)
-                return nil
+                return .timeout
             }
-            let first = await group.next() ?? nil
+            let first = await group.next() ?? .timeout
             group.cancelAll()
             return first
         }
 
-        guard let data, let decoded = try? JSONDecoder().decode(ActivationResponse.self, from: data) else {
-            return false
+        switch fetchResult {
+        case .timeout:
+            return .timeout
+        case .transportError:
+            return .transportError
+        case .response(let data, let statusCode):
+            guard statusCode == 200 else {
+                return .httpError
+            }
+            guard !data.isEmpty, data.count <= Self.maxResponseBytes,
+                let decoded = try? JSONDecoder().decode(ActivationResponse.self, from: data)
+            else {
+                return .invalidResponse
+            }
+            if decoded.active {
+                return .active
+            }
+            return .declined(ControlDeclineCode(bridgeReason: decoded.reason))
         }
-        return decoded.active
     }
 
     private static func sendControlDeactivate(

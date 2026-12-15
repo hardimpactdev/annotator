@@ -31,6 +31,18 @@ public struct FrozenWindow: Sendable, Equatable {
     }
 }
 
+/// Fixed outcome code describing AX focused-window matching during a freeze pass.
+public enum FreezeFocusOutcome: String, Sendable, Equatable {
+    case mapped = "mapped"
+    case mapAborted = "map_aborted"
+    case cgUnavailable = "cg_unavailable"
+    case noAXApp = "no_ax_app"
+    case noAXWindow = "no_ax_window"
+    case noAXFrame = "no_ax_frame"
+    case noCGWindow = "no_cg_window"
+    case axCGMismatch = "ax_cg_mismatch"
+}
+
 /// The screen's windows and the mapped elements of the focused window and of open menus and flyouts,
 /// as they were when annotate mode started. Menus close once the comment panel takes focus;
 /// the map keeps them selectable on the frozen screen.
@@ -42,9 +54,19 @@ public struct FrozenElements: Sendable, Equatable {
 
     /// Front to back.
     public var windows: [FrozenWindow]
+    /// `NSWorkspace.shared.frontmostApplication` PID captured before the overlay appeared, if known.
+    public var frontmostPid: Int32?
+    /// Fixed AX focus matching outcome recorded during freeze (no URLs, titles, or AX payloads).
+    public var focusOutcome: FreezeFocusOutcome?
 
-    public init(windows: [FrozenWindow] = []) {
+    public init(
+        windows: [FrozenWindow] = [],
+        frontmostPid: Int32? = nil,
+        focusOutcome: FreezeFocusOutcome? = nil
+    ) {
         self.windows = windows
+        self.frontmostPid = frontmostPid
+        self.focusOutcome = focusOutcome
     }
 
     /// The frontmost frozen window covering `point`, if any.

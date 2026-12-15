@@ -309,4 +309,62 @@ describe("Window identity selection", () => {
             rmSync(surfacesDir, { recursive: true, force: true });
         }
     });
+
+    it("requires Chrome positive focus and normal bounds when native hint omits focused (frontmost-CG fallback)", () => {
+        const focusedNormal = {
+            id: 401,
+            focused: true,
+            incognito: false,
+            type: "normal",
+            state: "normal",
+            bounds: SAME_BOUNDS,
+        };
+        const unfocusedNormal = { ...focusedNormal, focused: false };
+        const focusedPopup = { ...focusedNormal, id: 402, type: "popup" };
+        const focusedIncognito = { ...focusedNormal, id: 403, incognito: true };
+
+        // Positive confirmation: Chrome reports matching focused normal window.
+        assert.deepEqual(
+            selectTargetWindow({
+                targetWindows: [{ windowId: 7001, frame: SAME_BOUNDS }],
+                lastFocused: focusedNormal,
+                normalWindows: [focusedNormal],
+            }),
+            { ok: true, windowId: 401, matchedCgWindowId: 7001 },
+        );
+
+        // Negative guards: unfocused (e.g. invisible Incognito in front), popup, visible Incognito, bounds mismatch.
+        assert.deepEqual(
+            selectTargetWindow({
+                targetWindows: [{ windowId: 7001, frame: SAME_BOUNDS }],
+                lastFocused: unfocusedNormal,
+                normalWindows: [unfocusedNormal],
+            }),
+            { ok: false, reason: "window-not-focused" },
+        );
+        assert.deepEqual(
+            selectTargetWindow({
+                targetWindows: [{ windowId: 7001, frame: SAME_BOUNDS }],
+                lastFocused: focusedPopup,
+                normalWindows: [unfocusedNormal],
+            }),
+            { ok: false, reason: "non-normal-window" },
+        );
+        assert.deepEqual(
+            selectTargetWindow({
+                targetWindows: [{ windowId: 7001, frame: SAME_BOUNDS }],
+                lastFocused: focusedIncognito,
+                normalWindows: [unfocusedNormal],
+            }),
+            { ok: false, reason: "incognito-window" },
+        );
+        assert.deepEqual(
+            selectTargetWindow({
+                targetWindows: [{ windowId: 7001, frame: OTHER_BOUNDS }],
+                lastFocused: focusedNormal,
+                normalWindows: [focusedNormal],
+            }),
+            { ok: false, reason: "window-bounds-mismatch" },
+        );
+    });
 });

@@ -207,6 +207,14 @@ private enum CompanionNativeFrameIO {
         var surface: SurfacePayload
     }
 
+    struct CaptureDeclinedFrame: Encodable, Sendable {
+        var type: String
+        var requestId: String
+        var captureId: String
+        var active: Bool
+        var reason: String
+    }
+
     struct WebAnchorPayload: Encodable, Sendable {
         var version: Int
         var pathname: String
@@ -385,6 +393,115 @@ private enum CompanionNativeFrameIO {
         guard deactivate.type == "capture_deactivate", deactivate.captureId == captureId else {
             throw NSError(domain: "CompanionNativeFrameIO", code: 11)
         }
+    }
+
+    /// Handles the narrow frontmost-CG fallback sequence against the real companion:
+    /// 1) Activation with omitted `focused` (`nil`) for window 7001 -> accepts, serves 2 hits (hover+click), deactivates.
+    /// 2) Activation with omitted `focused` (`nil`) -> declines (`window-not-focused`, e.g. Incognito/unfocused).
+    static func serveFrontmostFallbackSequence(readFD: Int32, writeFD: Int32) throws {
+        // 1. Accept frontmost CG hint with focused == nil (AX did not confirm focus; Chrome does).
+        let activate1 = try readFrame(CaptureActivateRequestFrame.self, from: readFD)
+        guard activate1.type == "capture_activate",
+              let reqId1 = activate1.requestId,
+              let captureId1 = activate1.captureId,
+              activate1.targetWindows?.count == 1,
+              activate1.targetWindows?.first?.windowId == 7001,
+              activate1.targetWindows?.first?.focused == nil
+        else {
+            throw NSError(domain: "CompanionNativeFrameIO", code: 20)
+        }
+        try writeFrame(
+            CaptureActivatedFrame(
+                type: "capture_activated",
+                requestId: reqId1,
+                captureId: captureId1,
+                active: true,
+                matchedWindowId: 7001,
+                surface: SurfacePayload(
+                    surfaceId: "chrome-win-1-tab-12",
+                    generation: 1,
+                    documentGeneration: 1,
+                    chromeWindowId: 1,
+                    tabId: 12,
+                    origin: "https://github.test",
+                    pathname: "/nckrtl/annotator/pull/13",
+                    documentUrl: "https://github.test/nckrtl/annotator/pull/13",
+                    label: "Chrome",
+                    windowBounds: RectPayload(x: 100, y: 40, width: 1000, height: 788),
+                    frame: RectPayload(x: 100, y: 128, width: 1000, height: 700),
+                    zoom: 1
+                )
+            ),
+            to: writeFD
+        )
+
+        for _ in 0..<2 {
+            let req = try readFrame(HitTestRequestFrame.self, from: readFD)
+            guard req.type == "hit_test_request", let requestId = req.requestId, req.captureId == captureId1 else {
+                throw NSError(domain: "CompanionNativeFrameIO", code: 21)
+            }
+            let box = RectPayload(x: 60, y: 80, width: 180, height: 36)
+            try writeFrame(
+                HitTestResponseFrame(
+                    type: "hit_test_response",
+                    requestId: requestId,
+                    ok: true,
+                    hit: HitPayload(
+                        tag: "button",
+                        selector: "#approve-review-btn",
+                        id: "approve-review-btn",
+                        text: "Approve review",
+                        documentUrl: "https://github.test/nckrtl/annotator/pull/13?tab=files#diff",
+                        webAnchor: WebAnchorPayload(
+                            version: 1,
+                            pathname: "/nckrtl/annotator/pull/13",
+                            selector: "#approve-review-btn",
+                            boundingBox: box,
+                            x: 15.0,
+                            y: 98.0,
+                            fx: 0.5,
+                            fy: 0.5,
+                            scrollX: 0,
+                            scrollY: 0,
+                            viewportWidth: 1000,
+                            viewportHeight: 700,
+                            isFixed: false,
+                            tag: "button"
+                        ),
+                        frame: box,
+                        frameCoordinateSpace: "surface",
+                        surfaceKind: "browser"
+                    )
+                ),
+                to: writeFD
+            )
+        }
+
+        let deactivate1 = try readFrame(CaptureDeactivateFrame.self, from: readFD)
+        guard deactivate1.type == "capture_deactivate", deactivate1.captureId == captureId1 else {
+            throw NSError(domain: "CompanionNativeFrameIO", code: 22)
+        }
+
+        // 2. Decline when Chrome itself reports window-not-focused (e.g. Incognito in front or unfocused).
+        let activate2 = try readFrame(CaptureActivateRequestFrame.self, from: readFD)
+        guard activate2.type == "capture_activate",
+              let reqId2 = activate2.requestId,
+              let captureId2 = activate2.captureId,
+              activate2.targetWindows?.count == 1,
+              activate2.targetWindows?.first?.focused == nil
+        else {
+            throw NSError(domain: "CompanionNativeFrameIO", code: 23)
+        }
+        try writeFrame(
+            CaptureDeclinedFrame(
+                type: "capture_activated",
+                requestId: reqId2,
+                captureId: captureId2,
+                active: false,
+                reason: "window-not-focused"
+            ),
+            to: writeFD
+        )
     }
 }
 
@@ -1158,6 +1275,112 @@ final class ChromeBridgeContractTests: XCTestCase {
         )
         let popupHint = SurfaceClient.activationHint(for: chromeApp.pid, in: [focusedFrontPopup, mainUnfocused])
         XCTAssertEqual(popupHint?.windowId, 8001)
+
+        // 7. Narrow browser-only frontmost-CG fallback when AX focus/frame is absent:
+        //    selects single frontmost normal window with focused == nil, skips small overlapping
+        //    transient bubbles (300x22), and never falls through to lower hidden windows.
+        XCTAssertEqual(SurfaceClient.diagnoseActivationHint(for: 0, in: [mainWin]), .invalidPid)
+        XCTAssertEqual(
+            SurfaceClient.diagnoseActivationHint(
+                for: chromeApp.pid, in: [statusBubble, hiddenSameBounds],
+                frontmostPid: nil, surfaceKind: "browser"
+            ),
+            .noFocusedWindow
+        )
+        XCTAssertEqual(
+            SurfaceClient.diagnoseActivationHint(
+                for: chromeApp.pid, in: [largeOccluding, mainWin],
+                frontmostPid: chromeApp.pid, surfaceKind: "browser"
+            ),
+            .occludedByPrecedingWindow
+        )
+
+        // Missing AX focus + frontmost Chrome + leading 300x22 status bubble -> skips bubble to 7001, not lower 7002.
+        let hiddenLower = FrozenWindow(
+            id: 7002, frame: mainFrame, app: chromeApp,
+            window: WindowInfo(title: "Lower", id: 7002, frame: mainFrame), focused: false
+        )
+        if case .hint(let fallbackHint, let source) = SurfaceClient.diagnoseActivationHint(
+            for: chromeApp.pid, in: [statusBubble, mainUnfocused, hiddenLower],
+            frontmostPid: chromeApp.pid, surfaceKind: "browser"
+        ) {
+            XCTAssertEqual(source, .frontmostCG)
+            XCTAssertEqual(fallbackHint.windowId, 7001)
+            XCTAssertNil(fallbackHint.focused, "Frontmost CG fallback must not claim AX focus")
+        } else {
+            XCTFail("Expected .hint(.frontmostCG) when frontmost Chrome lacks AX focus")
+        }
+
+        // Front popup (350x200) or smaller normal window (500x400) ahead of main -> never skips to lower main.
+        let frontUnfocusedPopup = FrozenWindow(
+            id: 8002, frame: CGRect(x: 200, y: 120, width: 350, height: 200), app: chromeApp,
+            window: WindowInfo(title: "Popup", id: 8002, frame: CGRect(x: 200, y: 120, width: 350, height: 200)),
+            focused: false
+        )
+        if case .hint(let popupCandidate, let source) = SurfaceClient.diagnoseActivationHint(
+            for: chromeApp.pid, in: [frontUnfocusedPopup, mainUnfocused],
+            frontmostPid: chromeApp.pid, surfaceKind: "browser"
+        ) {
+            XCTAssertEqual(source, .frontmostCG)
+            XCTAssertEqual(popupCandidate.windowId, 8002, "Must select frontmost window and never skip past popup to lower window")
+            XCTAssertNil(popupCandidate.focused)
+        } else {
+            XCTFail("Expected single frontmost candidate 8002")
+        }
+
+        // Distant small non-overlapping window ahead of main -> never skips to lower main.
+        let distantSmallUnfocused = FrozenWindow(
+            id: 7094, frame: CGRect(x: 1600, y: 600, width: 240, height: 100), app: chromeApp,
+            window: WindowInfo(title: "PiP", id: 7094, frame: CGRect(x: 1600, y: 600, width: 240, height: 100)),
+            focused: false
+        )
+        if case .hint(let distantCandidate, _) = SurfaceClient.diagnoseActivationHint(
+            for: chromeApp.pid, in: [distantSmallUnfocused, mainUnfocused],
+            frontmostPid: chromeApp.pid, surfaceKind: "browser"
+        ) {
+            XCTAssertEqual(distantCandidate.windowId, 7094, "Non-overlapping small window must not be skipped")
+        } else {
+            XCTFail("Expected single frontmost candidate 7094")
+        }
+
+        // Conflicting AX focus on another app -> must decline even if frontmostPid matches Chrome.
+        let otherApp = AppInfo(name: "Terminal", bundleId: "com.apple.Terminal", pid: 99991)
+        let otherFocused = FrozenWindow(
+            id: 9001, frame: CGRect(x: 20, y: 40, width: 800, height: 600), app: otherApp,
+            window: WindowInfo(title: "Terminal", id: 9001, frame: CGRect(x: 20, y: 40, width: 800, height: 600)),
+            focused: true
+        )
+        XCTAssertEqual(
+            SurfaceClient.diagnoseActivationHint(
+                for: chromeApp.pid, in: [otherFocused, mainUnfocused],
+                frontmostPid: chromeApp.pid, surfaceKind: "browser"
+            ),
+            .conflictingAXFocus
+        )
+
+        // Non-browser surfaceKind must NOT use frontmost-CG fallback.
+        XCTAssertEqual(
+            SurfaceClient.diagnoseActivationHint(
+                for: chromeApp.pid, in: [mainUnfocused],
+                frontmostPid: chromeApp.pid, surfaceKind: "web-panel"
+            ),
+            .noFocusedWindow
+        )
+        XCTAssertEqual(
+            SurfaceClient.diagnoseActivationHint(
+                for: chromeApp.pid, in: [mainUnfocused],
+                frontmostPid: chromeApp.pid, surfaceKind: nil
+            ),
+            .noFocusedWindow
+        )
+
+        // Fixed allowlisted decline codes collapse arbitrary/URL/secret strings to .other.
+        XCTAssertEqual(ControlDeclineCode(bridgeReason: "window-not-focused"), .windowNotFocused)
+        XCTAssertEqual(ControlDeclineCode(bridgeReason: "incognito-window"), .incognitoWindow)
+        XCTAssertEqual(ControlDeclineCode(bridgeReason: "permission_denied"), .permissionDenied)
+        XCTAssertEqual(ControlDeclineCode(bridgeReason: "https://github.com/secret/repo"), .other)
+        XCTAssertEqual(ControlDeclineCode(bridgeReason: "arbitrary\nreason"), .other)
+        XCTAssertEqual(ControlDeclineCode(bridgeReason: nil), .other)
     }
 
     func testSurfaceControlRejectsNonLoopbackAndEmptyFields() {
@@ -1273,10 +1496,12 @@ final class ChromeBridgeContractTests: XCTestCase {
         let window = WindowInfo(title: "Pricing", id: 7001, frame: CGRect(x: 100, y: 40, width: 1000, height: 788))
         let unfocusedWindow = FrozenWindow(id: window.id, frame: window.frame, app: app, window: window, focused: false)
 
-        // Unfocused frontmost Chrome window must decline to AX without activating Chrome.
+        // Unfocused frontmost Chrome window without frontmostPid must decline to AX without activating Chrome.
         let unfocusedMap = await client.beginCapture(for: [unfocusedWindow])
         XCTAssertTrue(unfocusedMap[fakeChromePid]?.isEmpty ?? true, "Unfocused Chrome window must not activate")
         XCTAssertTrue(registry.surfaces(for: fakeChromePid).isEmpty)
+        let unfocusedDiag = await client.lastCaptureDiagnostic
+        XCTAssertEqual(unfocusedDiag, "skip_no_focus")
 
         // Focused frontmost Chrome window activates cleanly even when a small unfocused transient
         // auxiliary child (e.g. Chrome link-hover status bubble) precedes it in CGWindowList order,
@@ -1292,6 +1517,8 @@ final class ChromeBridgeContractTests: XCTestCase {
         let activatedSurfaces = try XCTUnwrap(activatedMap[fakeChromePid])
         XCTAssertEqual(activatedSurfaces.count, 1)
         XCTAssertEqual(activatedSurfaces[0].windowId, 7001, "Window hint ID must bind without JXA")
+        let activatedDiag = await client.lastCaptureDiagnostic
+        XCTAssertEqual(activatedDiag, "ax_focused:ok")
 
         // Hit 1 (pre-reflow).
         let hitResult1 = await client.hitTest(at: CGPoint(x: 190, y: 208), app: app, window: window)
@@ -1324,6 +1551,172 @@ final class ChromeBridgeContractTests: XCTestCase {
         proc.waitUntilExit()
         XCTAssertTrue(registry.surfaces(for: fakeChromePid).isEmpty)
         XCTAssertNil(registry.control(for: fakeChromePid))
+    }
+
+    /// Regression test for the live defect: when AX returns no usable focused window/frame
+    /// (or AX-to-CG frame match fails) while Chrome is frontmost, `beginCapture(for: FrozenElements)`
+    /// reaches the real Node companion with the single frontmost usable CG window (`focused == nil`),
+    /// skips small overlapping transient bubbles, resolves an individual element via `resolveTarget`
+    /// (not the whole page), and preserves all focus/privacy guards.
+    func testFrontmostChromeWithoutAXFocusActivatesCompanionAndResolvesIndividualElement() async throws {
+        let required = ProcessInfo.processInfo.environment["ANNOTATOR_REQUIRE_CHROME_COMPANION_TEST"] == "1"
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../../..")
+            .standardizedFileURL
+        let hostScript = repoRoot.appendingPathComponent("apps/chrome/dist/companion/host.mjs")
+        if !FileManager.default.fileExists(atPath: hostScript.path) {
+            if required {
+                XCTFail("ANNOTATOR_REQUIRE_CHROME_COMPANION_TEST=1 but missing \(hostScript.path)")
+                return
+            }
+            throw XCTSkip("apps/chrome/dist/companion/host.mjs not built in this standalone Mac test job")
+        }
+        guard let nodeURL = Self.findNodeExecutable() else {
+            if required {
+                XCTFail("ANNOTATOR_REQUIRE_CHROME_COMPANION_TEST=1 but Node.js not found on PATH")
+                return
+            }
+            throw XCTSkip("Node.js not found on PATH")
+        }
+
+        let surfacesDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("annotator-frontmost-fallback-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: surfacesDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: surfacesDir) }
+
+        let fakeChromePid: Int32 = 49124
+        let stdinPipe = Pipe()
+        let stdoutPipe = Pipe()
+        let proc = Process()
+        proc.executableURL = nodeURL
+        proc.arguments = [hostScript.path]
+        var env = ProcessInfo.processInfo.environment
+        env["ANNOTATOR_SURFACES_DIR"] = surfacesDir.path
+        env["ANNOTATOR_CHROME_PID"] = String(fakeChromePid)
+        env["ANNOTATOR_DISABLE_CGWINDOW_LOOKUP"] = "1"
+        proc.environment = env
+        proc.standardInput = stdinPipe
+        proc.standardOutput = stdoutPipe
+        try proc.run()
+        defer {
+            try? stdinPipe.fileHandleForWriting.close()
+            if proc.isRunning { proc.terminate() }
+            proc.waitUntilExit()
+        }
+
+        let readFD = stdoutPipe.fileHandleForReading.fileDescriptor
+        let writeFD = stdinPipe.fileHandleForWriting.fileDescriptor
+        _ = try CompanionNativeFrameIO.readRawFrame(from: readFD)
+
+        let registry = SurfaceRegistry(directory: surfacesDir)
+        let client = SurfaceClient(registry: registry, timeout: SurfaceClient.defaultTimeout)
+        let app = AppInfo(name: "Google Chrome", bundleId: "com.google.Chrome", pid: fakeChromePid)
+        let mainWinInfo = WindowInfo(title: "PR #13", id: 7001, frame: CGRect(x: 100, y: 40, width: 1000, height: 788))
+        let statusBubble = FrozenWindow(
+            id: 7099, frame: CGRect(x: 100, y: 806, width: 300, height: 22), app: app,
+            window: WindowInfo(title: nil, id: 7099, frame: CGRect(x: 100, y: 806, width: 300, height: 22)),
+            focused: false
+        )
+        let unmappedChromeMain = FrozenWindow(
+            id: mainWinInfo.id, frame: mainWinInfo.frame, app: app, window: mainWinInfo,
+            target: nil, elements: [], menu: false, focused: false
+        )
+        let hiddenLower = FrozenWindow(
+            id: 7002, frame: mainWinInfo.frame, app: app,
+            window: WindowInfo(title: "Hidden", id: 7002, frame: mainWinInfo.frame),
+            target: nil, elements: [], menu: false, focused: false
+        )
+
+        // Guard 1: Conflicting AX focus on another app -> must NOT activate Chrome even if frontmostPid == Chrome.
+        let otherApp = AppInfo(name: "Finder", bundleId: "com.apple.finder", pid: 49900)
+        let otherFocused = FrozenWindow(
+            id: 9100, frame: CGRect(x: 20, y: 40, width: 700, height: 500), app: otherApp,
+            window: WindowInfo(title: "Finder", id: 9100, frame: CGRect(x: 20, y: 40, width: 700, height: 500)),
+            focused: true
+        )
+        let conflictFrozen = FrozenElements(
+            windows: [otherFocused, unmappedChromeMain], frontmostPid: fakeChromePid, focusOutcome: .mapped
+        )
+        let conflictMap = await client.beginCapture(for: conflictFrozen)
+        XCTAssertTrue(conflictMap[fakeChromePid]?.isEmpty ?? true)
+        let conflictDiag = await client.lastCaptureDiagnostic
+        XCTAssertEqual(conflictDiag, "skip_ax_conflict")
+
+        // Guard 2: Another app is frontmost -> must NOT activate Chrome.
+        let notFrontmostFrozen = FrozenElements(
+            windows: [unmappedChromeMain], frontmostPid: otherApp.pid, focusOutcome: .noAXWindow
+        )
+        let notFrontmostMap = await client.beginCapture(for: notFrontmostFrozen)
+        XCTAssertTrue(notFrontmostMap[fakeChromePid]?.isEmpty ?? true)
+        let notFrontmostDiag = await client.lastCaptureDiagnostic
+        XCTAssertEqual(notFrontmostDiag, "skip_no_focus")
+
+        let responder = Task.detached {
+            try CompanionNativeFrameIO.serveFrontmostFallbackSequence(readFD: readFD, writeFD: writeFD)
+        }
+
+        // Case 1: Frontmost Chrome with missing AX focus/frame (Mapped 0 windows) + leading 300x22 status bubble.
+        let missingAXFrozen = FrozenElements(
+            windows: [statusBubble, unmappedChromeMain, hiddenLower],
+            frontmostPid: fakeChromePid,
+            focusOutcome: .noAXWindow
+        )
+        let manifests = await client.beginCapture(for: missingAXFrozen)
+        XCTAssertFalse(unmappedChromeMain.focused, "Fallback must never mark an unconfirmed window AX-focused")
+        let fallbackDiag = await client.lastCaptureDiagnostic
+        XCTAssertEqual(fallbackDiag, "frontmost_cg:ok")
+        let chromeSurfaces = try XCTUnwrap(manifests[fakeChromePid])
+        XCTAssertEqual(chromeSurfaces.count, 1)
+        XCTAssertEqual(chromeSurfaces[0].windowId, 7001)
+
+        // Exact production Overlay.resolve route with frozenLookup == .live resolves individual button (180x36),
+        // NOT the whole-page AXWebArea (1000x700)!
+        let buttonPoint = CGPoint(x: 250, y: 226)
+        let wholePageAXFallback = Target(
+            mode: .element, app: app, window: mainWinInfo,
+            frame: CGRect(x: 100, y: 128, width: 1000, height: 700),
+            element: AXElementInfo(role: "AXWebArea"),
+            webUrl: "https://github.test/nckrtl/annotator/pull/13",
+            webArea: CGRect(x: 100, y: 128, width: 1000, height: 700),
+            outerWebArea: CGRect(x: 100, y: 128, width: 1000, height: 700)
+        )
+        for lookup in [TargetLookup.hover, TargetLookup.click] {
+            let resolved = await client.resolveTarget(
+                at: buttonPoint, lookup: lookup, app: app, window: mainWinInfo,
+                frozenLookup: .live, windowIsMenu: false, snapshot: manifests
+            ) { wholePageAXFallback }
+            XCTAssertFalse(resolved.allowDevToolsInspect)
+            XCTAssertEqual(resolved.target.mode, .element)
+            XCTAssertEqual(resolved.target.frame, CGRect(x: 160, y: 208, width: 180, height: 36))
+            XCTAssertLessThan(resolved.target.frame.width, wholePageAXFallback.frame.width)
+            XCTAssertLessThan(resolved.target.frame.height, wholePageAXFallback.frame.height)
+            XCTAssertEqual(resolved.target.dom?.selector, "#approve-review-btn")
+            XCTAssertEqual(resolved.target.webAnchor?.selector, "#approve-review-btn")
+            XCTAssertEqual(resolved.target.webUrl, "https://github.test/nckrtl/annotator/pull/13")
+            XCTAssertEqual(resolved.target.surface?.surfaceKind, "browser")
+        }
+
+        await client.endCapture()
+        XCTAssertTrue(registry.surfaces(for: fakeChromePid).isEmpty)
+
+        // Case 2: AX/CG frame mismatch where Chrome itself declines (e.g. Incognito/unfocused) ->
+        // manifest stays idle and resolveTarget falls back cleanly to AX.
+        let mismatchDeclinedFrozen = FrozenElements(
+            windows: [unmappedChromeMain], frontmostPid: fakeChromePid, focusOutcome: .axCGMismatch
+        )
+        let declinedManifests = await client.beginCapture(for: mismatchDeclinedFrozen)
+        XCTAssertTrue(declinedManifests[fakeChromePid]?.isEmpty ?? true)
+        let declinedDiag = await client.lastCaptureDiagnostic
+        XCTAssertEqual(declinedDiag, "frontmost_cg:declined_window_not_focused")
+        let axFallbackResult = await client.resolveTarget(
+            at: buttonPoint, lookup: .hover, app: app, window: mainWinInfo,
+            frozenLookup: .live, windowIsMenu: false, snapshot: declinedManifests
+        ) { wholePageAXFallback }
+        XCTAssertNil(axFallbackResult.target.surface)
+        XCTAssertEqual(axFallbackResult.target.frame, wholePageAXFallback.frame)
+
+        try await responder.value
     }
 
     private static func findNodeExecutable() -> URL? {

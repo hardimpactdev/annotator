@@ -84,8 +84,13 @@ final class OverlayController {
             let recorded = await reader.frozenElements()
             guard session == generation else { return }
             let mapped = recorded.windows.filter { $0.target != nil }
-            emit(["type": "log", "message": "Mapped \(mapped.count) windows, \(mapped.map(\.elements.count).reduce(0, +)) elements in \(Int(Date().timeIntervalSince(started) * 1000)) ms"])
-            let manifests = await surfaces.beginCapture(for: recorded.windows)
+            let focusCode = recorded.focusOutcome.map { " (\($0.rawValue))" } ?? ""
+            emit(["type": "log", "message": "Mapped \(mapped.count) windows, \(mapped.map(\.elements.count).reduce(0, +)) elements in \(Int(Date().timeIntervalSince(started) * 1000)) ms\(focusCode)"])
+            let manifests = await surfaces.beginCapture(for: recorded)
+            let surfaceDiag = await surfaces.lastCaptureDiagnostic
+            if !surfaceDiag.isEmpty {
+                emit(["type": "log", "message": "Surface capture: \(surfaceDiag)"])
+            }
             guard session == generation else {
                 await surfaces.endCapture()
                 return
@@ -153,9 +158,13 @@ final class OverlayController {
         state = .hovering(nil)
         redraw()
         let session = generation
-        let windows = frozen.windows
+        let frozenSnapshot = frozen
         Task {
-            let manifests = await surfaces.beginCapture(for: windows)
+            let manifests = await surfaces.beginCapture(for: frozenSnapshot)
+            let surfaceDiag = await surfaces.lastCaptureDiagnostic
+            if !surfaceDiag.isEmpty {
+                emit(["type": "log", "message": "Surface resume: \(surfaceDiag)"])
+            }
             guard session == generation else {
                 await surfaces.endCapture()
                 return

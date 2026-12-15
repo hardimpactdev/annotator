@@ -106,10 +106,12 @@ final class AXReader: @unchecked Sendable {
     /// get their elements mapped, so they stay selectable once the screen is frozen. A window whose map
     /// does not finish within the budget stays on live hit testing; it is never half mapped.
     private func readFrozenElements() -> FrozenElements {
+        let rawFrontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let frontmostPid: Int32? = rawFrontmost > 0 ? rawFrontmost : nil
         guard
             let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
                 as? [[String: Any]]
-        else { return FrozenElements() }
+        else { return FrozenElements(frontmostPid: frontmostPid, focusOutcome: .cgUnavailable) }
         let focusedApp: AXUIElement? = attribute(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute)
         var focusedPid: pid_t = 0
         if let focusedApp { AXUIElementGetPid(focusedApp, &focusedPid) }
@@ -118,8 +120,10 @@ final class AXReader: @unchecked Sendable {
         let menuLayers = [Int(CGWindowLevelForKey(.statusWindow)), Int(CGWindowLevelForKey(.popUpMenuWindow))]
         let deadline = Date().addingTimeInterval(1.5)
 
-        var frozen = FrozenElements()
+        var frozen = FrozenElements(frontmostPid: frontmostPid)
         var foundFocusedWindow = false
+        var mappedFocusedWindow = false
+        var sawFocusedPidCGWindow = false
         for info in list {
             guard let layer = info[kCGWindowLayer as String] as? Int,
                 (0..<20).contains(layer) || AXReader.menuLayers.contains(layer),
@@ -128,6 +132,9 @@ final class AXReader: @unchecked Sendable {
             var window = FrozenWindow(
                 id: found.window.id, frame: found.window.frame, app: found.app, window: found.window)
             let isMenu = menuLayers.contains(layer) && found.window.frame.height > 40
+            if !isMenu, focusedPid > 0, found.app.pid == focusedPid {
+                sawFocusedPidCGWindow = true
+            }
             let isFocused = !foundFocusedWindow && !isMenu
                 && found.app.pid == focusedPid
                 && focusedFrame.map { Self.same($0, found.window.frame) } == true
@@ -144,8 +151,25 @@ final class AXReader: @unchecked Sendable {
                 window.window = mapped.window
                 window.elements = mapped.elements
                 window.menu = isMenu
+                if isFocused { mappedFocusedWindow = true }
             }
             frozen.windows.append(window)
+        }
+
+        if mappedFocusedWindow {
+            frozen.focusOutcome = .mapped
+        } else if foundFocusedWindow {
+            frozen.focusOutcome = .mapAborted
+        } else if focusedApp == nil || focusedPid <= 0 {
+            frozen.focusOutcome = .noAXApp
+        } else if focusedWindow == nil {
+            frozen.focusOutcome = .noAXWindow
+        } else if focusedFrame == nil {
+            frozen.focusOutcome = .noAXFrame
+        } else if !sawFocusedPidCGWindow {
+            frozen.focusOutcome = .noCGWindow
+        } else {
+            frozen.focusOutcome = .axCGMismatch
         }
         return frozen
     }

@@ -68,4 +68,16 @@ struct FrozenElementsTests {
             == CGRect(x: 3000, y: 1940, width: 24, height: 24))
         #expect(Geometry.pixelRect(of: CGRect(x: 2000, y: 0, width: 10, height: 10), scale: 2, imageSize: size) == nil)
     }
+
+    @Test func frontmostPidAndFocusOutcomeArePreserved() {
+        let defaults = FrozenElements()
+        #expect(defaults.frontmostPid == nil)
+        #expect(defaults.focusOutcome == nil)
+
+        let unmapped = FrozenElements(windows: [], frontmostPid: 4200, focusOutcome: .axCGMismatch)
+        #expect(unmapped.frontmostPid == 4200)
+        #expect(unmapped.focusOutcome == .axCGMismatch)
+        #expect(FreezeFocusOutcome.noAXWindow.rawValue == "no_ax_window")
+        #expect(FreezeFocusOutcome.axCGMismatch.rawValue == "ax_cg_mismatch")
+    }
 }

@@ -143,6 +143,7 @@ impl Registry {
     pub fn builtin() -> Self {
         let mut registry = Self::default();
         registry.register(Arc::new(Local));
+        registry.register(Arc::new(crate::orbit::Orbit));
         registry
     }
     pub fn register(&mut self, processor: Arc<dyn AnnotationProcessor>) {

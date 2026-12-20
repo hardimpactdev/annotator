@@ -183,3 +183,22 @@ targeted registration repair; the installer does not scan or reset TCC.
 and refusal of a changed host, helper or core signing requirement. The fixtures
 mock signing and registration and never touch `/Applications`. `check-bundle.sh`
 also checks the built names, IDs, supplied `.icns` bytes and nested signatures.
+
+## Orbit processor (optional)
+
+Local + MCP stays the default. Settings > General > Processor can switch new
+captures to Orbit. Orbit keeps only the Gateway URL in `processor.destinationKey`
+(default `https://gateway.orbit`). Orbit Gateway knows this Mac by its WireGuard
+identity, so Annotator stores no token and sends no `Authorization` header. TLS
+uses the macOS trust store (`rustls-tls-native-roots`), so Orbit's root CA works
+without turning off verification. Plain `http://` is allowed only on loopback, for tests.
+
+`src-tauri/src/orbit.rs` resolves each capture's project with
+`POST /api/v1/annotations/resolve-target` (no screenshot). It uploads Commander
+thread captures with `POST /api/v1/annotations` plus a JPEG
+`PUT /api/v1/annotations/{id}/screenshot`, submits batches with
+`POST /api/v1/tasks/annotator-batches`, and polls `GET /api/v1/tasks/{id}`. The
+page path never leaves the Mac: target lookups carry only `https://<host>`.
+Captures from Chrome or native apps outside a Commander thread are sent as text
+only for now. Switching back to Local returns unaccepted captures to the queue
+and keeps accepted Orbit batches.

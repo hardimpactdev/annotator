@@ -165,6 +165,9 @@ impl Settings {
     pub fn merged(&self, mut new: Settings) -> Settings {
         if new.server().is_none() { new.server_url = self.server_url.clone(); }
         if !new.hotkey.is_valid() { new.hotkey = self.hotkey; }
+        if new.processor.processor_id == crate::orbit::ORBIT && new.processor.destination_key.trim().is_empty() {
+            new.processor.destination_key = crate::orbit::DEFAULT_GATEWAY.into();
+        }
         new
     }
 }

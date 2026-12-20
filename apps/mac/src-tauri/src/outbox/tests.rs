@@ -653,3 +653,81 @@ async fn unknown_intake_outcome_keeps_ownership_until_reconciled() {
     let calls = f.mock.submissions.lock().unwrap();
     assert_eq!(calls[0].0, calls[1].0);
 }
+
+/// The real Orbit processor against a fake Gateway, then a switch back to standalone Local + MCP.
+#[tokio::test]
+async fn orbit_delivers_through_the_gateway_and_switching_to_local_keeps_accepted_work() {
+    let f = Fixture::new();
+    let gateway = serve(vec![
+        Reply::new(200, r#"{"data":{"outcome":"resolved","target":{"project_id":42,"instance_id":"i","route":"/"}}}"#),
+        Reply::new(201, r#"{"data":{"id":1}}"#),
+        Reply::new(204, ""),
+        Reply::new(201, r#"{"data":{"task_id":77,"status":"todo"}}"#),
+        Reply::new(200, r#"{"data":{"outcome":"resolved","target":{"project_id":42,"instance_id":"i","route":"/"}}}"#),
+        Reply::new(200, r#"{"data":{"task_id":77,"status":"completed","needs_attention":false}}"#),
+    ]);
+    let orbit = Destination {
+        selection: Selection { processor_id: "orbit".into(), destination_key: format!("http://127.0.0.1:{}", gateway.port) },
+        queue_url: f.dest.queue_url.clone(),
+    };
+    let local = Destination { selection: Selection::default(), ..f.dest.clone() };
+    let outbox = Outbox::open(f.store.clone(), Registry::builtin(), &orbit);
+    let record = |id: &str| {
+        json!({"id":id,"comment":"Fix this","url":"https://app.example.test/a",
+            "screenshot":"data:image/jpeg;base64,/9j/AAEC","native":{"project":"p",
+            "app":{"bundleId":"com.example.commander"},
+            "surface":{"surfaceKind":"browser","environmentId":"env","threadId":"thread"}}})
+    };
+    let drain = |dest: Destination, at: i64| {
+        let outbox = &outbox;
+        async move {
+            for _ in 0..30 {
+                if !outbox.step(&dest, at).await.unwrap() {
+                    return;
+                }
+            }
+            panic!("Scheduler did not settle");
+        }
+    };
+    outbox.save(&orbit, "p", &record("sent"), false, 0).unwrap();
+    drain(orbit.clone(), 0).await;
+    let held = f.batch(&outbox, "sent");
+    assert_eq!((held.phase, held.project.id.as_str()), (Phase::HeldBatching, "42"));
+    assert_eq!(claim(&local, "sent").await, 409);
+    drain(orbit.clone(), 300_000).await;
+    let sent = f.batch(&outbox, "sent");
+    assert_eq!(sent.phase, Phase::Accepted);
+    assert_eq!(sent.pins[0].upload_ref.as_deref(), Some("1"));
+    assert_eq!(sent.remote.as_ref().unwrap().receipt.task_id, "77");
+    assert_eq!(
+        gateway.paths(),
+        [
+            "/api/v1/annotations/resolve-target",
+            "/api/v1/annotations",
+            "/api/v1/annotations/1/screenshot?environment_id=env&thread_id=thread",
+            "/api/v1/tasks/annotator-batches",
+        ]
+    );
+    let batch: Value = serde_json::from_slice(&gateway.request(3).body).unwrap();
+    assert_eq!(batch["batch_id"], json!(sent.id));
+    assert_eq!((batch["project_id"].clone(), batch["entry"].clone()), (json!(42), json!("thread")));
+
+    // A later capture is reserved and resolved, but not yet accepted.
+    outbox.save(&orbit, "p", &record("later"), false, 301_000).unwrap();
+    drain(orbit.clone(), 301_000).await;
+    assert_eq!(f.batch(&outbox, "later").phase, Phase::HeldBatching);
+
+    // Switching to Local returns only unaccepted work to MCP and keeps the receipt.
+    drain(local.clone(), 302_000).await;
+    assert_eq!(claim(&local, "later").await, 200);
+    assert!(!outbox.contains("later"));
+    assert_eq!(claim(&local, "sent").await, 409);
+    assert_eq!(f.batch(&outbox, "sent").phase, Phase::Accepted);
+    assert_eq!(gateway.paths().len(), 5);
+
+    // Back on Orbit, the accepted batch is polled, never resubmitted.
+    drain(orbit.clone(), 400_000).await;
+    assert_eq!(f.batch(&outbox, "sent").remote.unwrap().state, RemoteState::Done);
+    assert_eq!(gateway.paths()[5], "/api/v1/tasks/77");
+    assert_eq!(gateway.paths().len(), 6);
+}

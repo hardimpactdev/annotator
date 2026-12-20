@@ -8,6 +8,7 @@ mod hotkey;
 mod http;
 mod local_server;
 mod operator;
+mod orbit;
 mod panels;
 mod pending;
 pub mod processor;

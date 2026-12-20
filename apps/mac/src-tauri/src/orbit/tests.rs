@@ -118,7 +118,7 @@ async fn resolve_target_posts_the_lookup_without_a_screenshot() {
     assert!(!target.active_interactive);
     let request = server.request(0);
     assert_eq!((request.method.as_str(), request.path.as_str()), ("POST", "/api/v1/annotations/resolve-target"));
-    assert_eq!(body(&server, 0), json!({"target":{"surface":"commander_browser","origin":"https://app.example.test"}}));
+    assert_eq!(body(&server, 0), json!({"surface":"commander_browser","origin":"https://app.example.test"}));
     assert!(!String::from_utf8_lossy(&request.body).contains("base64"));
     assert!(request.header("authorization").is_none());
 }
@@ -148,10 +148,10 @@ async fn resolve_target_maps_refusals_and_outages() {
 
 #[tokio::test]
 async fn upload_creates_the_hub_annotation_then_puts_the_jpeg() {
-    let server = serve(vec![Reply::new(201, r#"{"data":{"id":"hub-9"}}"#), Reply::new(204, "")]);
+    let server = serve(vec![Reply::new(201, r#"{"data":{"id":9}}"#), Reply::new(204, "")]);
     let capture = capture(thread_record("6f1c0000-0000-4000-8000-000000000001"));
     let reference = Orbit.upload(&gateway_of(&server), &capture).await.ok().unwrap();
-    assert_eq!(reference, "hub-9");
+    assert_eq!(reference, "9");
     let create = server.request(0);
     assert_eq!((create.method.as_str(), create.path.as_str()), ("POST", "/api/v1/annotations"));
     assert_eq!(create.header("idempotency-key"), Some(capture.id.as_str()));
@@ -181,7 +181,7 @@ async fn upload_creates_the_hub_annotation_then_puts_the_jpeg() {
         })
     );
     let put = server.request(1);
-    assert_eq!((put.method.as_str(), put.path.as_str()), ("PUT", "/api/v1/annotations/hub-9/screenshot"));
+    assert_eq!((put.method.as_str(), put.path.as_str()), ("PUT", "/api/v1/annotations/9/screenshot?environment_id=env-1&thread_id=thread-1"));
     assert_eq!(put.header("content-type"), Some("image/jpeg"));
     assert_eq!(put.body, [0xff, 0xd8, 0xff, 0x00, 0x01, 0x02]);
 }
@@ -199,7 +199,7 @@ async fn upload_maps_conflicts_and_outages() {
         permanent(Orbit.upload(&gateway_of(&server), &capture(thread_record("a"))).await);
     }
     // A failed screenshot PUT retries the whole idempotent upload.
-    let server = serve(vec![Reply::new(201, r#"{"data":{"id":"hub-9"}}"#), Reply::new(502, "")]);
+    let server = serve(vec![Reply::new(201, r#"{"data":{"id":9}}"#), Reply::new(502, "")]);
     assert!(matches!(Orbit.upload(&gateway_of(&server), &capture(thread_record("a"))).await, Err(Failure::Retry(..))));
     let server = serve(vec![Reply::new(429, "{}")]);
     assert!(matches!(Orbit.upload(&gateway_of(&server), &capture(thread_record("a"))).await, Err(Failure::Retry(..))));

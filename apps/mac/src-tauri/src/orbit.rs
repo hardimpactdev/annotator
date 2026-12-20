@@ -239,7 +239,7 @@ impl AnnotationProcessor for Orbit {
         Box::pin(async move {
             let url = endpoint(destination, "/api/v1/annotations/resolve-target")?;
             let target = target_lookup(record)?;
-            let body = send(crate::http::short().post(url).json(&json!({"target":target})), "Target resolution").await?;
+            let body = send(crate::http::short().post(url).json(&target), "Target resolution").await?;
             let data = &body["data"];
             match data["outcome"].as_str() {
                 Some("resolved") => {
@@ -284,14 +284,16 @@ impl AnnotationProcessor for Orbit {
             });
             let request = crate::http::short().post(create).header("Idempotency-Key", &capture.id).json(&body);
             let created = send(request, "Hub annotation").await?;
+            // Hub returns the new annotation as `data.id`, a positive integer.
             let hub = id(&created["data"]["id"])
-                .or_else(|| id(&created["data"]["annotation_id"]))
                 .ok_or_else(|| Failure::Permanent("Hub returned no annotation ID.".into()))?;
             let mut put = gateway(destination)?;
             put.path_segments_mut()
                 .map_err(|_| Failure::Permanent("Use an HTTPS Orbit Gateway URL.".into()))?
                 .pop_if_empty()
                 .extend(["api", "v1", "annotations", &hub, "screenshot"]);
+            // Hub checks the thread owner on the screenshot PUT too.
+            put.query_pairs_mut().append_pair("environment_id", &environment).append_pair("thread_id", &thread);
             let request = crate::http::short().put(put).header("Content-Type", "image/jpeg").body(jpeg);
             send(request, "Screenshot upload").await?;
             Ok(hub)

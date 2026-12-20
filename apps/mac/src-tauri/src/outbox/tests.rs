@@ -660,7 +660,7 @@ async fn orbit_delivers_through_the_gateway_and_switching_to_local_keeps_accepte
     let f = Fixture::new();
     let gateway = serve(vec![
         Reply::new(200, r#"{"data":{"outcome":"resolved","target":{"project_id":42,"instance_id":"i","route":"/"}}}"#),
-        Reply::new(201, r#"{"data":{"id":"hub-1"}}"#),
+        Reply::new(201, r#"{"data":{"id":1}}"#),
         Reply::new(204, ""),
         Reply::new(201, r#"{"data":{"task_id":77,"status":"todo"}}"#),
         Reply::new(200, r#"{"data":{"outcome":"resolved","target":{"project_id":42,"instance_id":"i","route":"/"}}}"#),
@@ -697,14 +697,14 @@ async fn orbit_delivers_through_the_gateway_and_switching_to_local_keeps_accepte
     drain(orbit.clone(), 300_000).await;
     let sent = f.batch(&outbox, "sent");
     assert_eq!(sent.phase, Phase::Accepted);
-    assert_eq!(sent.pins[0].upload_ref.as_deref(), Some("hub-1"));
+    assert_eq!(sent.pins[0].upload_ref.as_deref(), Some("1"));
     assert_eq!(sent.remote.as_ref().unwrap().receipt.task_id, "77");
     assert_eq!(
         gateway.paths(),
         [
             "/api/v1/annotations/resolve-target",
             "/api/v1/annotations",
-            "/api/v1/annotations/hub-1/screenshot",
+            "/api/v1/annotations/1/screenshot?environment_id=env&thread_id=thread",
             "/api/v1/tasks/annotator-batches",
         ]
     );

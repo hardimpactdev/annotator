@@ -290,6 +290,17 @@ impl Outbox {
         self.registry.get(selection).map(|_| ())
     }
 
+    /// Settings refuse a destination its processor cannot use, before any capture.
+    pub fn check(&self, destination: &Destination) -> Result<(), String> {
+        let processor = self.registry.get(&destination.selection)?;
+        if destination.local() {
+            return Ok(());
+        }
+        processor.health(destination).map_err(|failure| match failure {
+            Failure::Capture(m) | Failure::Unconfirmed(m) | Failure::Retry(m, _) | Failure::Permanent(m) => m,
+        })
+    }
+
     /// The in-memory view must never get ahead of a failed commit.
     fn edit<T>(&self, change: impl FnOnce(&mut Journal) -> Result<T, String>) -> Result<T, String> {
         let mut guard = self.journal.lock().unwrap();

@@ -163,3 +163,54 @@ import AnnotatorCore
     item["native"]["window"]["title"] = .string("Workspace")
     #expect(windowRow() == "Workspace")
 }
+
+/// The settings Rust returns by default: standalone Local + MCP.
+private let defaultSettings: JSON = .object([
+    "processor": .object(["processorId": .string("local"), "destinationKey": .string("")]),
+    "serverAutoStart": .bool(true), "serverURL": .string("http://127.0.0.1:29703/annotations"),
+    "operatorEnabled": .bool(true), "operatorAutoStart": .bool(true),
+    "hotkey": .object(["keyCode": .number(0), "modifiers": .number(2304)]),
+])
+
+@Test func processorPickerDefaultsToLocalAndShowsNoGateway() throws {
+    #expect(ProcessorSetting.id(defaultSettings) == "local")
+    #expect(ProcessorSetting.url(defaultSettings) == "")
+    // Settings saved before processors existed, or with an unknown processor, show Local.
+    #expect(ProcessorSetting.id(.object([:])) == "local")
+    #expect(ProcessorSetting.id(.object(["processor": .object(["processorId": .string("other")])])) == "local")
+    let saved = try JSON.decode(JSONEncoder().encode(defaultSettings))
+    #expect(saved == defaultSettings)
+}
+
+@Test func choosingOrbitSavesOnlyTheGatewayURLAndKeepsOtherSettings() throws {
+    var settings = defaultSettings
+    ProcessorSetting.choose("orbit", in: &settings)
+    #expect(settings["processor"] == .object(["processorId": .string("orbit"), "destinationKey": .string("https://gateway.orbit")]))
+    ProcessorSetting.setURL("https://orbit.example.test", in: &settings)
+    #expect(ProcessorSetting.url(settings) == "https://orbit.example.test")
+    // Switching away and back keeps an edited URL until Local is chosen.
+    ProcessorSetting.choose("orbit", in: &settings)
+    #expect(ProcessorSetting.url(settings) == "https://orbit.example.test")
+    for key in ["serverAutoStart", "serverURL", "operatorEnabled", "operatorAutoStart", "hotkey"] {
+        #expect(settings[key] == defaultSettings[key], "\(key)")
+    }
+    // The bridge payload round-trips through `save_settings` unchanged, with no token fields.
+    let loaded = try JSON.decode(JSONEncoder().encode(settings))
+    #expect(loaded == settings)
+    #expect(Set(loaded["processor"].objectKeys) == ["processorId", "destinationKey"])
+}
+
+@Test func choosingLocalRestoresTheStandaloneDefaults() {
+    var settings = defaultSettings
+    ProcessorSetting.choose("orbit", in: &settings)
+    ProcessorSetting.setURL("https://orbit.example.test", in: &settings)
+    ProcessorSetting.choose("local", in: &settings)
+    #expect(settings == defaultSettings)
+    // The URL field does nothing while Local is selected.
+    ProcessorSetting.setURL("https://orbit.example.test", in: &settings)
+    #expect(settings == defaultSettings)
+}
+
+private extension JSON {
+    var objectKeys: [String] { if case .object(let value) = self { Array(value.keys) } else { [] } }
+}

@@ -722,7 +722,7 @@ pub fn save_settings(app: &crate::runtime::AppHandle, new: Settings) -> Result<S
             return Err("Use an HTTPS annotation server or a local HTTP server on this Mac.".into());
         }
         let merged = core.settings.merged(new);
-        state.outbox.validate(&merged.processor)?;
+        state.outbox.check(&merged.destination())?;
         merged.save(&Settings::file())?;
         let old = std::mem::replace(&mut core.settings, merged.clone());
         Ok((old, merged))

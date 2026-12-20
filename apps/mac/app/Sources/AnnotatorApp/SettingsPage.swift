@@ -20,6 +20,14 @@ struct SettingsPage: View {
                             else { Button(model.state["localServer"]["running"].bool ? "Stop" : "Start") { model.act("server_control", ["action": .string(model.state["localServer"]["running"].bool ? "stop" : "start")]) }.buttonStyle(.kit).disabled(model.state["localServer"]["busy"].bool) }
                         }
                     }
+                    KitGroup("Processor", footer: ProcessorSetting.id(model.settings) == ProcessorSetting.orbit
+                        ? "Orbit resolves each capture's project and sends batches to Hub. Orbit Gateway knows this Mac by its WireGuard identity, so no token is stored."
+                        : "Local keeps comments in the annotation server above. Agents claim them over MCP.") {
+                        KitRow("Send annotations to") { KitPicker(selection: processor, options: [(ProcessorSetting.local, "Local"), (ProcessorSetting.orbit, "Orbit")]).frame(width: 160) }
+                        if ProcessorSetting.id(model.settings) == ProcessorSetting.orbit {
+                            KitRow("Orbit Gateway URL") { KitTextField(ProcessorSetting.gateway, text: gateway).frame(width: 290) }
+                        }
+                    }
                     KitGroup("Server tools") {
                         KitRow("Restart the local server") { Button("Restart") { model.act("server_control", ["action": .string("restart")]) }.buttonStyle(.kit).disabled(model.state["localServer"] == .null || model.state["localServer"]["busy"].bool) }
                         KitRow("Server URL") { Button("Open in browser") { model.act("open_server") }.buttonStyle(.kit) }
@@ -57,6 +65,8 @@ struct SettingsPage: View {
     }
     private func text(_ key: String) -> Binding<String> { Binding(get: { model.settings[key].string }, set: { model.settings[key] = .string($0) }) }
     private func toggle(_ key: String) -> Binding<Bool> { Binding(get: { model.settings[key].bool }, set: { model.settings[key] = .bool($0) }) }
+    private var processor: Binding<String> { Binding(get: { ProcessorSetting.id(model.settings) }, set: { ProcessorSetting.choose($0, in: &model.settings) }) }
+    private var gateway: Binding<String> { Binding(get: { ProcessorSetting.url(model.settings) }, set: { ProcessorSetting.setURL($0, in: &model.settings) }) }
     private func startRecording() {
         recorder.toggle(changed: { recording in
             model.act("hotkey_recording", ["recording": .bool(recording)])
@@ -64,6 +74,35 @@ struct SettingsPage: View {
             model.settings["hotkey"] = .object(["keyCode": .number(Double(keyCode)), "modifiers": .number(Double(modifiers))])
             Task { await model.saveSettings() }
         })
+    }
+}
+/// The processor choice in `settings.processor`. Local + MCP is the default. Orbit keeps only
+/// its Gateway URL as the destination key, never a credential. Saving goes through `save_settings`.
+enum ProcessorSetting {
+    static let local = "local"
+    static let orbit = "orbit"
+    static let gateway = "https://gateway.orbit"
+
+    static func id(_ settings: JSON) -> String { settings["processor"]["processorId"].string == orbit ? orbit : local }
+
+    static func url(_ settings: JSON) -> String {
+        id(settings) == orbit ? settings["processor"]["destinationKey"].string : ""
+    }
+
+    static func choose(_ processor: String, in settings: inout JSON) {
+        var selection = settings["processor"]
+        if processor == orbit {
+            selection["processorId"] = .string(orbit)
+            if selection["destinationKey"].string.trimmingCharacters(in: .whitespaces).isEmpty { selection["destinationKey"] = .string(gateway) }
+        } else {
+            selection = .object(["processorId": .string(local), "destinationKey": .string("")])
+        }
+        settings["processor"] = selection
+    }
+
+    static func setURL(_ url: String, in settings: inout JSON) {
+        guard id(settings) == orbit else { return }
+        settings["processor"]["destinationKey"] = .string(url)
     }
 }
 extension String { var nilIfEmpty: String? { isEmpty ? nil : self } }

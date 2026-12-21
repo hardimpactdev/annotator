@@ -70,6 +70,13 @@ pub struct Shared {
     pub outbox: Outbox,
     pub operator: OperatorQueue,
     pub permission_waiters: Mutex<Vec<tokio::sync::oneshot::Sender<Permissions>>>,
+    /// The Orbit destination the realtime listener follows; `None` on Local.
+    pub realtime: tokio::sync::watch::Sender<Option<crate::processor::Destination>>,
+}
+
+fn realtime_target(settings: &Settings) -> Option<crate::processor::Destination> {
+    let destination = settings.destination();
+    (destination.selection.processor_id == crate::orbit::ORBIT).then_some(destination)
 }
 
 pub fn shared(app: &crate::runtime::AppHandle) -> Arc<Shared> {
@@ -101,6 +108,7 @@ pub fn setup(app: &crate::runtime::AppHandle) {
     let registry = Registry::builtin();
     settings.use_available_processor(&registry);
     let outbox = Outbox::open(PendingStore::standard(), registry, &settings.destination());
+    let (realtime, target) = tokio::sync::watch::channel(realtime_target(&settings));
     let changed = app.clone();
     let reachable = app.clone();
     let queue = QueueMonitor::new(move || queue_changed(&changed), move || {
@@ -127,6 +135,7 @@ pub fn setup(app: &crate::runtime::AppHandle) {
         outbox,
         operator: OperatorQueue::default(),
         permission_waiters: Mutex::default(),
+        realtime,
     });
 
     // The helper answers with `online` and `permissions`; onboarding opens when one is missing.
@@ -139,6 +148,12 @@ pub fn setup(app: &crate::runtime::AppHandle) {
     shared(app).queue.start(client(app));
     let scheduler = app.clone();
     crate::runtime::spawn(async move { run_scheduler(scheduler).await });
+    let listener = app.clone();
+    crate::runtime::spawn(crate::orbit::realtime::run(
+        target,
+        move |destination, task| shared(&listener).outbox.wake_remote(destination, task),
+        Default::default(),
+    ));
     let pruned = crate::surfaces::prune_stale(&crate::surfaces::directory(&home()));
     if pruned > 0 {
         crate::log(&format!("Pruned {pruned} stale surface manifest(s)"));
@@ -728,6 +743,8 @@ pub fn save_settings(app: &crate::runtime::AppHandle, new: Settings) -> Result<S
         Ok((old, merged))
     })?;
     state.outbox.wake.notify_one();
+    // Always publish: wake_remote matches the full destination, queue URL included.
+    state.realtime.send_replace(realtime_target(&merged));
     if old.server_url != merged.server_url {
         with(app, |core| core.server.running = false);
         refresh_server_status(app, false);

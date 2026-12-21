@@ -416,6 +416,29 @@ impl Outbox {
         Ok(())
     }
 
+    /// A remote change notice: poll the matching active receipts now. The change stays in memory;
+    /// the next poll commits the result. A wake during a poll in flight is lost to that poll's
+    /// 30 s reschedule, which is fine.
+    pub fn wake_remote(&self, destination: &Destination, task_id: Option<&str>) -> bool {
+        let mut guard = self.journal.lock().unwrap();
+        let Ok(journal) = guard.as_mut() else { return false };
+        let mut woke = false;
+        for b in journal.batches.iter_mut().filter(|b| {
+            b.project.destination == *destination
+                && b.phase == Phase::Accepted
+                && b.retry_at.is_some()
+                && task_id.is_none_or(|id| b.remote.as_ref().is_some_and(|s| s.receipt.task_id == id))
+        }) {
+            b.retry_at = Some(0);
+            woke = true;
+        }
+        drop(guard);
+        if woke {
+            self.wake.notify_one();
+        }
+        woke
+    }
+
     /// Reconcile between requests, so a response already in flight commits
     /// before a switch to Local can release any reservations. Persist release
     /// intent before the first HTTP request, including across restart.
@@ -762,6 +785,38 @@ impl Outbox {
             }
         }
         Ok(true)
+    }
+}
+
+/// Test support for other modules: an Outbox with one active Accepted batch per task.
+#[cfg(test)]
+impl Outbox {
+    pub fn with_accepted(root: std::path::PathBuf, destination: &Destination, tasks: &[&str]) -> Self {
+        let mut journal = Journal::default();
+        for task in tasks {
+            let record = json!({"id": format!("pin-{task}"), "comment": "c"});
+            let mut batch = Batch::new(destination.clone(), "p", &record, false, 0);
+            batch.phase = Phase::Accepted;
+            batch.retry_at = Some(i64::MAX);
+            batch.remote = Some(Status {
+                state: RemoteState::InProgress,
+                receipt: Receipt { task_id: (*task).into(), ..Default::default() },
+            });
+            journal.batches.push(batch);
+        }
+        let files = root.join("outbox");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("journal.json"), serde_json::to_vec(&journal).unwrap()).unwrap();
+        Self::open(PendingStore { root }, Registry::builtin(), destination)
+    }
+
+    /// The retry time of the batch for `task`.
+    pub fn retry_at(&self, task: &str) -> Option<i64> {
+        let guard = self.journal.lock().unwrap();
+        let batch = guard.as_ref().unwrap().batches.iter().find(|b| {
+            b.remote.as_ref().is_some_and(|s| s.receipt.task_id == task)
+        });
+        batch.unwrap().retry_at
     }
 }
 

@@ -760,3 +760,58 @@ fn pre_8f2_journal_receipts_still_load() {
     // Empty new fields are not written, so an old app can still read the journal.
     assert_eq!(serde_json::to_value(&status).unwrap(), old);
 }
+
+fn orbit_destination(key: &str, queue: &str) -> Destination {
+    Destination {
+        selection: Selection { processor_id: "orbit".into(), destination_key: key.into() },
+        queue_url: queue.into(),
+    }
+}
+
+#[test]
+fn remote_wake_polls_matching_active_receipts_in_memory_only() {
+    let root = temp_dir("wake");
+    let dest = orbit_destination("https://gateway.orbit", "http://127.0.0.1:29703/annotations");
+    let outbox = Outbox::with_accepted(root.clone(), &dest, &["77", "78", "done"]);
+    let journal = root.join("outbox/journal.json");
+    // A Done receipt is no longer polled.
+    outbox.journal.lock().unwrap().as_mut().unwrap().batches[2].retry_at = None;
+    let before = std::fs::read(&journal).unwrap();
+    let modified = std::fs::metadata(&journal).unwrap().modified().unwrap();
+
+    // Another task, another Gateway, or another queue URL wakes nothing.
+    assert!(!outbox.wake_remote(&dest, Some("79")));
+    assert!(!outbox.wake_remote(&orbit_destination("https://other.orbit", &dest.queue_url), None));
+    assert!(!outbox.wake_remote(&orbit_destination(&dest.selection.destination_key, "http://127.0.0.1:1/a"), None));
+    assert!(!outbox.wake_remote(&dest, Some("done")));
+    assert_eq!(outbox.retry_at("77"), Some(i64::MAX));
+
+    assert!(outbox.wake_remote(&dest, Some("77")));
+    assert_eq!((outbox.retry_at("77"), outbox.retry_at("78"), outbox.retry_at("done")), (Some(0), Some(i64::MAX), None));
+    assert!(outbox.wake_remote(&dest, None));
+    assert_eq!((outbox.retry_at("78"), outbox.retry_at("done")), (Some(0), None));
+    // The wake is in memory only.
+    assert_eq!(std::fs::read(&journal).unwrap(), before);
+    assert_eq!(std::fs::metadata(&journal).unwrap().modified().unwrap(), modified);
+    // The scheduler now picks the woken receipt; Done stays out.
+    let job = outbox.next(&dest, 1).unwrap().unwrap();
+    assert_eq!(job.phase, Phase::Accepted);
+    assert_ne!(job.remote.unwrap().receipt.task_id, "done");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn remote_wake_skips_unaccepted_batches_and_a_broken_journal() {
+    let root = temp_dir("wake-broken");
+    let dest = orbit_destination("https://gateway.orbit", "http://127.0.0.1:29703/annotations");
+    let outbox = Outbox::with_accepted(root.clone(), &dest, &["77"]);
+    {
+        let mut guard = outbox.journal.lock().unwrap();
+        let batch = &mut guard.as_mut().unwrap().batches[0];
+        batch.phase = Phase::Retryable;
+    }
+    assert!(!outbox.wake_remote(&dest, None));
+    *outbox.journal.lock().unwrap() = Err("broken".into());
+    assert!(!outbox.wake_remote(&dest, None));
+    let _ = std::fs::remove_dir_all(&root);
+}

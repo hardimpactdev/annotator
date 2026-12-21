@@ -589,5 +589,7 @@ fn text_or_empty(value: &Value) -> String {
     text(value).unwrap_or_default().to_owned()
 }
 
+pub mod realtime;
+
 #[cfg(test)]
 mod tests;

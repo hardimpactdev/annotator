@@ -64,12 +64,32 @@ struct DeliveryDetails: View {
             if pin["excludeScreenshot"].bool {
                 KitFieldRow("Screenshot", value: "Excluded", lines: 1)
             }
+            let links = Self.links(receipt)
+            if let summary = links.summary {
+                KitFieldRow("Summary", value: summary, lines: 6)
+            }
+            if let commander = links.commander {
+                KitRow("Commander") {
+                    Link("Open in Commander", destination: commander).buttonStyle(.kit)
+                }
+            }
+            if let pullRequest = links.pullRequest {
+                KitRow("Pull request") {
+                    Link(pullRequest.absoluteString, destination: pullRequest).lineLimit(1).truncationMode(.middle)
+                }
+            }
             ForEach(["taskId", "instanceId", "instanceUrl", "environmentId", "threadId"], id: \.self) { key in
                 if !receipt[key].string.isEmpty {
                     KitFieldRow(labels[key] ?? key, value: receipt[key].string, lines: 3)
                 }
             }
         }
+    }
+    /// The receipt's summary and the links that are safe to open. Others are not shown.
+    static func links(_ receipt: JSON) -> (summary: String?, commander: URL?, pullRequest: URL?) {
+        let summary = receipt["summary"].string.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (summary.isEmpty ? nil : summary, DeliveryLinks.threadURL(receipt["threadLink"].string),
+                DeliveryLinks.httpsURL(receipt["prUrl"].string))
     }
     private let labels = ["taskId": "Task", "instanceId": "Instance", "instanceUrl": "Instance URL",
                           "environmentId": "Environment", "threadId": "Thread"]

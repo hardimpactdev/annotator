@@ -3,6 +3,8 @@
 use crate::processor::*;
 use base64::Engine;
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
 
 pub const ORBIT: &str = "orbit";
 pub const DEFAULT_GATEWAY: &str = "https://gateway.orbit";
@@ -26,7 +28,64 @@ const BROWSERS: [&str; 12] = [
     "com.vivaldi.Vivaldi",
 ];
 
-pub struct Orbit;
+/// Thread link prefixes: the canonical one first, then the legacy one Conn still writes.
+const THREAD_LINKS: [&str; 2] = ["orbit://thread/", "conn://thread/"];
+const MAX_THREAD_PART: usize = 256;
+/// Hub annotation statuses. They never change a batch's remote state.
+const ANNOTATION_STATUSES: [&str; 3] = ["todo", "in_progress", "done"];
+
+/// The processor keeps one annotation cursor per Gateway and capture-owner thread, in memory only.
+#[derive(Default)]
+pub struct Orbit {
+    feeds: Mutex<HashMap<(String, String, String), Feed>>,
+}
+
+#[derive(Default)]
+struct Feed {
+    cursor: Option<String>,
+    rows: BTreeMap<String, Row>,
+}
+
+#[derive(Clone, Debug)]
+struct Row {
+    updated_at: String,
+    text: Option<String>,
+}
+
+/// One environment or thread ID: 1 to 256 characters, with no `/`, whitespace or control
+/// characters. `:` is allowed, as in `mcp:launch:…`. `?` and `#` would change the link's meaning.
+fn thread_part(part: &str) -> bool {
+    let count = part.chars().count();
+    (1..=MAX_THREAD_PART).contains(&count)
+        && !part.chars().any(|c| matches!(c, '/' | '?' | '#') || c.is_whitespace() || c.is_control())
+}
+
+/// Splits `orbit://thread/<env>/<thread>` or legacy `conn://thread/<env>/<thread>` by string
+/// rules only. Any other scheme or shape is refused.
+pub fn parse_thread_link(link: &str) -> Option<(String, String)> {
+    let rest = THREAD_LINKS.iter().find_map(|prefix| link.strip_prefix(prefix))?;
+    let (environment, thread) = rest.split_once('/')?;
+    (thread_part(environment) && thread_part(thread)).then(|| (environment.to_owned(), thread.to_owned()))
+}
+
+/// The canonical `orbit://thread/<env>/<thread>` link, when both parts are valid.
+pub fn thread_link(environment: &str, thread: &str) -> Option<String> {
+    (thread_part(environment) && thread_part(thread)).then(|| format!("{}{environment}/{thread}", THREAD_LINKS[0]))
+}
+
+/// Rewrites a valid `orbit://` or `conn://` thread link to the canonical form.
+pub fn normalize_thread_link(link: &str) -> Option<String> {
+    let (environment, thread) = parse_thread_link(link)?;
+    thread_link(&environment, &thread)
+}
+
+/// An `https://` URL on a named host without credentials, such as a pull request.
+pub fn safe_https(link: &str) -> Option<String> {
+    let url = url::Url::parse(link).ok()?;
+    let named = matches!(url.host(), Some(url::Host::Domain(host)) if !host.is_empty());
+    (url.scheme() == "https" && named && url.username().is_empty() && url.password().is_none())
+        .then(|| url.to_string())
+}
 
 /// The Gateway base URL: HTTPS, or plain HTTP only on loopback for tests.
 pub fn gateway(destination: &Destination) -> Result<url::Url, Failure> {
@@ -171,6 +230,7 @@ fn optional(task: &Value, key: &str) -> Option<String> {
 }
 
 /// The latest task snapshot. Fields Hub leaves out keep their previous value.
+/// The task alone sets the remote state.
 fn status(task: &Value, previous: Option<&Receipt>) -> Result<Status, Failure> {
     let task_id = id(&task["task_id"])
         .or_else(|| id(&task["id"]))
@@ -180,16 +240,85 @@ fn status(task: &Value, previous: Option<&Receipt>) -> Result<Status, Failure> {
     let state = state(name, task["needs_attention"] == true)
         .ok_or_else(|| Failure::Retry(format!("Orbit reported an unknown task status {name:?}."), None))?;
     let keep = |key: &str, old: Option<&Option<String>>| optional(task, key).or_else(|| old.cloned().flatten());
+    let old = previous.cloned().unwrap_or_default();
+    let environment_id = keep("environment_id", Some(&old.environment_id));
+    let thread_id = keep("thread_id", Some(&old.thread_id));
+    let thread_link = old.thread_link.clone().or_else(|| match (&environment_id, &thread_id) {
+        (Some(environment), Some(thread)) => self::thread_link(environment, thread),
+        _ => None,
+    });
     Ok(Status {
         state,
         receipt: Receipt {
             task_id,
-            instance_id: keep("instance_id", previous.map(|r| &r.instance_id)),
-            instance_url: keep("instance_url", previous.map(|r| &r.instance_url)),
-            environment_id: keep("environment_id", previous.map(|r| &r.environment_id)),
-            thread_id: keep("thread_id", previous.map(|r| &r.thread_id)),
+            instance_id: keep("instance_id", Some(&old.instance_id)),
+            instance_url: keep("instance_url", Some(&old.instance_url)),
+            environment_id,
+            thread_id,
+            thread_link,
+            summary: text(&task["attention"]["message"]).map(str::to_owned).or(old.summary),
+            pr_url: text(&task["pull_request"]["url"]).and_then(safe_https).or(old.pr_url),
+            source_environment_id: old.source_environment_id,
+            source_thread_id: old.source_thread_id,
+            uploaded_ids: old.uploaded_ids,
         },
     })
+}
+
+/// A best-effort read. Its failures are logged by the caller and never fail a status poll.
+async fn read(url: url::Url, what: &str) -> Result<Value, String> {
+    send(crate::http::short().get(url), what).await.map_err(|failure| match failure {
+        Failure::Retry(message, _) | Failure::Permanent(message) | Failure::Unconfirmed(message) | Failure::Capture(message) => {
+            message
+        }
+    })
+}
+
+fn api(destination: &Destination, segments: &[&str]) -> Result<url::Url, String> {
+    let mut url = gateway(destination).map_err(|_| "Use an HTTPS Orbit Gateway URL.".to_owned())?;
+    url.path_segments_mut()
+        .map_err(|_| "Use an HTTPS Orbit Gateway URL.".to_owned())?
+        .pop_if_empty()
+        .extend(["api", "v1"])
+        .extend(segments);
+    Ok(url)
+}
+
+/// The implementer agent's thread from the task's latest implementer with a Commander thread.
+struct Implementer {
+    environment_id: Option<String>,
+    thread_id: Option<String>,
+    link: Option<String>,
+}
+
+fn implementer(agents: &Value) -> Option<Implementer> {
+    let latest = agents
+        .as_array()?
+        .iter()
+        .enumerate()
+        .filter(|(_, agent)| agent["role"] == "implementer" && agent["conn"].is_object())
+        .max_by_key(|(index, agent)| {
+            let at = text(&agent["started_at"]).or_else(|| text(&agent["created_at"])).unwrap_or_default();
+            (at.to_owned(), *index)
+        })?
+        .1;
+    let conn = &latest["conn"];
+    let environment_id = text(&conn["environment_id"]).map(str::to_owned);
+    let thread_id = text(&conn["thread_id"]).map(str::to_owned);
+    let link = text(&conn["link"]).and_then(normalize_thread_link).or_else(|| match (&environment_id, &thread_id) {
+        (Some(environment), Some(thread)) => thread_link(environment, thread),
+        _ => None,
+    });
+    Some(Implementer { environment_id, thread_id, link })
+}
+
+/// The newest summary or question among the batch's own Hub annotations.
+fn latest_text(rows: &BTreeMap<String, Row>, ids: &[String]) -> Option<String> {
+    ids.iter()
+        .filter_map(|id| Some((id, rows.get(id)?)))
+        .filter_map(|(id, row)| Some(((row.updated_at.clone(), id.parse::<u64>().unwrap_or(0)), row.text.clone()?)))
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, text)| text)
 }
 
 /// The task text for Hub, cut on a character boundary to the batch limit.
@@ -316,10 +445,24 @@ impl AnnotationProcessor for Orbit {
                 "entry": if thread.is_some() { "thread" } else { "annotator" },
                 "annotations": annotations(&batch.captures),
             });
-            if let Some((environment, thread)) = thread {
+            if let Some((environment, thread)) = &thread {
                 body["source_environment_id"] = json!(environment);
                 body["source_thread_id"] = json!(thread);
             }
+            let uploaded: Vec<String> = batch
+                .captures
+                .iter()
+                .filter_map(|c| c.upload_ref.as_deref().map(str::trim).filter(|r| !r.is_empty()).map(str::to_owned))
+                .collect();
+            // The capture owner is kept apart from the implementer thread Hub reports.
+            let source = |mut status: Status| {
+                if let Some((environment, thread)) = &thread {
+                    status.receipt.source_environment_id = Some(environment.clone());
+                    status.receipt.source_thread_id = Some(thread.clone());
+                }
+                status.receipt.uploaded_ids = uploaded.clone();
+                status
+            };
             let request = crate::http::short().post(url).header("Idempotency-Key", &batch.id).json(&body);
             // Hub may have admitted the batch when the reply is lost or a server error
             // follows. Replay the same batch id; never treat it as refused.
@@ -331,7 +474,7 @@ impl AnnotationProcessor for Orbit {
             let delay = crate::annotations::retry_after(&response);
             let reply: Value = response.json().await.unwrap_or(Value::Null);
             match code {
-                200..=299 => status(&reply["data"], None).map(Accepted::Remote).map_err(|e| match e {
+                200..=299 => status(&reply["data"], None).map(|s| Accepted::Remote(source(s))).map_err(|e| match e {
                     Failure::Retry(message, _) => Failure::Unconfirmed(message),
                     other => other,
                 }),
@@ -354,9 +497,96 @@ impl AnnotationProcessor for Orbit {
                 .pop_if_empty()
                 .extend(["api", "v1", "tasks", &previous.receipt.task_id]);
             let body = send(crate::http::short().get(url), "Task status").await?;
-            status(&body["data"], Some(&previous.receipt))
+            let mut status = status(&body["data"], Some(&previous.receipt))?;
+            let receipt = &mut status.receipt;
+            if receipt.environment_id.is_none() || receipt.thread_id.is_none() || receipt.thread_link.is_none() {
+                match self.agents(destination, &receipt.task_id).await {
+                    Ok(Some(agent)) => {
+                        receipt.environment_id = receipt.environment_id.take().or(agent.environment_id);
+                        receipt.thread_id = receipt.thread_id.take().or(agent.thread_id);
+                        receipt.thread_link = receipt.thread_link.take().or(agent.link);
+                    }
+                    Ok(None) => {}
+                    Err(message) => eprintln!("Orbit task agents: {message}"),
+                }
+            }
+            // Only the capture owner's thread may be queried, never the implementer's.
+            if let (Some(environment), Some(thread)) = (&receipt.source_environment_id, &receipt.source_thread_id) {
+                if !receipt.uploaded_ids.is_empty() {
+                    match self.refresh(destination, environment, thread).await {
+                        Ok(rows) => {
+                            if let Some(text) = latest_text(&rows, &receipt.uploaded_ids) {
+                                receipt.summary = Some(text);
+                            }
+                        }
+                        Err(message) => eprintln!("Orbit annotations: {message}"),
+                    }
+                }
+            }
+            Ok(status)
         })
     }
+}
+
+impl Orbit {
+    async fn agents(&self, destination: &Destination, task: &str) -> Result<Option<Implementer>, String> {
+        let body = read(api(destination, &["tasks", task, "agents"])?, "Task agents").await?;
+        Ok(implementer(&body["data"]))
+    }
+
+    /// Advances the cursor for one capture-owner thread and returns its cached annotations.
+    async fn refresh(&self, destination: &Destination, environment: &str, thread: &str) -> Result<BTreeMap<String, Row>, String> {
+        let base = api(destination, &["annotations"])?;
+        let key = (base.to_string(), environment.to_owned(), thread.to_owned());
+        let mut cursor = self.feeds.lock().unwrap().get(&key).and_then(|f| f.cursor.clone());
+        // A stale cursor gets one full read.
+        for _ in 0..2 {
+            let mut url = base.clone();
+            {
+                let mut query = url.query_pairs_mut();
+                query.append_pair("environment_id", environment).append_pair("thread_id", thread);
+                if let Some(cursor) = &cursor {
+                    query.append_pair("cursor", cursor);
+                }
+            }
+            let body = read(url, "Hub annotations").await?;
+            let meta = &body["meta"];
+            let rows = body["data"].as_array().ok_or("Hub returned no annotations.")?;
+            let refresh = meta["full_refresh_required"] == true;
+            let full = cursor.is_none() || meta["mode"] == "full";
+            if refresh && !full {
+                self.feeds.lock().unwrap().remove(&key);
+                cursor = None;
+                continue;
+            }
+            let mut feeds = self.feeds.lock().unwrap();
+            let feed = feeds.entry(key.clone()).or_default();
+            if full || refresh {
+                feed.rows.clear();
+            }
+            for removed in meta["removed"].as_array().into_iter().flatten().filter_map(id) {
+                feed.rows.remove(&removed);
+            }
+            for row in rows {
+                let Some(id) = id(&row["id"]) else { continue };
+                let status = row["status"].as_str().unwrap_or_default();
+                if !ANNOTATION_STATUSES.contains(&status) {
+                    eprintln!("Orbit annotations: ignoring annotation {id} with status {status:?}.");
+                    continue;
+                }
+                let text = text(&row["summary"]).or_else(|| text(&row["question"])).map(str::to_owned);
+                let updated_at = text_or_empty(&row["updated_at"]);
+                feed.rows.insert(id, Row { updated_at, text });
+            }
+            feed.cursor = text(&meta["cursor"]).map(str::to_owned).or(if full { None } else { cursor });
+            return Ok(feed.rows.clone());
+        }
+        Err("Hub asked for a full refresh twice.".into())
+    }
+}
+
+fn text_or_empty(value: &Value) -> String {
+    text(value).unwrap_or_default().to_owned()
 }
 
 #[cfg(test)]

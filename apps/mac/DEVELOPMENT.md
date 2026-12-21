@@ -202,3 +202,18 @@ page path never leaves the Mac: target lookups carry only `https://<host>`.
 Captures from Chrome or native apps outside a Commander thread are sent as text
 only for now. Switching back to Local returns unaccepted captures to the queue
 and keeps accepted Orbit batches.
+
+Accepted batches are polled every 30 s. While Orbit is selected,
+`src-tauri/src/orbit/realtime.rs` also listens for Hub change notices over NATS
+WebSocket, so status, PR links and summaries update at once. It reads the socket
+URL and subject from `GET /api/v1/realtime`, and gets a fresh one-use grant from
+`POST /api/v1/realtime/auth` before every connect. The socket must be `wss://`,
+verified by `rustls-platform-verifier` against the macOS trust store. An
+`annotation.invalidated` notice wakes every active batch; `task.updated` and
+`task.deleted` wake their task's batch. Wakes coalesce over 250 ms and stay in
+memory. On an outage the listener logs, backs off (5 s up to 30 s) and polling
+continues. Local or a new Gateway URL closes the socket at once.
+
+The live check needs the fleet network:
+`cargo test --manifest-path src-tauri/Cargo.toml live_ -- --ignored --nocapture`.
+It waits up to `ANNOTATOR_LIVE_WAIT` seconds (default 300) for a real `task.updated`.

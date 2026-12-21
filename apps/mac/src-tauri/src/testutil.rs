@@ -69,15 +69,24 @@ pub fn serve(replies: Vec<Reply>) -> Server {
 
 /// Like `serve`, on a listener the test bound itself, such as a port that was closed before.
 pub fn serve_on(listener: TcpListener, replies: Vec<Reply>) -> Server {
+    serve_indexed(listener, move |index, _| replies.get(index).or(replies.last()).cloned().unwrap_or(Reply::new(200, "")))
+}
+
+/// Answers each request with `reply(request)`.
+pub fn serve_with(listener: TcpListener, reply: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> Server {
+    serve_indexed(listener, move |_, request| reply(request))
+}
+
+/// `reply` gets the connection's index, in accept order, and its request.
+fn serve_indexed(listener: TcpListener, reply: impl Fn(usize, &Request) -> Reply + Send + Sync + 'static) -> Server {
+    let reply = Arc::new(reply);
     let port = listener.local_addr().unwrap().port();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let recorded = requests.clone();
     std::thread::spawn(move || {
-        let mut index = 0;
-        for stream in listener.incoming() {
+        for (index, stream) in listener.incoming().enumerate() {
             let Ok(mut stream) = stream else { continue };
-            let reply = replies.get(index).or(replies.last()).cloned().unwrap_or(Reply::new(200, ""));
-            index += 1;
+            let reply = reply.clone();
             let recorded = recorded.clone();
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -102,7 +111,9 @@ pub fn serve_on(listener: TcpListener, replies: Vec<Reply>) -> Server {
                     .and_then(|(_, v)| v.parse::<usize>().ok()).unwrap_or(0);
                 let mut body = vec![0; length];
                 let _ = reader.read_exact(&mut body);
-                recorded.lock().unwrap().push(Request { method, path, headers, body });
+                let request = Request { method, path, headers, body };
+                recorded.lock().unwrap().push(request.clone());
+                let reply = reply(index, &request);
                 std::thread::sleep(reply.delay);
                 let extra: String = reply.headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
                 let response = format!(

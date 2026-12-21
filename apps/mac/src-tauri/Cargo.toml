@@ -14,6 +14,13 @@ uuid = { version = "1", features = ["v4"] }
 url = "2"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# crates.io 0.53.0 calls load_native_certs() even with a custom tls_client_config (nats.rs #1622).
+async-nats = { git = "https://github.com/nats-io/nats.rs", rev = "5e7011dcf1afc1062b19fa4e0495506a00eb3eea", default-features = false, features = ["ring", "websockets", "nuid"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
+
+[dev-dependencies]
+tokio-tungstenite = "0.28"
 
 # Proc macros and build scripts are stripped by default in release builds. On macOS 27 the
 # stripped proc-macro dylibs fail to load, so a clean release build fails. They never ship.

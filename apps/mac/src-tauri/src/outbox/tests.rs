@@ -25,6 +25,7 @@ fn receipt() -> Receipt {
         instance_url: Some("https://example.test".into()),
         environment_id: Some("env".into()),
         thread_id: Some("thread".into()),
+        ..Default::default()
     }
 }
 
@@ -388,6 +389,11 @@ async fn receipt_and_status_survive_retention_without_resubmitting() {
             .await
             .unwrap();
     assert_eq!(report.deleted, [Some(1)]);
+    // The journal keeps the pre-8F-2 receipt shape, and reopening it reads the receipt back.
+    let journal: Value = serde_json::from_slice(&std::fs::read(f.store.root.join("outbox/journal.json")).unwrap()).unwrap();
+    let saved = journal["batches"].as_array().unwrap().iter().find(|b| b["remote"].is_object()).unwrap();
+    let keys: Vec<_> = saved["remote"]["receipt"].as_object().unwrap().keys().cloned().collect();
+    assert_eq!(keys, ["taskId", "instanceId", "instanceUrl", "environmentId", "threadId"]);
     let outbox = f.open();
     f.drain(&outbox, 86_400_003).await;
     assert_eq!(f.batch(&outbox, "sent").remote.unwrap().receipt, receipt());
@@ -727,7 +733,30 @@ async fn orbit_delivers_through_the_gateway_and_switching_to_local_keeps_accepte
 
     // Back on Orbit, the accepted batch is polled, never resubmitted.
     drain(orbit.clone(), 400_000).await;
-    assert_eq!(f.batch(&outbox, "sent").remote.unwrap().state, RemoteState::Done);
-    assert_eq!(gateway.paths()[5], "/api/v1/tasks/77");
-    assert_eq!(gateway.paths().len(), 6);
+    let remote = f.batch(&outbox, "sent").remote.unwrap();
+    assert_eq!(remote.state, RemoteState::Done);
+    assert_eq!(remote.receipt.source_environment_id.as_deref(), Some("env"));
+    assert_eq!(remote.receipt.source_thread_id.as_deref(), Some("thread"));
+    assert_eq!(remote.receipt.uploaded_ids, ["1"]);
+    // Best-effort reads follow. Their unusable replies leave the task status intact.
+    assert_eq!(
+        gateway.paths()[5..],
+        [
+            "/api/v1/tasks/77",
+            "/api/v1/tasks/77/agents",
+            "/api/v1/annotations?environment_id=env&thread_id=thread",
+        ]
+    );
+}
+
+#[test]
+fn pre_8f2_journal_receipts_still_load() {
+    // A receipt as 8F-1 wrote it, without the 8F-2 fields.
+    let old = json!({"state":"inProgress","receipt":{"taskId":"77","instanceId":"i-1","instanceUrl":null,
+        "environmentId":"env","threadId":"thread"}});
+    let status: Status = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(status.receipt.thread_link, None);
+    assert!(status.receipt.uploaded_ids.is_empty());
+    // Empty new fields are not written, so an old app can still read the journal.
+    assert_eq!(serde_json::to_value(&status).unwrap(), old);
 }

@@ -214,3 +214,20 @@ private let defaultSettings: JSON = .object([
 private extension JSON {
     var objectKeys: [String] { if case .object(let value) = self { Array(value.keys) } else { [] } }
 }
+
+@MainActor @Test func deliveryDetailsShowSummaryAndOnlySafeLinks() throws {
+    let receipt = try JSONDecoder().decode(JSON.self, from: Data("""
+        {"taskId":"77","summary":"  Which color?  ","threadLink":"conn://thread/env-1/mcp:launch:cae4",
+         "prUrl":"https://github.com/o/r/pull/5","instanceUrl":"http://instance.test"}
+        """.utf8))
+    let links = DeliveryDetails.links(receipt)
+    #expect(links.summary == "Which color?")
+    #expect(links.commander?.absoluteString == "orbit://thread/env-1/mcp:launch:cae4")
+    #expect(links.pullRequest?.absoluteString == "https://github.com/o/r/pull/5")
+    let unsafe = try JSONDecoder().decode(JSON.self, from: Data("""
+        {"taskId":"77","summary":" ","threadLink":"javascript:alert(1)","prUrl":"http://github.com/o/r/pull/5"}
+        """.utf8))
+    let none = DeliveryDetails.links(unsafe)
+    #expect(none.summary == nil && none.commander == nil && none.pullRequest == nil)
+    #expect(DeliveryDetails.links(.null).commander == nil)
+}

@@ -354,3 +354,35 @@ import Testing
         }
     }
 }
+
+@Test func threadLinksAcceptLaunchIDsAndLegacyConnLinks() {
+    let launch = "mcp:launch:cae4f0a2-91b7-4c1e-8d55-3f0e7a9c1b20"
+    let canonical = "orbit://thread/env-1/\(launch)"
+    #expect(DeliveryLinks.threadParts(canonical)?.environment == "env-1")
+    #expect(DeliveryLinks.threadParts(canonical)?.thread == launch)
+    #expect(DeliveryLinks.threadLink(canonical) == canonical)
+    #expect(DeliveryLinks.threadLink("conn://thread/env-1/\(launch)") == canonical)
+    #expect(DeliveryLinks.threadURL("conn://thread/env-1/\(launch)")?.absoluteString == canonical)
+    let long = String(repeating: "a", count: 256)
+    #expect(DeliveryLinks.threadLink("orbit://thread/\(long)/\(long)") != nil)
+    #expect(DeliveryLinks.threadLink("orbit://thread/env/\(long)a") == nil)
+}
+
+@Test func threadLinksRejectOtherSchemesAndMalformedIDs() {
+    for bad in ["https://thread/env/t", "javascript:alert(1)", "file:///etc/passwd", "ORBIT://thread/env/t",
+                "orbit://task/env/t", "orbit://thread/env", "orbit://thread//t", "orbit://thread/env/",
+                "orbit://thread/env/t/extra", "orbit://thread/env/t x", "orbit://thread/env/t\n",
+                "orbit://thread/env/t\u{7}", "orbit://thread/env/t?x=1", "orbit://thread/env/t#x",
+                " orbit://thread/env/t", ""] {
+        #expect(DeliveryLinks.threadLink(bad) == nil, "\(bad)")
+        #expect(DeliveryLinks.threadURL(bad) == nil, "\(bad)")
+    }
+}
+
+@Test func pullRequestLinksMustBeSafeHTTPS() {
+    #expect(DeliveryLinks.httpsURL("https://github.com/o/r/pull/1")?.absoluteString == "https://github.com/o/r/pull/1")
+    for bad in ["http://github.com/o/r/pull/1", "javascript:alert(1)", "https://u:p@github.com/",
+                "https://127.0.0.1/", "https://[::1]/", "orbit://thread/e/t", "", "github.com/o/r"] {
+        #expect(DeliveryLinks.httpsURL(bad) == nil, "\(bad)")
+    }
+}

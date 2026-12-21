@@ -98,7 +98,7 @@ fn lookup_follows_strict_precedence() {
 
 #[test]
 fn health_accepts_https_or_loopback_http_without_network() {
-    let orbit = Orbit;
+    let orbit = Orbit::default();
     for ok in [DEFAULT_GATEWAY, "https://gateway.orbit/", "http://127.0.0.1:9", "http://localhost:9", "http://[::1]:9"] {
         assert!(orbit.health(&destination(ok)).is_ok(), "{ok}");
     }
@@ -113,7 +113,7 @@ async fn resolve_target_posts_the_lookup_without_a_screenshot() {
         200,
         r#"{"data":{"outcome":"resolved","target":{"project_id":42,"instance_id":"i-1","route":"/x"}}}"#,
     )]);
-    let target = Orbit.resolve_target(&gateway_of(&server), "Inbox", &thread_record("a")).await.ok().unwrap();
+    let target = Orbit::default().resolve_target(&gateway_of(&server), "Inbox", &thread_record("a")).await.ok().unwrap();
     assert_eq!(target.project_id, "42");
     assert!(!target.active_interactive);
     let request = server.request(0);
@@ -127,22 +127,22 @@ async fn resolve_target_posts_the_lookup_without_a_screenshot() {
 async fn resolve_target_maps_refusals_and_outages() {
     for outcome in ["unresolved", "ambiguous", "stale", "unauthorized"] {
         let server = serve(vec![Reply::new(200, &format!(r#"{{"data":{{"outcome":"{outcome}","target":null}}}}"#))]);
-        permanent(Orbit.resolve_target(&gateway_of(&server), "", &thread_record("a")).await);
+        permanent(Orbit::default().resolve_target(&gateway_of(&server), "", &thread_record("a")).await);
     }
     for status in [401, 403, 422] {
         let server = serve(vec![Reply::new(status, "{}")]);
-        permanent(Orbit.resolve_target(&gateway_of(&server), "", &thread_record("a")).await);
+        permanent(Orbit::default().resolve_target(&gateway_of(&server), "", &thread_record("a")).await);
     }
     let server = serve(vec![Reply::new(429, "{}").header("Retry-After", "30")]);
-    let result = Orbit.resolve_target(&gateway_of(&server), "", &thread_record("a")).await;
+    let result = Orbit::default().resolve_target(&gateway_of(&server), "", &thread_record("a")).await;
     assert!(matches!(result, Err(Failure::Retry(_, Some(30)))));
     let server = serve(vec![Reply::new(503, "{}")]);
-    assert!(matches!(Orbit.resolve_target(&gateway_of(&server), "", &thread_record("a")).await, Err(Failure::Retry(..))));
+    assert!(matches!(Orbit::default().resolve_target(&gateway_of(&server), "", &thread_record("a")).await, Err(Failure::Retry(..))));
     let closed = destination(closed_url("").as_str());
-    assert!(matches!(Orbit.resolve_target(&closed, "", &thread_record("a")).await, Err(Failure::Retry(..))));
+    assert!(matches!(Orbit::default().resolve_target(&closed, "", &thread_record("a")).await, Err(Failure::Retry(..))));
     // An unusable lookup never reaches the network.
     let server = serve(vec![Reply::new(200, "{}")]);
-    permanent(Orbit.resolve_target(&gateway_of(&server), "", &json!({"native":{}})).await);
+    permanent(Orbit::default().resolve_target(&gateway_of(&server), "", &json!({"native":{}})).await);
     assert!(server.paths().is_empty());
 }
 
@@ -150,7 +150,7 @@ async fn resolve_target_maps_refusals_and_outages() {
 async fn upload_creates_the_hub_annotation_then_puts_the_jpeg() {
     let server = serve(vec![Reply::new(201, r#"{"data":{"id":9}}"#), Reply::new(204, "")]);
     let capture = capture(thread_record("6f1c0000-0000-4000-8000-000000000001"));
-    let reference = Orbit.upload(&gateway_of(&server), &capture).await.ok().unwrap();
+    let reference = Orbit::default().upload(&gateway_of(&server), &capture).await.ok().unwrap();
     assert_eq!(reference, "9");
     let create = server.request(0);
     assert_eq!((create.method.as_str(), create.path.as_str()), ("POST", "/api/v1/annotations"));
@@ -190,22 +190,22 @@ async fn upload_creates_the_hub_annotation_then_puts_the_jpeg() {
 async fn upload_maps_conflicts_and_outages() {
     for code in ["annotation.target_unavailable", "capture_conflict", "capture_moved", "capture_removed"] {
         let server = serve(vec![Reply::new(409, &format!(r#"{{"error":{{"code":"{code}"}}}}"#))]);
-        let message = permanent(Orbit.upload(&gateway_of(&server), &capture(thread_record("a"))).await);
+        let message = permanent(Orbit::default().upload(&gateway_of(&server), &capture(thread_record("a"))).await);
         assert!(message.contains(code), "{message}");
         assert_eq!(server.paths().len(), 1);
     }
     for status in [400, 404, 413] {
         let server = serve(vec![Reply::new(status, "{}")]);
-        permanent(Orbit.upload(&gateway_of(&server), &capture(thread_record("a"))).await);
+        permanent(Orbit::default().upload(&gateway_of(&server), &capture(thread_record("a"))).await);
     }
     // A failed screenshot PUT retries the whole idempotent upload.
     let server = serve(vec![Reply::new(201, r#"{"data":{"id":9}}"#), Reply::new(502, "")]);
-    assert!(matches!(Orbit.upload(&gateway_of(&server), &capture(thread_record("a"))).await, Err(Failure::Retry(..))));
+    assert!(matches!(Orbit::default().upload(&gateway_of(&server), &capture(thread_record("a"))).await, Err(Failure::Retry(..))));
     let server = serve(vec![Reply::new(429, "{}")]);
-    assert!(matches!(Orbit.upload(&gateway_of(&server), &capture(thread_record("a"))).await, Err(Failure::Retry(..))));
+    assert!(matches!(Orbit::default().upload(&gateway_of(&server), &capture(thread_record("a"))).await, Err(Failure::Retry(..))));
     let mut png = thread_record("a");
     png["screenshot"] = json!("data:image/png;base64,AAAA");
-    permanent(Orbit.upload(&gateway_of(&server), &capture(png)).await);
+    permanent(Orbit::default().upload(&gateway_of(&server), &capture(png)).await);
 }
 
 #[tokio::test]
@@ -213,10 +213,10 @@ async fn external_captures_upload_nothing() {
     let server = serve(vec![Reply::new(500, "{}")]);
     let mut chrome = thread_record("a");
     chrome["native"]["surface"] = json!(null);
-    assert_eq!(Orbit.upload(&gateway_of(&server), &capture(chrome)).await.ok(), Some(String::new()));
+    assert_eq!(Orbit::default().upload(&gateway_of(&server), &capture(chrome)).await.ok(), Some(String::new()));
     let mut excluded = capture(thread_record("b"));
     excluded.exclude_screenshot = true;
-    assert_eq!(Orbit.upload(&gateway_of(&server), &excluded).await.ok(), Some(String::new()));
+    assert_eq!(Orbit::default().upload(&gateway_of(&server), &excluded).await.ok(), Some(String::new()));
     assert!(server.paths().is_empty());
 }
 
@@ -238,12 +238,17 @@ async fn submit_from_one_thread_uses_thread_entry() {
     let mut first = capture(thread_record("one"));
     first.upload_ref = Some("hub-1".into());
     let second = capture(thread_record("two"));
-    let accepted = Orbit.submit_batch(&submission(&server, vec![first, second])).await.ok().unwrap();
+    let accepted = Orbit::default().submit_batch(&submission(&server, vec![first, second])).await.ok().unwrap();
     let Accepted::Remote(status) = accepted else { panic!("expected a remote receipt") };
     assert_eq!(status.state, RemoteState::HandedOff);
     assert_eq!(status.receipt.task_id, "77");
     assert_eq!(status.receipt.instance_id.as_deref(), Some("i-1"));
     assert_eq!(status.receipt.thread_id.as_deref(), Some("t-9"));
+    assert_eq!(status.receipt.thread_link.as_deref(), Some("orbit://thread/env-1/t-9"));
+    // The capture owner stays apart from the implementer thread Hub reported.
+    assert_eq!(status.receipt.source_environment_id.as_deref(), Some("env-1"));
+    assert_eq!(status.receipt.source_thread_id.as_deref(), Some("thread-1"));
+    assert_eq!(status.receipt.uploaded_ids, ["hub-1"]);
     let request = server.request(0);
     assert_eq!((request.method.as_str(), request.path.as_str()), ("POST", "/api/v1/tasks/annotator-batches"));
     assert_eq!(request.header("idempotency-key"), Some("batch-1"));
@@ -268,7 +273,11 @@ async fn submit_from_mixed_or_external_captures_uses_annotator_entry() {
     chrome["native"]["surface"] = json!(null);
     for captures in [vec![capture(thread_record("one")), capture(other)], vec![capture(chrome)]] {
         let server = serve(vec![Reply::new(201, r#"{"data":{"task_id":"t","status":"backlog"}}"#)]);
-        assert!(Orbit.submit_batch(&submission(&server, captures)).await.is_ok());
+        let Ok(Accepted::Remote(status)) = Orbit::default().submit_batch(&submission(&server, captures)).await else {
+            panic!("expected a remote receipt")
+        };
+        assert!(status.receipt.source_environment_id.is_none() && status.receipt.source_thread_id.is_none());
+        assert!(status.receipt.uploaded_ids.is_empty());
         let sent = body(&server, 0);
         assert_eq!(sent["entry"], "annotator");
         assert!(sent.get("source_environment_id").is_none() && sent.get("source_thread_id").is_none());
@@ -285,20 +294,20 @@ async fn submit_caps_the_text_and_maps_outcomes() {
     assert!(text.ends_with('…'));
 
     let server = serve(vec![Reply::new(409, r#"{"error":{"code":"tasks.idempotency_conflict"}}"#)]);
-    let message = permanent(Orbit.submit_batch(&submission(&server, vec![capture(thread_record("a"))])).await);
+    let message = permanent(Orbit::default().submit_batch(&submission(&server, vec![capture(thread_record("a"))])).await);
     assert!(message.contains("tasks.idempotency_conflict"));
     let server = serve(vec![Reply::new(422, "{}")]);
-    permanent(Orbit.submit_batch(&submission(&server, vec![capture(thread_record("a"))])).await);
+    permanent(Orbit::default().submit_batch(&submission(&server, vec![capture(thread_record("a"))])).await);
     for reply in [Reply::new(500, "{}"), Reply::new(504, "{}"), Reply::new(201, r#"{"data":{"task_id":"t","status":"?"}}"#)] {
         let server = serve(vec![reply]);
-        let result = Orbit.submit_batch(&submission(&server, vec![capture(thread_record("a"))])).await;
+        let result = Orbit::default().submit_batch(&submission(&server, vec![capture(thread_record("a"))])).await;
         assert!(matches!(result, Err(Failure::Unconfirmed(_))));
     }
     let lost = Submission { destination: destination(closed_url("").as_str()), ..submission(&serve(vec![]), vec![]) };
-    assert!(matches!(Orbit.submit_batch(&lost).await, Err(Failure::Unconfirmed(_))));
+    assert!(matches!(Orbit::default().submit_batch(&lost).await, Err(Failure::Unconfirmed(_))));
     let server = serve(vec![Reply::new(201, "{}")]);
     let bad = Submission { project_id: "shop".into(), ..submission(&server, vec![capture(thread_record("a"))]) };
-    permanent(Orbit.submit_batch(&bad).await);
+    permanent(Orbit::default().submit_batch(&bad).await);
     assert!(server.paths().is_empty());
 }
 
@@ -312,6 +321,7 @@ async fn status_polls_the_task_and_maps_every_state() {
             instance_url: None,
             environment_id: None,
             thread_id: None,
+            ..Default::default()
         },
     };
     let cases = [
@@ -328,7 +338,7 @@ async fn status_polls_the_task_and_maps_every_state() {
     for (name, attention, expected) in cases {
         let reply = json!({"data":{"task_id":77,"status":name,"needs_attention":attention,"thread_id":"t-2"}});
         let server = serve(vec![Reply::new(200, &reply.to_string())]);
-        let status = Orbit.subscribe_status(&gateway_of(&server), &previous).await.ok().unwrap();
+        let status = Orbit::default().subscribe_status(&gateway_of(&server), &previous).await.ok().unwrap();
         assert_eq!(status.state, expected, "{name}");
         assert_eq!(status.receipt.instance_id.as_deref(), Some("i-1"));
         assert_eq!(status.receipt.thread_id.as_deref(), Some("t-2"));
@@ -336,9 +346,9 @@ async fn status_polls_the_task_and_maps_every_state() {
         assert_eq!(server.request(0).path, "/api/v1/tasks/77");
     }
     let server = serve(vec![Reply::new(503, "{}")]);
-    assert!(matches!(Orbit.subscribe_status(&gateway_of(&server), &previous).await, Err(Failure::Retry(..))));
+    assert!(matches!(Orbit::default().subscribe_status(&gateway_of(&server), &previous).await, Err(Failure::Retry(..))));
     let server = serve(vec![Reply::new(404, "{}")]);
-    permanent(Orbit.subscribe_status(&gateway_of(&server), &previous).await);
+    permanent(Orbit::default().subscribe_status(&gateway_of(&server), &previous).await);
 }
 
 #[test]
@@ -362,4 +372,199 @@ fn registry_and_settings_keep_local_as_the_default() {
     let mut local = merged.clone();
     local.processor = Selection::default();
     assert_eq!(merged.merged(local), settings);
+}
+
+#[test]
+fn thread_links_parse_by_string_rules_and_normalize_to_orbit() {
+    let launch = "mcp:launch:cae4f0a2-91b7-4c1e-8d55-3f0e7a9c1b20";
+    let canonical = format!("orbit://thread/env-1/{launch}");
+    assert_eq!(parse_thread_link(&canonical), Some(("env-1".into(), launch.into())));
+    assert_eq!(normalize_thread_link(&canonical).as_deref(), Some(canonical.as_str()));
+    // The legacy Conn link stays readable and comes out canonical.
+    assert_eq!(normalize_thread_link(&format!("conn://thread/env-1/{launch}")).as_deref(), Some(canonical.as_str()));
+    assert_eq!(thread_link("env-1", launch).as_deref(), Some(canonical.as_str()));
+    let long = "a".repeat(256);
+    assert!(parse_thread_link(&format!("orbit://thread/{long}/{long}")).is_some());
+    for bad in [
+        "https://thread/env/t",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "ORBIT://thread/env/t",
+        "orbit://task/env/t",
+        "orbit://thread/env",
+        "orbit://thread//t",
+        "orbit://thread/env/",
+        "orbit://thread/env/t/extra",
+        "orbit://thread/env/t x",
+        "orbit://thread/env/t\n",
+        "orbit://thread/env/t\u{7}",
+        "orbit://thread/env/t?x=1",
+        "orbit://thread/env/t#x",
+        " orbit://thread/env/t",
+        "",
+    ] {
+        assert_eq!(parse_thread_link(bad), None, "{bad:?}");
+        assert_eq!(normalize_thread_link(bad), None, "{bad:?}");
+    }
+    assert!(parse_thread_link(&format!("orbit://thread/env/{}", "a".repeat(257))).is_none());
+    assert!(thread_link("env", "a b").is_none());
+    assert_eq!(safe_https("https://github.com/o/r/pull/1").as_deref(), Some("https://github.com/o/r/pull/1"));
+    for bad in ["http://github.com/o/r/pull/1", "javascript:alert(1)", "https://u:p@github.com/", "https://127.0.0.1/", "orbit://thread/e/t"] {
+        assert_eq!(safe_https(bad), None, "{bad}");
+    }
+}
+
+fn accepted(receipt: Receipt) -> Status {
+    Status { state: RemoteState::HandedOff, receipt: Receipt { task_id: "77".into(), ..receipt } }
+}
+
+#[tokio::test]
+async fn status_reads_the_pull_request_attention_and_latest_implementer_thread() {
+    let launch = "mcp:launch:cae4f0a2";
+    let agents = json!({"data":[
+        {"role":"implementer","started_at":"2026-12-01T10:00:00Z","conn":{"environment_id":"env-old","thread_id":"old"}},
+        {"role":"reviewer","started_at":"2026-12-03T10:00:00Z","conn":{"environment_id":"env-r","thread_id":"review"}},
+        {"role":"implementer","started_at":"2026-12-04T10:00:00Z","conn":null},
+        {"role":"implementer","started_at":"2026-12-02T10:00:00Z",
+         "conn":{"environment_id":"env-2","thread_id":launch,"link":format!("conn://thread/env-2/{launch}")}}
+    ]});
+    let server = serve(vec![
+        Reply::new(200, r#"{"data":{"task_id":77,"status":"running","instance_id":"i-1",
+            "pull_request":{"url":"https://github.com/o/r/pull/5"},"attention":{"message":"Choose a color."}}}"#),
+        Reply::new(200, &agents.to_string()),
+    ]);
+    let status = Orbit::default().subscribe_status(&gateway_of(&server), &accepted(Receipt::default())).await.ok().unwrap();
+    assert_eq!(status.state, RemoteState::InProgress);
+    let receipt = status.receipt;
+    assert_eq!(receipt.instance_id.as_deref(), Some("i-1"));
+    assert_eq!(receipt.pr_url.as_deref(), Some("https://github.com/o/r/pull/5"));
+    assert_eq!(receipt.summary.as_deref(), Some("Choose a color."));
+    assert_eq!(receipt.environment_id.as_deref(), Some("env-2"));
+    assert_eq!(receipt.thread_id.as_deref(), Some(launch));
+    assert_eq!(receipt.thread_link, Some(format!("orbit://thread/env-2/{launch}")));
+    assert_eq!(server.paths(), ["/api/v1/tasks/77", "/api/v1/tasks/77/agents"]);
+
+    // Without a link, the link is built from the thread. Unsafe PR URLs are dropped.
+    let server = serve(vec![
+        Reply::new(200, r#"{"data":{"task_id":77,"status":"todo","pull_request":{"url":"javascript:alert(1)"}}}"#),
+        Reply::new(200, r#"{"data":[{"role":"implementer","conn":{"environment_id":"env-3","thread_id":"t-3","link":"https://x.test"}}]}"#),
+    ]);
+    let status = Orbit::default().subscribe_status(&gateway_of(&server), &accepted(Receipt::default())).await.ok().unwrap();
+    assert_eq!(status.receipt.thread_link.as_deref(), Some("orbit://thread/env-3/t-3"));
+    assert_eq!(status.receipt.pr_url, None);
+
+    // A known thread needs no agents read.
+    let known = Receipt {
+        environment_id: Some("env".into()),
+        thread_id: Some("t".into()),
+        pr_url: Some("https://github.com/o/r/pull/4".into()),
+        ..Default::default()
+    };
+    let server = serve(vec![Reply::new(200, r#"{"data":{"task_id":77,"status":"completed"}}"#)]);
+    let status = Orbit::default().subscribe_status(&gateway_of(&server), &accepted(known)).await.ok().unwrap();
+    assert_eq!(status.state, RemoteState::Done);
+    assert_eq!(status.receipt.thread_link.as_deref(), Some("orbit://thread/env/t"));
+    assert_eq!(status.receipt.pr_url.as_deref(), Some("https://github.com/o/r/pull/4"));
+    assert_eq!(server.paths(), ["/api/v1/tasks/77"]);
+}
+
+#[tokio::test]
+async fn annotation_cursor_mirrors_summaries_for_the_capture_owner_only() {
+    let task = |name: &str| Reply::new(200, &json!({"data":{"task_id":77,"status":name}}).to_string());
+    let page = |data: Value, meta: Value| Reply::new(200, &json!({"data":data,"meta":meta}).to_string());
+    let server = serve(vec![
+        // 1. The first read is full. Another batch's row and an unknown status are ignored.
+        task("running"),
+        page(
+            json!([{"id":11,"status":"todo","summary":"First pass","updated_at":"2026-12-01T00:00:00Z"},
+                   {"id":99,"status":"done","summary":"Other batch","updated_at":"2027-01-01T00:00:00Z"},
+                   {"id":12,"status":"blocked","summary":"Ignored","updated_at":"2027-01-01T00:00:00Z"}]),
+            json!({"cursor":"c1","mode":"full"}),
+        ),
+        // 2. A delta adds a question.
+        task("running"),
+        page(
+            json!([{"id":12,"status":"in_progress","summary":null,"question":"Which color?","updated_at":"2026-12-02T00:00:00Z"}]),
+            json!({"cursor":"c2","mode":"delta"}),
+        ),
+        // 3. A removal drops it. Annotation rows never change the batch state.
+        task("waiting_for_review"),
+        page(json!([]), json!({"cursor":"c3","mode":"delta","removed":[12]})),
+        // 4. A stale cursor asks for a full refresh, which replaces the cache.
+        task("completed"),
+        page(json!([]), json!({"full_refresh_required":true})),
+        page(
+            json!([{"id":11,"status":"done","summary":"Fixed the clipping","updated_at":"2026-12-03T00:00:00Z"}]),
+            json!({"cursor":"c5","mode":"full"}),
+        ),
+    ]);
+    let orbit = Orbit::default();
+    let mut status = accepted(Receipt {
+        environment_id: Some("impl-env".into()),
+        thread_id: Some("impl-thread".into()),
+        thread_link: Some("orbit://thread/impl-env/impl-thread".into()),
+        source_environment_id: Some("src-env".into()),
+        source_thread_id: Some("mcp:launch:src".into()),
+        uploaded_ids: vec!["11".into(), "12".into()],
+        ..Default::default()
+    });
+    let expected = [
+        (RemoteState::InProgress, "First pass"),
+        (RemoteState::InProgress, "Which color?"),
+        (RemoteState::InProgress, "First pass"),
+        (RemoteState::Done, "Fixed the clipping"),
+    ];
+    for (state, summary) in expected {
+        status = orbit.subscribe_status(&gateway_of(&server), &status).await.ok().unwrap();
+        assert_eq!((status.state, status.receipt.summary.as_deref()), (state, Some(summary)));
+    }
+    let query = "/api/v1/annotations?environment_id=src-env&thread_id=mcp%3Alaunch%3Asrc";
+    assert_eq!(
+        server.paths(),
+        [
+            "/api/v1/tasks/77".to_owned(),
+            query.to_owned(),
+            "/api/v1/tasks/77".to_owned(),
+            format!("{query}&cursor=c1"),
+            "/api/v1/tasks/77".to_owned(),
+            format!("{query}&cursor=c2"),
+            "/api/v1/tasks/77".to_owned(),
+            format!("{query}&cursor=c3"),
+            query.to_owned(),
+        ]
+    );
+    assert!(server.paths().iter().all(|p| !p.contains("impl-")));
+    // The implementer thread is not a capture owner: nothing is read without one.
+    let server = serve(vec![task("running")]);
+    let implementer_only = Status {
+        receipt: Receipt { source_environment_id: None, source_thread_id: None, ..status.receipt.clone() },
+        ..status.clone()
+    };
+    orbit.subscribe_status(&gateway_of(&server), &implementer_only).await.ok().unwrap();
+    let no_uploads = Status { receipt: Receipt { uploaded_ids: vec![], ..status.receipt.clone() }, ..status };
+    orbit.subscribe_status(&gateway_of(&server), &no_uploads).await.ok().unwrap();
+    assert_eq!(server.paths(), ["/api/v1/tasks/77"; 2]);
+}
+
+#[tokio::test]
+async fn agents_and_annotations_refusals_keep_the_task_status() {
+    for (agents, notes) in [(403, 404), (404, 403), (500, 502), (200, 200)] {
+        let server = serve(vec![
+            Reply::new(200, r#"{"data":{"task_id":77,"status":"failed"}}"#),
+            Reply::new(agents, r#"{"error":{"code":"forbidden"}}"#),
+            Reply::new(notes, r#"{"error":{"code":"not_found"}}"#),
+        ]);
+        let previous = accepted(Receipt {
+            summary: Some("Kept".into()),
+            source_environment_id: Some("src-env".into()),
+            source_thread_id: Some("src-thread".into()),
+            uploaded_ids: vec!["11".into()],
+            ..Default::default()
+        });
+        let status = Orbit::default().subscribe_status(&gateway_of(&server), &previous).await.ok().unwrap();
+        assert_eq!(status.state, RemoteState::NeedsAttention, "{agents}/{notes}");
+        assert_eq!(status.receipt.summary.as_deref(), Some("Kept"));
+        assert_eq!(status.receipt.thread_link, None);
+        assert_eq!(server.paths().len(), 3);
+    }
 }

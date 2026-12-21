@@ -40,14 +40,32 @@ impl Destination {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+/// Fields added after 8F-1 are optional, so older `outbox/journal.json` files still load.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Receipt {
     pub task_id: String,
     pub instance_id: Option<String>,
     pub instance_url: Option<String>,
+    /// The implementer agent's Commander thread.
     pub environment_id: Option<String>,
     pub thread_id: Option<String>,
+    /// Canonical `orbit://thread/<env>/<thread>` link to the implementer thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_link: Option<String>,
+    /// The latest Hub annotation summary or question, else the task's attention message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    /// The Commander thread that owns the captures. Never the implementer's thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_environment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_thread_id: Option<String>,
+    /// Hub annotation IDs of the batch's uploaded captures.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uploaded_ids: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
@@ -143,7 +161,7 @@ impl Registry {
     pub fn builtin() -> Self {
         let mut registry = Self::default();
         registry.register(Arc::new(Local));
-        registry.register(Arc::new(crate::orbit::Orbit));
+        registry.register(Arc::new(crate::orbit::Orbit::default()));
         registry
     }
     pub fn register(&mut self, processor: Arc<dyn AnnotationProcessor>) {

@@ -62,7 +62,7 @@ struct AnnotationList: View {
     @State private var clear = false
     @State private var archive: String?
     @State private var deleteMarked = false
-    @State private var deleting: String?
+    @State private var deletion = AnnotationDeletion()
     var body: some View {
         let pins = model.state["delivery"]["pins"]
         ScrollViewReader { proxy in
@@ -79,18 +79,12 @@ struct AnnotationList: View {
                         VStack(spacing: 6) { Text(model.search.isEmpty ? "No annotations here" : "No matches").font(.kitLabel); Text(model.search.isEmpty ? "Use \(model.state["hotkey"]["display"].string) to annotate your screen." : "Try another word.").font(.kitDetail).foregroundStyle(.secondary) }
                             .frame(maxWidth: .infinity).padding(.vertical, 70)
                     }
-                    ForEach(model.filtered, id: \.self) { item in
-                        let pin = pins[item["id"].string]
-                        let app = item["native"]["app"]["name"].string
-                        let subtitle = pin == .null ? (app.isEmpty ? item["pathname"].string : app) : AnnotationCollection.deliveryTitle(pin)
-                        EntryListRow(title: item["comment"].string, subtitle: subtitle, selected: model.selected == item["id"].string || model.marked.contains(item["id"].string)) {
-                            pick(item["id"].string)
-                        } icon: {
-                            Text("\(item["number"].int)").font(.kitDetail.weight(.semibold)).monospacedDigit()
-                                .frame(width: 26, height: 26).background(Color.kitTile, in: RoundedRectangle(cornerRadius: 7))
-                        } trailing: {
-                            KitIconImage(AnnotationStatus(item).icon, size: 12).foregroundStyle(.secondary)
-                        }.contextMenu { AnnotationMenu { deleting = item["id"].string } }.id(item["id"].string)
+                    ForEach(model.filtered, id: \.["id"].string) { item in
+                        let id = item["id"].string
+                        AnnotationRow(item: item, pin: pins[id], selected: model.selected == id || model.marked.contains(id),
+                                      action: { pick(id) }, requestDelete: { deletion.arm(id) })
+                            .contextMenu { AnnotationMenu { deletion.arm(id) } }
+                            .id(id)
                     }
                 }.padding(Kit.columnMargin).padding(.bottom, 28)
             }
@@ -122,7 +116,7 @@ struct AnnotationList: View {
                 }.padding(.leading, Kit.columnContent).padding(.trailing, Kit.columnMargin).frame(height: Kit.containerBarHeight)
             }
         }
-        .annotationDeleteDialog(model, id: $deleting)
+        .annotationDeleteDialog(model, id: $deletion.id)
         .confirmationDialog(archiveTitle, isPresented: Binding(get: { archive != nil }, set: { if !$0 { archive = nil } })) {
             Button("Archive", role: .destructive) { delete(archiving.map { $0["id"].string }); archive = nil }
         } message: { Text("Archiving deletes them from the server.") }
@@ -166,32 +160,57 @@ struct AnnotationList: View {
         model.selected = items[max(0, min(items.count - 1, index + offset))]["id"].string
     }
 }
-/// The icon and label for an annotation's status, the same in the library and the menu.
-struct AnnotationStatus {
-    let icon: KitIcon
-    let label: String
-    init(_ item: JSON) {
-        if item["question"].bool { (icon, label) = (.warning, "Question"); return }
-        switch item["status"].string {
-        case "todo": (icon, label) = (.clock, "To do")
-        case "in_progress": (icon, label) = (.sync, "In progress")
-        case "cancelled": (icon, label) = (.clear, "Cancelled")
-        default: (icon, label) = (.done, "Done")
+
+/// A dialog or inline prompt owns one ID, independent of the library selection.
+struct AnnotationDeletion {
+    var id: String?
+
+    mutating func arm(_ id: String) { self.id = id }
+    mutating func reset() { id = nil }
+
+    @MainActor @discardableResult mutating func confirm(_ target: String, model: AppModel) -> Task<Void, Never>? {
+        guard id == target else { return nil }
+        reset()
+        return model.act("delete_annotation", ["id": .string(target)])
+    }
+}
+
+struct AnnotationRow: View {
+    let item: JSON
+    let pin: JSON
+    let selected: Bool
+    let action: () -> Void
+    let requestDelete: () -> Void
+
+    var body: some View {
+        let app = item["native"]["app"]["name"].string
+        let subtitle = pin == .null ? (app.isEmpty ? item["pathname"].string : app) : AnnotationCollection.deliveryTitle(pin)
+        let status = AnnotationStatus(item)
+        EntryListRow(title: item["comment"].string, subtitle: subtitle, selected: selected,
+                     status: status.label, requestDelete: requestDelete, action: action) {
+            AnnotationAppIcon(bundleId: item["native"]["app"]["bundleId"].string, status: status)
+        } trailing: {
+            KitIconButton(.trash, help: "Delete annotation…", action: requestDelete)
         }
     }
 }
-struct AnnotationRow: View {
-    let item: JSON
-    var body: some View {
-        HStack(spacing: 10) {
-            Text("\(item["number"].int)").font(.kitDetail.weight(.semibold)).monospacedDigit()
-                .frame(width: 26, height: 26).background(Color.kitTile, in: RoundedRectangle(cornerRadius: 7))
-            VStack(alignment: .leading, spacing: 2) {
-                Text(item["comment"].string).font(.kitBody).lineLimit(1)
-                Text(item["native"]["app"]["name"].string.isEmpty ? item["pathname"].string : item["native"]["app"]["name"].string).font(.kitDetail).foregroundStyle(.secondary).lineLimit(1)
-            }.frame(maxWidth: .infinity, alignment: .leading)
-            KitIconImage(AnnotationStatus(item).icon, size: 12).foregroundStyle(.secondary)
-        }.contentShape(Rectangle())
+
+extension View {
+    @ViewBuilder func annotationDeleteAction(_ request: (() -> Void)?) -> some View {
+        if let request {
+            accessibilityAction(named: "Delete annotation…", request)
+                .onKeyPress(.delete) { request(); return .handled }
+        } else {
+            self
+        }
+    }
+
+    /// Keep the full row clickable behind the hidden control. The row provides the accessible action.
+    func hoverControl(visible: Bool) -> some View {
+        opacity(visible ? 1 : 0)
+            .allowsHitTesting(visible)
+            .disabled(!visible)
+            .accessibilityHidden(true)
     }
 }
 
@@ -200,6 +219,8 @@ struct EntryListRow<Icon: View, Trailing: View>: View {
     let title: String
     let subtitle: String
     let selected: Bool
+    var status: String? = nil
+    var requestDelete: (() -> Void)? = nil
     let action: () -> Void
     @ViewBuilder let icon: Icon
     @ViewBuilder let trailing: Trailing
@@ -212,10 +233,19 @@ struct EntryListRow<Icon: View, Trailing: View>: View {
                     Text(title).font(.kitBody).lineLimit(1)
                     Text(subtitle).font(.kitDetail).foregroundStyle(.secondary).lineLimit(1)
                 }.frame(maxWidth: .infinity, alignment: .leading)
-                trailing
-            }.padding(.horizontal, Kit.rowInset).frame(height: 50)
-                .background(selected ? Color.kitSelection : hovering ? Color.kitHover : .clear, in: RoundedRectangle(cornerRadius: Kit.Radius.row))
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain).onHover { hovering = $0 }.accessibilityAddTraits(selected ? [.isSelected] : [])
+            }
+            .padding(.trailing, requestDelete == nil ? 0 : 30)
+            .padding(.horizontal, Kit.rowInset).frame(height: 50)
+            .background(selected ? Color.kitSelection : hovering ? Color.kitHover : .clear, in: RoundedRectangle(cornerRadius: Kit.Radius.row))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(title), \(subtitle), \(status ?? "")", isEnabled: status != nil)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+        .annotationDeleteAction(requestDelete)
+        .overlay(alignment: .trailing) {
+            trailing.hoverControl(visible: hovering).padding(.trailing, Kit.rowInset)
+        }
+        .onHover { hovering = $0 }
     }
 }

@@ -4,11 +4,11 @@ Two parts share this repository. Each has its own guide; read it before you chan
 
 ## Layout
 
-- `packages/annotator`: the npm package `@nckrtl/annotator` (TypeScript, Vite+). Guide: its `README.md`.
+- `packages/annotator`: the package `@nckrtl/annotator` (TypeScript, Vite+). The workspace uses it directly; it is no longer published to npm. Guide: its `README.md`.
 - `apps/chrome`: optional Chrome MV3 extension and authenticated native companion bridge (`annotator-chrome`, private). Uses `@nckrtl/annotator/web-anchor` and publishes per-PID Chrome surfaces under `~/.annotator/surfaces/<pid>.json`. Guide: `apps/chrome/README.md`.
 - `apps/mac`: Annotator for macOS (SwiftUI on DesignKit, a Rust core and a Swift capture helper). Guide: `apps/mac/AGENTS.md` and `apps/mac/DEVELOPMENT.md`. Its `package.json` name is `annotator` and stays private.
 - `package.json`: the bun workspace root. One `bun.lock` covers both parts. Bun 1.4.2.
-- `.github/workflows`: `ci.yml` tests both parts; `release.yml` publishes the npm package.
+- `.github/workflows`: `ci.yml` tests both parts.
 
 The Mac app talks to the package's server only over HTTP. Do not import code from one part into the other.
 
@@ -53,8 +53,8 @@ The full rules are under "Share the VM" in `~/apps/AGENTS.md`.
 
 ## Releases
 
-- npm: push a tag `v<version>` that matches `packages/annotator/package.json`. `release.yml` checks the tag, tests, and publishes with npm trusted publishing (OIDC). npm binds that trust to this repository and to the file name `.github/workflows/release.yml`. Do not rename or move it.
-- Mac app: there is no release workflow yet. Its releases will use tags like `mac-v0.1.0`, which do not match the npm trigger `v*`.
+- npm: `@nckrtl/annotator` is no longer published. There is no npm release workflow. Do not publish it.
+- Mac app: there is no release workflow yet. Its releases will use tags like `mac-v0.1.0`.
 - Do not bump versions, create tags, or publish unless the user asks.
 
 ## Writing

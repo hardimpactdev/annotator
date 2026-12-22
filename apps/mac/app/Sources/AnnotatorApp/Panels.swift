@@ -208,6 +208,11 @@ struct MenuPanel: View {
                     KitGroup { KitNotice("\(pending) comments are waiting to send.", tone: .warning) { Button("Retry") { model.act("retry_now") }.buttonStyle(.kit) } }.padding(.bottom, Kit.Space.m)
                 }
                 if failed > 0 { Button("Show \(failed) refused comments") { model.act("show_failed") }.buttonStyle(.kit).padding(.bottom, Kit.Space.m) }
+                if model.state["delivery"]["vmMode"].bool {
+                    KitGroup {
+                        KitRow("Accepted by Orbit") { KitValue(String(model.state["delivery"]["vmAccepted"].int)) }
+                    }.padding(.bottom, Kit.Space.m)
+                }
                 if model.items.isEmpty { MenuEmpty(hotkey: model.state["hotkey"]["display"].string) }
                 else if items.isEmpty { Text("No annotations match “\(query)”.").font(.kitLabel).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.vertical, 40) }
                 // As in Operator's flyout: every annotation, newest first, full width, split by hairlines.

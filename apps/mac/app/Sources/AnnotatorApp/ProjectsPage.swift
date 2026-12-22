@@ -137,7 +137,7 @@ private struct ProjectDetail: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if model.externalProcessor {
+                if model.externalProcessor && !model.state["delivery"]["vmMode"].bool {
                     ProjectDelivery(model: model, projectID: project["id"])
                         .id(project["id"])
                 }

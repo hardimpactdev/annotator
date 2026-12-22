@@ -8,6 +8,14 @@ struct SettingsPage: View {
     @State private var saved = false
     @State private var recorder = ShortcutRecorder()
     @State private var section = "general"
+    private var vmMode: Bool { model.state["delivery"]["vmMode"].bool }
+    private var processorHelp: String {
+        if vmMode { return "Orbit sends each capture to the active task in this VM." }
+        if ProcessorSetting.id(model.settings) == ProcessorSetting.local {
+            return "Local keeps comments in the annotation server above. Agents claim them over MCP."
+        }
+        return "Orbit resolves each capture's project and sends batches to Hub. Orbit Gateway knows this Mac by its WireGuard identity, so no token is stored."
+    }
     var body: some View {
         ScrollView {
             VStack(spacing: 22) {
@@ -20,12 +28,14 @@ struct SettingsPage: View {
                             else { Button(model.state["localServer"]["running"].bool ? "Stop" : "Start") { model.act("server_control", ["action": .string(model.state["localServer"]["running"].bool ? "stop" : "start")]) }.buttonStyle(.kit).disabled(model.state["localServer"]["busy"].bool) }
                         }
                     }
-                    KitGroup("Processor", footer: ProcessorSetting.id(model.settings) == ProcessorSetting.orbit
-                        ? "Orbit resolves each capture's project and sends batches to Hub. Orbit Gateway knows this Mac by its WireGuard identity, so no token is stored."
-                        : "Local keeps comments in the annotation server above. Agents claim them over MCP.") {
-                        KitRow("Send annotations to") { KitPicker(selection: processor, options: [(ProcessorSetting.local, "Local"), (ProcessorSetting.orbit, "Orbit")]).frame(width: 160) }
-                        if ProcessorSetting.id(model.settings) == ProcessorSetting.orbit {
-                            KitRow("Orbit Gateway URL") { KitTextField(ProcessorSetting.gateway, text: gateway).frame(width: 290) }
+                    KitGroup("Processor", footer: processorHelp) {
+                        if vmMode {
+                            KitRow("Send annotations to") { KitValue("Orbit") }
+                        } else {
+                            KitRow("Send annotations to") { KitPicker(selection: processor, options: [(ProcessorSetting.local, "Local"), (ProcessorSetting.orbit, "Orbit")]).frame(width: 160) }
+                            if ProcessorSetting.id(model.settings) == ProcessorSetting.orbit {
+                                KitRow("Orbit Gateway URL") { KitTextField(ProcessorSetting.gateway, text: gateway).frame(width: 290) }
+                            }
                         }
                     }
                     KitGroup("Server tools") {

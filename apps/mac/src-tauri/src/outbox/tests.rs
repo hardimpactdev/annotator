@@ -794,7 +794,7 @@ fn remote_wake_polls_matching_active_receipts_in_memory_only() {
     assert_eq!(std::fs::read(&journal).unwrap(), before);
     assert_eq!(std::fs::metadata(&journal).unwrap().modified().unwrap(), modified);
     // The scheduler now picks the woken receipt; Done stays out.
-    let job = outbox.next(&dest, 1).unwrap().unwrap();
+    let job = outbox.next(&dest, false, 1).unwrap().unwrap();
     assert_eq!(job.phase, Phase::Accepted);
     assert_ne!(job.remote.unwrap().receipt.task_id, "done");
     let _ = std::fs::remove_dir_all(&root);

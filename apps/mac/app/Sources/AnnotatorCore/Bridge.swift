@@ -26,6 +26,13 @@ import Foundation
             } catch { await self?.failed(error.localizedDescription) }
         }
     }
+    /// Send edits in text-view order, without a task and deadline for each keystroke.
+    public func notify(_ command: String, _ args: JSON) throws {
+        guard let input else { throw BridgeError("Annotator's core is not running.") }
+        var bytes = try JSONEncoder().encode(JSON.object(["command": .string(command), "args": args]))
+        bytes.append(10)
+        try input.write(contentsOf: bytes)
+    }
     public func request(_ command: String, _ args: JSON = .object([:])) async throws -> JSON {
         guard let input else { throw BridgeError("Annotator's core is not running.") }
         let id = UUID().uuidString

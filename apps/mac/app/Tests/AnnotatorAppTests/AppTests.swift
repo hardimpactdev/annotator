@@ -112,7 +112,7 @@ import AnnotatorCore
     }
     model.comment = "Keep this draft"
     model.excludeScreenshot = true
-    await model.submit()
+    await model.submit()?.value
     #expect(calls == ["submit_comment"])
     #expect(model.commentError == "Disk full")
     #expect(model.comment == "Keep this draft")
@@ -230,4 +230,88 @@ private extension JSON {
     let none = DeliveryDetails.links(unsafe)
     #expect(none.summary == nil && none.commander == nil && none.pullRequest == nil)
     #expect(DeliveryDetails.links(.null).commander == nil)
+}
+
+@MainActor @Test func handoffIgnoresOldRepliesAndNoticesDoNotActivateLibrary() {
+    let model = AppModel()
+    model.demo = true
+    var opened = false
+    model.showWindow = { opened = true }
+    model.event("comment-opened", .object(["id": .string("one")]))
+    model.comment = "First"
+    model.excludeScreenshot = true
+    model.event("comment-opened", .object(["id": .string("two")]))
+    #expect(!model.excludeScreenshot && model.comment.isEmpty)
+    model.comment = "Second"
+    model.event("dictation", .object(["id": .string("two"), "attempt": .number(1), "phase": .string("recording")]))
+    model.event("dictation", .object(["id": .string("one"), "attempt": .number(1), "phase": .string("idle"), "transcript": .string("late")]))
+    model.event("background-notice", .string("Earlier dictation failed"))
+    #expect(model.comment == "Second" && model.dictation == "recording")
+    #expect(!opened && model.error == nil)
+}
+
+@MainActor @Test func delayedSubmitErrorCannotReachNextEditor() async {
+    let model = AppModel()
+    model.demo = true
+    model.event("comment-opened", .object(["id": .string("first")]))
+    model.comment = "Typed"
+    model.excludeScreenshot = true
+    model.demoRequest = { command, args in
+        #expect(command == "submit_comment")
+        #expect(args["id"] == .string("first"))
+        #expect(args["text"] == .string("Typed"))
+        #expect(args["excludeScreenshot"] == .bool(true))
+        model.event("comment-opened", .object(["id": .string("second")]))
+        model.comment = "Next"
+        throw BridgeError("Late error")
+    }
+    await model.submit()?.value
+    #expect(model.comment == "Next")
+    #expect(model.commentError == nil && !model.commentBusy)
+    #expect(!model.excludeScreenshot)
+    model.event("hide-comment", .null)
+    #expect(model.voice.id.isEmpty && model.comment.isEmpty)
+}
+
+@MainActor @Test func handoffWritesFinalSnapshotBeforeResettingTheEditor() async throws {
+    // Echo notifications over the real bridge as fixture events.
+    let script = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: script) }
+    try """
+    #!/bin/sh
+    while IFS= read -r message; do
+        printf '{"event":"echo","payload":%s}\\n' "$message"
+    done
+    """.write(to: script, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+    let model = AppModel()
+    model.demo = false
+    var writes: [JSON] = []
+    model.bridge.onEvent = { event, data in
+        if event == "echo" { writes.append(data) }
+    }
+    try model.bridge.start(executable: script)
+    defer { model.bridge.stop() }
+    model.event("comment-opened", .object(["id": .string("one")]))
+    model.comment = "Typed"
+    model.event("dictation", .object(["id": .string("one"), "attempt": .number(1),
+                                    "phase": .string("idle"), "transcript": .string("spoken")]))
+    model.comment += " last edit"
+    model.excludeScreenshot = true
+    model.event("comment-opened", .object(["id": .string("two")]))
+    model.comment = "Next"
+    for _ in 0..<200 {
+        if writes.last?["args"]["id"].string == "two" { break }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    let final = writes.filter { $0["args"]["final"].bool }
+    #expect(final.count == 1)
+    let message = try #require(final.first)
+    #expect(message["command"].string == "update_comment")
+    #expect(message["args"]["id"].string == "one")
+    #expect(message["args"]["text"].string == "Typed spoken last edit")
+    #expect(message["args"]["includedAttempt"].int == 1)
+    #expect(message["args"]["excludeScreenshot"].bool)
+    #expect(writes.last?["args"]["id"].string == "two")
+    #expect(writes.last?["args"]["excludeScreenshot"].bool == false)
 }

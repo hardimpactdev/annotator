@@ -53,7 +53,9 @@ for line in sys.stdin:
     action = command.get('action')
     if action == 'ping': emit({'type': 'online'})
     if action == 'permissions': emit({'type': 'permissions'} | json.loads(Path(__file__).with_name('permissions.json').read_text()))
-    if action == 'selectAt' or (action == 'annotate' and command.get('on')):
+    if action == 'resume':
+        Path(__file__).with_name('resume.json').write_text(json.dumps(command))
+    if action in ('resume', 'fixture-select') or (action == 'annotate' and command.get('on')):
         record = {'id': str(uuid.uuid4()), 'comment': '', 'element': 'AXButton "Save"',
             'url': 'app://com.example.fixture', 'screenshot': 'data:image/png;base64,aGVsbG8=',
             'native': {'app': {'name': 'Fixture', 'bundleId': 'com.example.fixture', 'pid': 123},
@@ -131,9 +133,17 @@ for line in sys.stdin:
             assert call('get_projects')['routes']['projects'] == [project, other]
             call('toggle_annotating')
             wait_for(lambda: any(e.get('event') == 'comment-opened' for e in events) or (call('get_state') and False))
-            assert not call('get_state')['annotating'], 'Selection must release the screen'
+            assert call('get_state')['annotating'], 'Selection must stay active'
             assert call('get_state')['commentOpen'], 'Selection must preserve the draft'
-            call('submit_comment', text='Native bridge smoke test')
+            def draft_id():
+                return next(e['payload']['id'] for e in reversed(events) if e.get('event') == 'comment-opened')
+            original = draft_id()
+            call('update_comment', id=original, text='Native bridge smoke test', excludeScreenshot=False)
+            call('submit_comment', id=original)
+            wait_for(lambda: call('get_state')['annotating'] and draft_id() != original)
+            assert json.loads((temp / 'resume.json').read_text()) == {'action': 'resume', 'id': original}
+            call('submit_comment', id=original, text='Stale submit')
+            assert call('get_state')['commentOpen']
             items = wait_for(lambda: call('get_queue'))
             first = items[0]
             assert first['comment'] == 'Native bridge smoke test'
@@ -143,15 +153,29 @@ for line in sys.stdin:
             assert call('get_queue')[0]['id'] == first['id']
             assert call('get_screenshot', id=first['id']).startswith('data:image/png;')
             assert any(e.get('event') == 'queue' for e in events)
+            outgoing = draft_id()
+            call('update_comment', id=outgoing, text='Initial', excludeScreenshot=False)
+            call('helper', command={'action': 'fixture-select'})
+            wait_for(lambda: call('get_state')['annotating'] and draft_id() != outgoing)
+            call('update_comment', id=outgoing, text='Initial plus edit', excludeScreenshot=True)
+            assert len(call('get_queue')) == 1
+            call('update_comment', id=outgoing, text='Initial plus final edit', excludeScreenshot=True,
+                 includedAttempt=0, final=True)
+            handoff = wait_for(lambda: next((item for item in call('get_queue') if item['id'] == outgoing), None))
+            assert handoff['comment'] == 'Initial plus final edit'
+            assert call('get_screenshot', id=outgoing) is None
+            assert call('get_state')['commentOpen']
+            print('PASS outgoing editor snapshot preserves the last edit and excludes its screenshot')
             server.terminate(); server.wait(timeout=5)
-            call('toggle_annotating')
-            time.sleep(0.1)
-            call('submit_comment', text='Saved while offline')
+            second = draft_id()
+            call('submit_comment', id=second, text='Saved while offline')
+            wait_for(lambda: call('get_state')['annotating'] and draft_id() != second)
+            assert json.loads((temp / 'resume.json').read_text()) == {'action': 'resume', 'id': second}
             wait_for(lambda: call('get_state')['pending']['count'] == 1)
             server = start_server()
             call('retry_now')
             wait_for(lambda: call('get_state')['pending']['count'] == 0)
-            items = wait_for(lambda: (v if len(v := call('get_queue')) == 2 else None))
+            items = wait_for(lambda: (v if len(v := call('get_queue')) == 3 else None))
             for item in items:
                 call('delete_annotation', id=item['id'])
             wait_for(lambda: call('get_queue') == [])
@@ -165,8 +189,7 @@ for line in sys.stdin:
                 raise AssertionError('Unknown command accepted')
             except RuntimeError as error:
                 assert 'Unknown command' in str(error)
-            call('toggle_annotating')
-            time.sleep(0.2)
+            assert call('get_state')['annotating']
             call('cancel_comment')
             assert not call('get_state')['annotating'], 'Escape must not resume the overlay'
             assert not call('get_state')['commentOpen'], 'Escape must close the draft'

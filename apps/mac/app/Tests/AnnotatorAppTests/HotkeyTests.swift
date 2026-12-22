@@ -114,3 +114,13 @@ private func chord(_ key: Int, _ mods: Int) -> JSON {
     #expect(captures() == [1])
     #expect(fake.posts.isEmpty)
 }
+
+@MainActor @Test func activeSelectionAlwaysReceivesTheToggle() {
+    let (fake, keys, captures, _) = harness()
+    keys.register(chord(0, optionKey | cmdKey))
+    keys.register(.object(["slot": .number(2), "keyCode": .number(53), "modifiers": .number(0)]))
+    fake.focusUpdate?(ViewerFocus(focused: true, pid: 42))
+    keys.press(1)
+    #expect(captures() == [1])
+    #expect(fake.posts.isEmpty)
+}

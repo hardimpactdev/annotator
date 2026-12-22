@@ -48,16 +48,14 @@ impl AppHandle {
         self.try_state().expect("managed state")
     }
     pub fn emit(&self, event: &str, payload: impl Serialize) -> Result<(), String> {
-        write(&serde_json::json!({"event": event, "payload": payload}));
+        let message = serde_json::json!({"event": event, "payload": payload});
+        #[cfg(test)]
+        if let Some(events) = self.try_state::<Mutex<Vec<serde_json::Value>>>() {
+            events.lock().unwrap().push(message);
+            return Ok(());
+        }
+        write(&message);
         Ok(())
-    }
-    pub fn emit_to(
-        &self,
-        _target: &str,
-        event: &str,
-        payload: impl Serialize,
-    ) -> Result<(), String> {
-        self.emit(event, payload)
     }
     pub fn exit(&self, _code: i32) {
         let _ = self.emit("quit", ());

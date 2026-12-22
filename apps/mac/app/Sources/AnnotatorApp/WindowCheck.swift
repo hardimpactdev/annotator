@@ -39,7 +39,7 @@ import AnnotatorCore
                     try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: directory + "/\(appearance)-comment-offscreen.png"))
                 }
                 precondition(!panel.styleMask.contains(.nonactivatingPanel), "Dictation needs an activating panel")
-                // Operator can reopen its paste target; that must not navigate to the library.
+                // Reopening Annotator during capture that must not navigate to the library.
                 let delegate = AppDelegate()
                 precondition(!delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: true))
                 precondition(!library.isVisible)
@@ -50,7 +50,7 @@ import AnnotatorCore
                 panels.focusComment()
                 try await settle()
                 precondition(!library.isVisible && panel.isVisible)
-                try await panels.prepareDictation()
+                precondition(NSApp.isActive && panel.isKeyWindow)
                 guard let field = panel.firstResponder as? NSTextView else { throw BridgeError("No comment editor") }
                 field.insertText("Typed fixture", replacementRange: NSRange(location: NSNotFound, length: 0))
                 precondition(model.comment == "Typed fixture", "Typing must still reach the draft")

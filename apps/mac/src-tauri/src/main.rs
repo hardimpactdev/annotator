@@ -62,14 +62,26 @@ async fn main() {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
             let request: serde_json::Value = match serde_json::from_str(&line) { Ok(v) => v, Err(e) => { log(&format!("Bad request: {e}")); continue; } };
             let app = reader.clone();
-            crate::runtime::spawn(async move {
+            // Preserve editor order without blocking the pipe on network requests.
+            let ordered = matches!(
+                request["command"].as_str(),
+                Some("update_comment" | "submit_comment" | "start_dictation" | "stop_dictation"
+                    | "cancel_comment" | "stop_annotating" | "hotkey_pressed" | "toggle_annotating")
+            );
+            let dispatch = async move {
                 let result = commands::dispatch(app.clone(), request["command"].as_str().unwrap_or(""), request["args"].clone()).await;
+                if request.get("id").is_none() { return; }
                 let reply = match result {
                     Ok(value) => serde_json::json!({"id": request["id"], "result": value}),
                     Err(error) => serde_json::json!({"id": request["id"], "error": error}),
                 };
                 crate::runtime::write(&reply);
-            });
+            };
+            if ordered {
+                tokio::runtime::Handle::current().block_on(dispatch);
+            } else {
+                crate::runtime::spawn(dispatch);
+            }
         }
     }).await.ok();
     helper::stop(&app);

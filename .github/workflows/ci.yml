@@ -80,8 +80,7 @@ jobs:
       - name: Check out DesignKit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: nckrtl/design-kit
-          ssh-key: ${{ secrets.DESIGN_KIT_DEPLOY_KEY }}
+          repository: hardimpactdev/design-kit
           persist-credentials: false
           path: design-kit
 

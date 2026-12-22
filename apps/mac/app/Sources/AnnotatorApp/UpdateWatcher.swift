@@ -202,6 +202,7 @@ struct RunningBundle: Equatable, Sendable {
         guard !restarting, let update = availableUpdate, runningBundle != nil else { return false }
         guard RunningBundle.isNonSymlinkDirectory(update.installURL) else { return false }
         restarting = true
+        let wasPolling = pollTask != nil
         stop()
         do {
             try relaunchHandler(update.installURL, getpid())
@@ -209,6 +210,7 @@ struct RunningBundle: Equatable, Sendable {
             return true
         } catch {
             restarting = false
+            if wasPolling { start() }
             throw error
         }
     }

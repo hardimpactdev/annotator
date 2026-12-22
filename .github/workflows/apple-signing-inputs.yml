@@ -341,9 +341,6 @@ jobs:
               ".app", ".xpc", ".framework", ".appex", ".plugin", ".kext", ".qlgenerator", ".mdimporter",
           )
           FORBIDDEN_NATIVE_SUFFIXES = (".dylib", ".so", ".node", ".exe", ".dll")
-          FORBIDDEN_EXEC_SCRIPT_SUFFIXES = (
-              ".sh", ".bash", ".zsh", ".csh", ".ksh", ".command", ".tool", ".py", ".rb", ".pl", ".bat", ".cmd",
-          )
 
           def is_arm64_mh_execute(data: bytes) -> bool:
               if len(data) < 16:
@@ -391,18 +388,35 @@ jobs:
                   seen_lower.add(lower)
 
                   unix_mode = (zi.external_attr >> 16) & 0xFFFF
-                  if stat.S_ISLNK(unix_mode):
-                      raise SystemExit(f"{zip_name}: symlink not permitted in unsigned archive: {name!r}")
+                  kind = stat.S_IFMT(unix_mode)
+                  if kind not in (0, stat.S_IFREG, stat.S_IFDIR):
+                      raise SystemExit(f"{zip_name}: unsupported file type {oct(kind)} in unsigned archive: {name!r}")
+                  if kind != 0:
+                      if name.endswith("/") and kind != stat.S_IFDIR:
+                          raise SystemExit(f"{zip_name}: directory entry {name!r} has non-directory mode {oct(kind)}")
+                      if not name.endswith("/") and kind != stat.S_IFREG:
+                          raise SystemExit(f"{zip_name}: file entry {name!r} has non-regular mode {oct(kind)}")
 
+                  dir_depth = len(parts) if name.endswith("/") else len(parts) - 1
+                  for i in range(2, len(parts) + 1):
+                      anc_parts = parts[:i]
+                      anc_path = "/".join(anc_parts)
+                      anc_last = anc_parts[-1].lower()
+                      if anc_path == ALLOWED_NESTED_APP and i <= dir_depth:
+                          continue
+                      if any(anc_last.endswith(ext) for ext in FORBIDDEN_BUNDLE_SUFFIXES):
+                          raise SystemExit(f"{zip_name}: disallowed nested bundle path {anc_path!r} (from {name!r})")
+                      if anc_last.endswith(".bundle") and not (
+                          i <= dir_depth
+                          and len(anc_parts) == 4
+                          and anc_parts[:3] == ["Annotator.app", "Contents", "Resources"]
+                      ):
+                          raise SystemExit(f"{zip_name}: disallowed .bundle location {anc_path!r} (from {name!r})")
+
+                  perm = stat.S_IMODE(unix_mode)
                   if name.endswith("/"):
-                      last = parts[-1].lower()
-                      if norm != "Annotator.app" and norm != ALLOWED_NESTED_APP:
-                          if any(last.endswith(ext) for ext in FORBIDDEN_BUNDLE_SUFFIXES):
-                              raise SystemExit(f"{zip_name}: disallowed nested bundle directory {name!r}")
-                          if last.endswith(".bundle") and not (
-                              len(parts) == 4 and parts[:3] == ["Annotator.app", "Contents", "Resources"]
-                          ):
-                              raise SystemExit(f"{zip_name}: disallowed .bundle location {name!r}")
+                      if (perm & 0o7022) != 0:
+                          raise SystemExit(f"{zip_name}: disallowed directory mode {oct(perm)} on {name!r}")
                       continue
 
                   files_seen.add(name)
@@ -420,13 +434,14 @@ jobs:
                       raise SystemExit(f"{zip_name}: disallowed icon/asset-catalog resource {name!r}")
 
                   data = zf.read(zi)
-                  perm = stat.S_IMODE(unix_mode)
                   if name in ALLOWED_EXECUTABLES:
                       if not is_arm64_mh_execute(data):
                           raise SystemExit(f"{zip_name}: {name} is not a thin arm64 MH_EXECUTE Mach-O binary")
                       if perm != 0o755:
                           raise SystemExit(f"{zip_name}: {name} must have mode 0755, got {oct(perm)}")
                   else:
+                      if (perm & 0o7133) != 0:
+                          raise SystemExit(f"{zip_name}: disallowed mode {oct(perm)} on non-executable file {name!r}")
                       if is_macho_header(data):
                           raise SystemExit(f"{zip_name}: unexpected Mach-O binary {name!r}")
                       if data[:4] == b"\x7fELF":
@@ -435,8 +450,6 @@ jobs:
                           raise SystemExit(f"{zip_name}: unexpected native library/binary {name!r}")
                       if data[:2] == b"#!":
                           raise SystemExit(f"{zip_name}: unexpected executable script (#!) {name!r}")
-                      if (perm & 0o111) and any(lower.endswith(ext) for ext in FORBIDDEN_EXEC_SCRIPT_SUFFIXES):
-                          raise SystemExit(f"{zip_name}: unexpected executable script {name!r}")
 
               missing = REQUIRED_FILES - files_seen
               if missing:

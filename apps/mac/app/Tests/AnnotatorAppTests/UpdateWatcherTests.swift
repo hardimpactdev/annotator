@@ -175,3 +175,55 @@ private func writeTestBundle(
     #expect(try !watcher.restart())
     #expect(!called)
 }
+
+@MainActor @Test func watcherResumesPollingWhenRelaunchThrows() async throws {
+    struct TransientLaunchError: Error {}
+    @MainActor final class State {
+        var shouldFail = true
+        var terminatedCount = 0
+    }
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let appURL = dir.appendingPathComponent("Annotator.app", isDirectory: true)
+    try writeTestBundle(at: appURL, commit: commitA, shortVersion: "0.1.0")
+    let running = try #require(RunningBundle.detectAtLaunch(bundleURL: appURL))
+
+    let state = State()
+    let watcher = UpdateWatcher(
+        runningBundle: running,
+        pollInterval: .milliseconds(20),
+        relaunchHandler: { _, _ in
+            if state.shouldFail { throw TransientLaunchError() }
+        },
+        terminateHandler: { state.terminatedCount += 1 }
+    )
+    defer { watcher.stop() }
+
+    watcher.start()
+    try writeTestBundle(at: appURL, commit: commitB, shortVersion: "0.1.2")
+    for _ in 0..<50 where watcher.availableUpdate == nil {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(watcher.availableUpdate?.newCommit == commitB)
+
+    // Transient failure resets restarting, does not terminate, and resumes polling.
+    #expect(throws: TransientLaunchError.self) {
+        _ = try watcher.restart()
+    }
+    #expect(!watcher.restarting)
+    #expect(state.terminatedCount == 0)
+
+    // Subsequent on-disk update is still detected by the resumed polling task.
+    let commitC = "fedcba9876543210fedcba9876543210fedcba98"
+    try writeTestBundle(at: appURL, commit: commitC, shortVersion: "0.1.3")
+    for _ in 0..<50 where watcher.availableUpdate?.newCommit != commitC {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(watcher.availableUpdate?.newCommit == commitC)
+
+    // Retry succeeds once transient failure clears.
+    state.shouldFail = false
+    #expect(try watcher.restart())
+    #expect(state.terminatedCount == 1)
+}

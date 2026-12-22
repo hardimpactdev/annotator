@@ -20,7 +20,8 @@ public enum AnnotationCollection {
 extension AnnotationCollection {
     /// Delivery is keyed by capture id outside the queue. It never replaces local status.
     public static func deliveryTitle(_ pin: JSON) -> String {
-        switch pin["remote"]["state"].string {
+        if pin["phase"].string == "sent_to_thread" { return "Sent to thread" }
+        return switch pin["remote"]["state"].string {
         case "handedOff": "Handed off"
         case "inProgress": "In progress"
         case "needsInput": "Needs input"

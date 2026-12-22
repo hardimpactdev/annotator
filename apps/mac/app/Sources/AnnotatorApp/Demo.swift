@@ -57,6 +57,11 @@ import ScreenCaptureKit
             window.appearance = NSApp.appearance
             populate(model); model.page = "all"
             await shot(window, "\(appearance)-01-library", directory)
+            model.state["delivery"] = .object(["external": .bool(true), "pins": .object([
+                "demo-215": .object(["phase": .string("sent_to_thread")])
+            ])])
+            await shot(window, "\(appearance)-01c-thread-delivery", directory)
+            model.state["delivery"] = .null
             model.marked = ["demo-215", "demo-214", "demo-213"]
             await shot(window, "\(appearance)-01b-multi-select", directory)
             model.marked = []

@@ -1,0 +1,315 @@
+use super::*;
+use crate::testutil::{serve, serve_with, temp_dir, Reply, Server};
+use std::net::TcpListener;
+
+const INTAKE: &str = "/api/v1/annotations";
+const UPLOAD: &str = "/api/v1/annotations/42/screenshot?environment_id=mac&thread_id=thread%3A1";
+const RESOLVE: &str = "/api/v1/annotations/resolve-target";
+const BATCH: &str = "/api/v1/tasks/annotator-batches";
+
+fn created() -> Reply {
+    Reply::new(201, r#"{"data":{"id":42}}"#)
+}
+
+fn resolved() -> Reply {
+    Reply::new(200, r#"{"data":{"outcome":"resolved","target":{"project_id":7}}}"#)
+}
+
+fn task(status: &str) -> Reply {
+    Reply::new(
+        200,
+        &json!({"data":{"task_id":17,"status":status,"environment_id":"agent","thread_id":"worker"}}).to_string(),
+    )
+}
+
+fn record(id: &str, owned: bool) -> Value {
+    let mut record = json!({"id":id,"comment":id,"native":{"project":"App","app":{"bundleId":"test.app"}},
+        "screenshot":"data:image/jpeg;base64,/9j/AAEC"});
+    if owned {
+        record["native"]["surface"] = json!({"environmentId":"mac","threadId":"thread:1"});
+    }
+    record
+}
+
+struct Mac {
+    hub: Server,
+    queue: Server,
+    dest: Destination,
+    outbox: Outbox,
+}
+
+impl Mac {
+    fn new(replies: Vec<Reply>) -> Self {
+        let hub = serve(replies);
+        let queue = serve_with(TcpListener::bind("127.0.0.1:0").unwrap(), |request| {
+            let mut data: Value = serde_json::from_slice(&request.body).unwrap();
+            data["status"] = json!("todo");
+            Reply::new(200, &json!({"data":data}).to_string())
+        });
+        let dest = Destination {
+            selection: Selection {
+                processor_id: ORBIT.into(),
+                destination_key: hub.url("/").into(),
+            },
+            queue_url: queue.url("/queue").into(),
+        };
+        let outbox = Outbox::open(
+            PendingStore {
+                root: temp_dir("direct"),
+            },
+            Registry::builtin(),
+            &dest,
+        );
+        Self {
+            hub,
+            queue,
+            dest,
+            outbox,
+        }
+    }
+
+    fn save(&self, record: &Value, exclude: bool) {
+        self.outbox.save(&self.dest, "app", record, exclude, 0).unwrap();
+    }
+
+    fn restart(&mut self) {
+        self.outbox = Outbox::open(self.outbox.store.clone(), Registry::builtin(), &self.dest);
+    }
+
+    async fn drain(&self, at: i64) {
+        for _ in 0..30 {
+            if !self.outbox.step(&self.dest, at).await.unwrap() {
+                return;
+            }
+        }
+        panic!("Outbox did not settle");
+    }
+
+    fn body(&self, index: usize) -> Value {
+        serde_json::from_slice(&self.hub.request(index).body).unwrap()
+    }
+
+    fn view(&self) -> Value {
+        self.outbox.view(&self.dest)
+    }
+
+    fn sent(&self) {
+        let view = self.view();
+        assert_eq!(view["pins"]["owned"]["phase"], "sent_to_thread", "{view}");
+        assert_eq!(view["vmAccepted"], 0);
+        assert_eq!(view["pending"], 0);
+        assert_eq!(view["projects"], json!([]));
+        assert_eq!(self.outbox.files.pending_count(), 0);
+    }
+}
+
+impl Drop for Mac {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.outbox.store.root);
+    }
+}
+
+#[tokio::test]
+async fn direct_delivery_thread_owned_sends_notify_owner_and_no_batch() {
+    let mut mac = Mac::new(vec![created(), Reply::new(204, "")]);
+    mac.save(&record("owned", true), false);
+    assert_eq!(mac.view()["projects"], json!([]));
+    // Reserve the local copy, then persist intake before uploading.
+    for _ in 0..2 {
+        assert!(mac.outbox.step(&mac.dest, 0).await.unwrap());
+    }
+    assert_eq!(mac.queue.paths(), ["/queue", "/queue/reserve"]);
+    assert_eq!(mac.view()["pending"], 1);
+    assert_eq!(mac.hub.paths(), [INTAKE]);
+    let post = mac.hub.request(0);
+    assert_eq!(post.method, "POST");
+    assert_eq!(post.header("Idempotency-Key"), Some("owned"));
+    assert_eq!(post.header("Authorization"), None);
+    assert_eq!(
+        mac.body(0),
+        json!({
+            "notify_owner":true,"environment_id":"mac","thread_id":"thread:1","screenshot":"expected",
+            "target":{"surface":"native_app","app_bundle_id":"test.app"},
+            "capture":{"environment_id":"mac","capture_id":"owned","comment":"owned","details":{"app_bundle_id":"test.app"}}
+        })
+    );
+    mac.restart();
+    mac.drain(1).await;
+    mac.sent();
+    let put = mac.hub.request(1);
+    assert_eq!(put.method, "PUT");
+    assert_eq!(put.header("Content-Type"), Some("image/jpeg"));
+    assert_eq!(put.header("Authorization"), None);
+    assert_eq!(put.body, [255, 216, 255, 0, 1, 2]);
+    mac.restart();
+    assert!(!mac.outbox.wake_remote(&mac.dest, None));
+    mac.drain(1_000_000).await;
+    mac.sent();
+    assert_eq!(mac.hub.paths(), [INTAKE, UPLOAD]);
+}
+
+#[tokio::test]
+async fn direct_delivery_split_before_hold_in_a_mixed_project() {
+    let mac = Mac::new(vec![resolved(), created(), task("todo")]);
+    mac.save(&record("unowned", false), false);
+    mac.drain(0).await;
+    mac.save(&record("owned", true), true);
+    mac.drain(1).await;
+    assert_eq!(mac.view()["pins"]["owned"]["phase"], "sent_to_thread");
+    assert_eq!(mac.view()["projects"][0]["ready"], 1);
+    mac.drain(300_000).await;
+    assert_eq!(mac.hub.paths(), [RESOLVE, INTAKE, BATCH]);
+    assert_eq!(mac.body(2)["annotations"], "1. unowned");
+    assert_eq!(mac.body(2)["entry"], "annotator");
+}
+
+#[tokio::test]
+async fn direct_delivery_text_only_thread_owned_is_sent() {
+    let mac = Mac::new(vec![created()]);
+    let mut text = record("owned", true);
+    text.as_object_mut().unwrap().remove("screenshot");
+    text["native"]["app"] = Value::Null;
+    mac.save(&text, false);
+    mac.drain(0).await;
+    assert_eq!(mac.hub.paths(), [INTAKE]);
+    assert_eq!(mac.body(0)["notify_owner"], true);
+    assert_eq!(mac.body(0)["screenshot"], "none");
+    mac.sent();
+}
+
+#[tokio::test]
+async fn direct_delivery_excluded_screenshot_is_sent_as_text() {
+    let mac = Mac::new(vec![created()]);
+    mac.save(&record("owned", true), true);
+    mac.drain(0).await;
+    assert_eq!(mac.hub.paths(), [INTAKE]);
+    assert_eq!(mac.body(0)["screenshot"], "none");
+    assert!(!mac.body(0).to_string().contains("base64"));
+    assert_eq!(mac.view()["pins"]["owned"]["excludeScreenshot"], true);
+    mac.sent();
+}
+
+#[tokio::test]
+async fn direct_delivery_permanent_upload_failure_reports_missing() {
+    let mut mac = Mac::new(vec![
+        created(),
+        Reply::new(413, ""),
+        Reply::new(503, ""),
+        Reply::new(204, ""),
+    ]);
+    mac.save(&record("owned", true), false);
+    mac.drain(0).await;
+    assert_eq!(mac.view()["pending"], 1);
+    assert_eq!(mac.outbox.files.pending_count(), 1);
+    mac.restart();
+    mac.drain(10_000).await;
+    assert_eq!(
+        mac.hub.paths(),
+        [INTAKE, UPLOAD, "/api/v1/annotations/42", "/api/v1/annotations/42"]
+    );
+    for i in [2, 3] {
+        assert_eq!(mac.hub.request(i).method, "PATCH");
+        assert_eq!(
+            mac.body(i),
+            json!({"environment_id":"mac","thread_id":"thread:1","screenshot":"missing"})
+        );
+    }
+    mac.sent();
+}
+
+#[tokio::test]
+async fn direct_delivery_lost_reply_retries_with_the_same_key() {
+    let mut mac = Mac::new(vec![Reply::disconnect(), created(), Reply::new(204, "")]);
+    mac.save(&record("owned", true), false);
+    mac.drain(0).await;
+    assert_eq!(mac.hub.paths(), [INTAKE]);
+    mac.restart();
+    let local = Destination {
+        selection: Selection::default(),
+        ..mac.dest.clone()
+    };
+    mac.outbox.step(&local, 1).await.unwrap();
+    assert_eq!(mac.queue.paths(), ["/queue", "/queue/reserve"]);
+    mac.drain(10_000).await;
+    assert_eq!(mac.hub.paths(), [INTAKE, INTAKE, UPLOAD]);
+    for i in [0, 1] {
+        assert_eq!(mac.hub.request(i).header("Idempotency-Key"), Some("owned"));
+    }
+    assert_eq!(mac.body(0), mac.body(1));
+    mac.sent();
+}
+
+#[tokio::test]
+async fn direct_delivery_unowned_batching_unchanged() {
+    let mac = Mac::new(vec![resolved(), resolved(), task("todo")]);
+    mac.save(&record("first", false), false);
+    let mut partial = record("second", true);
+    partial["native"]["surface"]["threadId"] = json!(" ");
+    mac.save(&partial, false);
+    mac.drain(299_999).await;
+    assert_eq!(mac.hub.paths(), [RESOLVE, RESOLVE]);
+    assert_eq!(mac.view()["projects"][0]["ready"], 2);
+    mac.drain(300_000).await;
+    assert_eq!(mac.hub.paths(), [RESOLVE, RESOLVE, BATCH]);
+    let batch = mac.body(2);
+    assert_eq!(batch["entry"], "annotator");
+    assert_eq!(batch["project_id"], 7);
+    assert_eq!(batch["annotations"], "1. first\n\n2. second");
+    assert_eq!(mac.hub.request(2).header("Idempotency-Key"), batch["batch_id"].as_str());
+}
+
+#[tokio::test]
+async fn direct_delivery_unowned_status_updates_unchanged() {
+    let mut mac = Mac::new(vec![resolved(), task("todo"), task("running"), task("completed")]);
+    mac.save(&record("first", false), false);
+    mac.drain(300_000).await;
+    let state = |mac: &Mac| mac.view()["pins"]["first"]["remote"]["state"].clone();
+    assert_eq!(state(&mac), "handedOff");
+    mac.restart();
+    assert!(mac.outbox.wake_remote(&mac.dest, Some("17")));
+    mac.drain(300_001).await;
+    assert_eq!(state(&mac), "inProgress");
+    mac.drain(340_000).await;
+    assert_eq!(state(&mac), "done");
+    assert!(!mac.outbox.wake_remote(&mac.dest, None));
+    assert_eq!(
+        mac.hub.paths(),
+        [RESOLVE, BATCH, "/api/v1/tasks/17", "/api/v1/tasks/17"]
+    );
+}
+
+#[tokio::test]
+async fn direct_delivery_vm_mode_unchanged() {
+    let mac = Mac::new(vec![
+        Reply::new(
+            201,
+            r#"{"data":{"id":9,"owner":{"environment_id":"guest","thread_id":"active"}}}"#,
+        ),
+        Reply::new(204, ""),
+    ]);
+    let path = &mac.outbox.model_env;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        path,
+        format!(
+            "ORBIT_SERVICES_URL={}\nORBIT_MODEL_KEY=test-key\n",
+            mac.hub.url("/door")
+        ),
+    )
+    .unwrap();
+    mac.save(&record("owned", true), false);
+    mac.drain(0).await;
+    assert!(mac.queue.paths().is_empty());
+    assert_eq!(
+        mac.hub.paths(),
+        [
+            "/door/api/v1/annotations",
+            "/door/api/v1/annotations/9/screenshot?environment_id=guest&thread_id=active"
+        ]
+    );
+    assert_eq!(mac.hub.request(0).header("Authorization"), Some("Bearer test-key"));
+    for key in ["notify_owner", "environment_id", "thread_id"] {
+        assert!(mac.body(0).get(key).is_none());
+    }
+    assert_eq!(mac.view()["vmAccepted"], 1);
+}

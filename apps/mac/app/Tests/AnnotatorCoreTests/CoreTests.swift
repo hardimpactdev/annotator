@@ -341,6 +341,11 @@ import Testing
     #expect(AnnotationCollection.statusTitle("cancelled") == "Cancelled")
 }
 
+@Test func threadDeliveryHasItsOwnTitle() {
+    let pin: JSON = .object(["phase": .string("sent_to_thread")])
+    #expect(AnnotationCollection.deliveryTitle(pin) == "Sent to thread")
+}
+
 @Test func remoteDeliveryNeverChangesLocalClassification() {
     for (state, title) in ["handedOff": "Handed off", "inProgress": "In progress", "needsInput": "Needs input",
                             "done": "Done", "needsAttention": "Needs attention"] {

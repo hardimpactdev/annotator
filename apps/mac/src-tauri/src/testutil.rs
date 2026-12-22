@@ -8,6 +8,7 @@ use std::time::Duration;
 #[derive(Clone)]
 pub struct Reply {
     pub status: u16,
+    disconnect: bool,
     pub body: String,
     pub delay: Duration,
     pub headers: Vec<(String, String)>,
@@ -15,7 +16,12 @@ pub struct Reply {
 
 impl Reply {
     pub fn new(status: u16, body: &str) -> Reply {
-        Reply { status, body: body.into(), delay: Duration::ZERO, headers: Vec::new() }
+        Reply { status, disconnect: false, body: body.into(), delay: Duration::ZERO, headers: Vec::new() }
+    }
+
+    /// Read and record the request, then close the connection without a reply.
+    pub fn disconnect() -> Reply {
+        Reply { disconnect: true, ..Self::new(200, "") }
     }
 
     pub fn header(mut self, name: &str, value: &str) -> Reply {
@@ -114,6 +120,7 @@ fn serve_indexed(listener: TcpListener, reply: impl Fn(usize, &Request) -> Reply
                 let request = Request { method, path, headers, body };
                 recorded.lock().unwrap().push(request.clone());
                 let reply = reply(index, &request);
+                if reply.disconnect { return; }
                 std::thread::sleep(reply.delay);
                 let extra: String = reply.headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
                 let response = format!(

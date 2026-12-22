@@ -19,10 +19,9 @@ private final class LocalHTTPServer: @unchecked Sendable {
         var status: Int
         var body: Data
         var headers: [(String, String)] = []
-        var delayMs: UInt32 = 0
 
-        static func json(_ status: Int, _ text: String, delayMs: UInt32 = 0) -> Response {
-            Response(status: status, body: Data(text.utf8), headers: [("Content-Type", "application/json")], delayMs: delayMs)
+        static func json(_ status: Int, _ text: String) -> Response {
+            Response(status: status, body: Data(text.utf8), headers: [("Content-Type", "application/json")])
         }
     }
 
@@ -31,9 +30,9 @@ private final class LocalHTTPServer: @unchecked Sendable {
     private let lock = NSLock()
     private var stopped = false
     private(set) var requests: [Request] = []
-    private let handler: @Sendable (Request) -> Response
+    private let handler: @Sendable (Request) -> Response?
 
-    init(handler: @escaping @Sendable (Request) -> Response) throws {
+    init(handler: @escaping @Sendable (Request) -> Response?) throws {
         self.handler = handler
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw POSIXError(.EIO) }
@@ -113,10 +112,7 @@ private final class LocalHTTPServer: @unchecked Sendable {
         defer { Darwin.close(fd) }
         guard let request = Self.readRequest(fd) else { return }
         lock.withLock { requests.append(request) }
-        let response = handler(request)
-        if response.delayMs > 0 {
-            usleep(response.delayMs * 1000)
-        }
+        guard let response = handler(request) else { return }
         var headerLines = "HTTP/1.1 \(response.status) OK\r\n"
         headerLines += "Content-Length: \(response.body.count)\r\n"
         headerLines += "Connection: close\r\n"
@@ -413,9 +409,12 @@ struct SurfaceRegistryTests {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        // 1. Slow server exceeds 120ms timeout -> returns nil promptly.
+        // Hold the connection open until the client times out. If it waits for
+        // the server instead, a valid hit breaks the deadlock and fails the test.
+        let clientFinished = DispatchSemaphore(value: 0)
         let slowServer = try LocalHTTPServer { _ in
-            .json(200, #"{"tag":"button","frame":{"x":10,"y":10,"width":40,"height":20}}"#, delayMs: 600)
+            if clientFinished.wait(timeout: .now() + 5) == .success { return nil }
+            return .json(200, #"{"tag":"button","frame":{"x":30,"y":40,"width":40,"height":20}}"#)
         }
         defer { slowServer.stop() }
 
@@ -444,11 +443,10 @@ struct SurfaceRegistryTests {
             SurfaceDescriptor(id: "redir", frame: SurfaceFrame(x: 500, y: 0, width: 200, height: 200), hitTestUrl: redirectServer.urlString, token: "t"),
         ]), to: dir)
 
-        let start = Date()
         let slowResult = await client.hitTest(at: CGPoint(x: 50, y: 50), app: app, window: window)
-        let elapsed = Date().timeIntervalSince(start)
+        clientFinished.signal()
+        #expect(slowServer.recordedRequests().count == 1)
         #expect(slowResult == nil)
-        #expect(elapsed < 0.45)
 
         let errorResult = await client.hitTest(at: CGPoint(x: 300, y: 50), app: app, window: window)
         #expect(errorResult == nil)

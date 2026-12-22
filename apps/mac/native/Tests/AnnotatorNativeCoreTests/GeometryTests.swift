@@ -84,3 +84,81 @@ struct GeometryTests {
         #expect(!Geometry.isUsable(nil))
     }
 }
+
+struct OverlayStillClipTests {
+    @Test(arguments: [CGFloat(0), 24, 38])
+    func onlyExcludesTheTopInset(menuBarHeight: CGFloat) {
+        let screen = CGRect(x: -1512, y: 200, width: 1512, height: 982)
+        // The Dock also reduces the visible height, but stays frozen.
+        let visible = CGRect(x: -1512, y: 260, width: 1512, height: 922 - menuBarHeight)
+        let height = Geometry.menuBarHeight(screenFrame: screen, visibleFrame: visible)
+        #expect(height == menuBarHeight)
+
+        let bounds = CGRect(x: 4, y: 8, width: 1512, height: 982)
+        let clip = Geometry.stillClipRect(in: bounds, menuBarHeight: height)
+        #expect(clip == CGRect(x: 4, y: 8, width: 1512, height: 982 - menuBarHeight))
+    }
+
+    @Test func clampsNegativeInsetsAndRejectsNonPositiveSizes() {
+        let bounds = CGRect(x: 0, y: 0, width: 100, height: 80)
+        #expect(Geometry.menuBarHeight(screenFrame: bounds, visibleFrame: bounds.offsetBy(dx: 0, dy: 1)) == 0)
+        #expect(Geometry.stillClipRect(in: bounds, menuBarHeight: -1) == bounds)
+        for size in [CGSize.zero, CGSize(width: -1, height: 80), CGSize(width: 100, height: -1)] {
+            #expect(Geometry.stillClipRect(in: CGRect(origin: .zero, size: size), menuBarHeight: 0).isEmpty)
+        }
+    }
+
+    private let bounds = CGRect(x: 0, y: 0, width: 1, height: 6)
+
+    private func bitmap() throws -> CGContext {
+        let context = try #require(CGContext(
+            data: nil, width: 1, height: 6, bitsPerComponent: 8, bytesPerRow: 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue))
+        context.clear(bounds)
+        return context
+    }
+
+    private func still() throws -> CGImage {
+        let source = try bitmap()
+        source.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        source.fill(CGRect(x: 0, y: 4, width: 1, height: 2))
+        source.setFillColor(red: 0, green: 1, blue: 0, alpha: 1)
+        source.fill(CGRect(x: 0, y: 2, width: 1, height: 2))
+        source.setFillColor(red: 0, green: 0, blue: 1, alpha: 1)
+        source.fill(CGRect(x: 0, y: 0, width: 1, height: 2))
+        return try #require(source.makeImage())
+    }
+
+    /// One ARGB pixel per row, from top to bottom.
+    private func pixels(_ context: CGContext) throws -> [UInt32] {
+        let data = try #require(context.data)
+        return (0..<context.height).map { data.load(fromByteOffset: $0 * context.bytesPerRow, as: UInt32.self) }
+    }
+
+    @Test func clipsWithoutScalingAndRestoresTheClipForHighlights() throws {
+        let context = try bitmap()
+        let image = try still()
+        let red: UInt32 = 0xFFFF0000
+        let green: UInt32 = 0xFF00FF00
+        let blue: UInt32 = 0xFF0000FF
+        Geometry.drawStill(image, in: bounds, menuBarHeight: 2, into: context)
+        #expect(try pixels(context) == [0, 0, green, green, blue, blue])
+
+        context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 5, width: 1, height: 1))
+        #expect(try pixels(context) == [0xFFFFFFFF, 0, green, green, blue, blue])
+
+        context.clear(bounds)
+        Geometry.drawStill(image, in: bounds, menuBarHeight: 0, into: context)
+        #expect(try pixels(context) == [red, red, green, green, blue, blue])
+    }
+
+    @Test(arguments: [CGFloat(6), 7])
+    func skipsDrawingWhenMenuBarCoversBounds(menuBarHeight: CGFloat) throws {
+        #expect(Geometry.stillClipRect(in: bounds, menuBarHeight: menuBarHeight).isEmpty)
+        let context = try bitmap()
+        Geometry.drawStill(try still(), in: bounds, menuBarHeight: menuBarHeight, into: context)
+        #expect(try pixels(context) == [0, 0, 0, 0, 0, 0])
+    }
+}

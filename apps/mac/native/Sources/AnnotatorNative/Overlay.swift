@@ -350,8 +350,11 @@ final class OverlayView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let window else { return }
-        if let still = controller.still(for: window) {
-            NSGraphicsContext.current?.cgContext.draw(still, in: bounds)
+        if let still = controller.still(for: window), let context = NSGraphicsContext.current?.cgContext {
+            let menuBarHeight = window.screen.map {
+                Geometry.menuBarHeight(screenFrame: $0.frame, visibleFrame: $0.visibleFrame)
+            } ?? 0
+            Geometry.drawStill(still, in: bounds, menuBarHeight: menuBarHeight, into: context)
         }
         switch controller.state {
         case .hovering(let target?):

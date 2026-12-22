@@ -20,6 +20,27 @@ public enum Geometry {
         topLeft(fromAppKit: rect, mainScreenHeight: mainScreenHeight)
     }
 
+    public static func menuBarHeight(screenFrame: CGRect, visibleFrame: CGRect) -> CGFloat {
+        max(0, screenFrame.maxY - visibleFrame.maxY)
+    }
+
+    /// The area below the menu bar in the overlay's bottom-left coordinates.
+    public static func stillClipRect(in bounds: CGRect, menuBarHeight: CGFloat) -> CGRect {
+        guard bounds.size.width > 0, bounds.size.height > 0 else { return .zero }
+        let height = max(0, bounds.height - max(0, menuBarHeight))
+        return CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: height)
+    }
+
+    /// Keep the menu bar live and the frozen content aligned with its hit targets.
+    public static func drawStill(_ image: CGImage, in bounds: CGRect, menuBarHeight: CGFloat, into context: CGContext) {
+        let clip = stillClipRect(in: bounds, menuBarHeight: menuBarHeight)
+        guard !clip.isEmpty else { return }
+        context.saveGState()
+        context.clip(to: clip)
+        context.draw(image, in: bounds)
+        context.restoreGState()
+    }
+
     /// Constrain the selection and its margin to the authorized bounds and display.
     /// Inputs are global top-left points. The result is relative to the display.
     public static func captureRect(

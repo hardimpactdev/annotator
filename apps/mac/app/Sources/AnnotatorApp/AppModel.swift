@@ -69,7 +69,9 @@ import AnnotatorCore
         bridge.onEvent = { [weak self] event, value in self?.event(event, value) }
         do {
             let executable = Bundle.main.resourceURL!.appendingPathComponent("annotator-core")
-            try bridge.start(executable: executable, environment: ProcessInfo.processInfo.environment)
+            var environment = ProcessInfo.processInfo.environment
+            environment["ANNOTATOR_HOST_PID"] = String(getpid())
+            try bridge.start(executable: executable, environment: environment)
             Task { await load() }
         } catch { self.error = error.localizedDescription }
     }
@@ -141,6 +143,9 @@ import AnnotatorCore
             error = value.string
         case "hide-menu": panels?.menu?.orderOut(nil)
         case "comment-opened":
+            // The helper may already have started the next recording. Seal
+            // the outgoing editor before resetting any of its fields.
+            syncDraft(final: true)
             voice = Dictation()
             excludeScreenshot = false
             comment = ""
@@ -172,10 +177,15 @@ import AnnotatorCore
          "includedAttempt": .number(Double(voice.includedAttempt))]
     }
 
-    private func syncDraft() {
+    private func syncDraft(final: Bool = false) {
         guard !voice.id.isEmpty, !demo else { return }
-        do { try bridge.notify("update_comment", .object(draft)) }
-        catch { commentError = error.localizedDescription }
+        var snapshot = draft
+        snapshot["final"] = .bool(final)
+        do { try bridge.notify("update_comment", .object(snapshot)) }
+        catch {
+            if final { panels?.notice("Could not save the previous comment.") }
+            else { commentError = error.localizedDescription }
+        }
     }
 
     private func clearComment() {
@@ -189,7 +199,9 @@ import AnnotatorCore
     }
 
     func cancelComment() {
-        clearComment()
+        // Keep the snapshot until hide-comment in case a handoff is already in the pipe.
+        panels?.hideComment()
+        if demo { clearComment() }
         act("cancel_comment")
     }
 

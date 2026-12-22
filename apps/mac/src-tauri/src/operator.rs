@@ -86,14 +86,27 @@ impl Answer {
 
 #[derive(Debug)]
 pub enum SessionError {
-    Timeout,
+    /// The connection ended without confirming whether Operator applied the request.
+    Unconfirmed(&'static str),
     Failed(String),
 }
 
 impl SessionError {
+    fn transport(error: reqwest::Error) -> Self {
+        Self::Unconfirmed(if error.is_timeout() {
+            "Operator timed out."
+        } else {
+            "The connection to Operator failed."
+        })
+    }
+
+    pub fn unconfirmed(&self) -> bool {
+        matches!(self, Self::Unconfirmed(_))
+    }
+
     pub fn message(self) -> String {
         match self {
-            Self::Timeout => "Operator timed out.".into(),
+            Self::Unconfirmed(message) => message.into(),
             Self::Failed(message) => message,
         }
     }
@@ -207,21 +220,14 @@ impl OperatorClient {
             .timeout(Duration::from_secs(seconds))
             .send()
             .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    SessionError::Timeout
-                } else {
-                    SessionError::Failed("Could not reach Operator.".into())
-                }
-            })?;
+            .map_err(SessionError::transport)?;
         let code = response.status().as_u16();
         match (action, code) {
             ("cancel", 200 | 202 | 404) | ("start", 200 | 202) => Ok(String::new()),
             ("wait" | "stop", 422) => Ok(String::new()),
             ("wait" | "stop", 200) => {
-                let body: Value = response
-                    .json()
-                    .await
+                let bytes = response.bytes().await.map_err(SessionError::transport)?;
+                let body: Value = serde_json::from_slice(&bytes)
                     .map_err(|_| SessionError::Failed("Invalid Operator reply.".into()))?;
                 if body["session"] != session || body["status"] != "complete" {
                     return Err(SessionError::Failed("Invalid Operator transcript.".into()));
@@ -243,10 +249,9 @@ impl OperatorClient {
     pub async fn cancel(&self, id: &str) {
         let _ = self.post("cancel", id, 3).await;
     }
-    pub async fn finish(&self, id: &str, detached: bool) -> Result<String, String> {
+    pub async fn finish(&self, id: &str, detached: bool) -> Result<String, SessionError> {
         self.post(if detached { "wait" } else { "stop" }, id, 125)
             .await
-            .map_err(SessionError::message)
     }
 }
 #[cfg(test)]

@@ -9,7 +9,7 @@ import os
 let log = Logger(subsystem: "com.nckrtl.annotator.native", category: "helper")
 
 /// The capture helper and the Rust core. Hit tests and captures skip them, so the overlay never shows.
-/// The SwiftUI host is not skipped: its library and menu can be annotated like any other app.
+/// Capture separately filters the host panels so the library and menu remain selectable.
 var ourPids: Set<pid_t> { [getpid(), getppid()] }
 
 private let output = NSLock()

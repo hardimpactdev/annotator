@@ -95,8 +95,8 @@ helper. Read this file before you change it.
    selection active. Esc or Close discards the active draft and exits.
 6. **Capture.** Use ScreenCaptureKit, with `SCScreenshotManager` and an
    `SCContentFilter` for the display. Capture the element frame plus a 24pt
-   margin. Exclude the helper's windows from the filter, so the overlay is not
-   in the image. Annotator's library and menu stay in: they can be annotated. Encode as
+   margin. Exclude the overlay, comment and notice panels from live captures
+   and frozen screens. Keep the library and menu selectable. Encode as
    JPEG (quality about 0.8) and downscale if needed to keep the request under
    the server's 10 MiB limit. Cut the image from the frozen screen, so it shows
    what the user saw, open menus included. Without one, capture right before you
@@ -202,8 +202,10 @@ Allow 2 s for status, 5 s for start, 3 s for cancel and 125 s for stop or wait.
 
 Serialize start and cancel. A successful start detaches the previous recording.
 Wait for that transcript in the background. If the new start fails or is off,
-stop the previous recording by ID. Cancel a timed-out start by its own ID.
-Keep typed edits and screenshot choices with each draft. Show active errors
+stop the previous recording by ID. If the connection drops or times out on
+start or stop, cancel only the unconfirmed session. A failed wait cannot
+cancel a detached recording. Before saving a background draft, wait for
+Swift's final text and screenshot choice for that ID. Show active errors
 beside the editor and background errors in a nonactivating notice.
 
 Keep Escape registered and the overlay active through idle pauses, selection
@@ -279,9 +281,9 @@ own `com.nckrtl.annotator.native` bundle ID and LSUIElement flag, matching its e
 ID. Keep the inherited TCC responsibility; never launch the helper through LaunchServices.
 Sign its bundle before signing the host. The installer terminates only the running application
 whose executable path matches the installed host, then waits for that PID. No network
-listener is added. The helper excludes only itself and the core from hit testing
-and capture; Annotator's own windows stay visible and selectable. Annotate mode
-does not hide them. The comment hides the library unless the annotation is of
+listener is added. The helper skips itself and the core in hit testing and
+capture. It also excludes the host's transient panels from screenshots.
+The comment hides the library unless the annotation is of
 Annotator itself. Closing the host's pipe stops the core
 and its helper. A core failure is visible and fails all outstanding requests.
 

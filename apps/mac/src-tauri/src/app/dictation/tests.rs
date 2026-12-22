@@ -90,6 +90,17 @@ impl Fixture {
         )
         .unwrap();
     }
+    fn snapshot(&self, id: &str, text: &str, exclude: bool) {
+        command(
+            &self.app,
+            "update_comment",
+            &json!({
+                "id": id, "text": text, "excludeScreenshot": exclude, "final": true,
+                "includedAttempt": 0
+            }),
+        )
+        .unwrap();
+    }
     fn action(&self, id: &str, action: &str) {
         command(&self.app, action, &json!({"id":id})).unwrap();
     }
@@ -154,6 +165,7 @@ async fn continuous_dictation_handoff_preserves_typed_text_and_exclude_screensho
     f.select("one");
     f.edit("one", "typed");
     f.select("two");
+    f.snapshot("one", "typed", true);
     assert!(f.active("two", Phase::Starting));
     until(|| f.active("two", Phase::Recording)).await;
     assert_eq!(f.requests("start"), ["one", "two"]);
@@ -183,12 +195,15 @@ async fn continuous_dictation_handoff_start_failure_keeps_prev_finishing_and_nex
         });
         f.select("one");
         f.select("two");
+        f.snapshot("one", "", false);
         f.edit("two", "typing");
         assert_eq!(f.saved("one").await["comment"], "spoken one");
         assert_eq!(f.requests("stop"), ["one"]);
         if timeout {
             until(|| !f.requests("cancel").is_empty()).await;
             assert_eq!(f.requests("cancel"), ["two"]);
+        } else {
+            assert!(f.requests("cancel").is_empty());
         }
         assert!(f.active("two", Phase::Idle));
         assert!(f.events("dictation").last().unwrap()["error"].is_string());
@@ -243,6 +258,7 @@ async fn continuous_dictation_manual_stop_edit_retry_and_operator_off() {
     f.action("one", "start_dictation");
     with(&f.app, |c| c.settings.operator_enabled = false);
     f.select("two");
+    f.snapshot("one", "edited", false);
     assert_eq!(f.saved("one").await["comment"], "edited spoken one-2");
     assert_eq!(f.requests("start"), ["one", "one-2"]);
     assert_eq!(f.requests("stop"), ["one", "one-2"]);
@@ -264,7 +280,9 @@ async fn continuous_dictation_cancel_and_exit_keeps_background_sessions_finishin
     f.action("one", "stop_dictation");
     until(|| !f.requests("stop").is_empty()).await;
     f.select("two");
+    f.snapshot("one", "", false);
     f.select("three");
+    f.snapshot("two", "", false);
     f.edit("three", "discard");
     toggle(&f.app);
     assert!(with(&f.app, |c| !c.annotating && c.comment.is_none()));
@@ -287,10 +305,12 @@ async fn continuous_dictation_empty_background_discards_silently_and_error_is_no
     });
     f.select("one");
     f.select("two");
+    f.snapshot("one", "", false);
     until(|| with(&f.app, |c| c.drafts.background.is_empty())).await;
     assert!(f.events("background-notice").is_empty());
     f.edit("two", "keep this");
     f.select("three");
+    f.snapshot("two", "keep this", true);
     assert_eq!(f.saved("two").await["comment"], "keep this");
     assert_eq!(f.journal()["batches"].as_array().unwrap().len(), 1);
     assert_eq!(f.events("background-notice").len(), 1);
@@ -357,12 +377,115 @@ async fn continuous_dictation_manual_silence_and_typing_only_handoff() {
     f.edit("one", "typed after silence");
     with(&f.app, |c| c.settings.operator_enabled = false);
     f.select("two");
+    f.snapshot("one", "typed after silence", true);
     assert_eq!(f.saved("one").await["comment"], "typed after silence");
     assert!(f.active("two", Phase::Idle));
     f.edit("two", "typed only");
     f.select("invalid id");
+    f.snapshot("two", "typed only", true);
     assert_eq!(f.saved("two").await["comment"], "typed only");
     let id = with(&f.app, |c| c.comment.as_ref().unwrap().key().id);
     assert!(crate::annotations::is_valid_id(&id));
     assert_eq!(f.requests("start"), ["one"]);
+}
+
+#[tokio::test]
+async fn continuous_dictation_final_snapshot_and_transcript_can_arrive_in_either_order() {
+    for transcript_first in [true, false] {
+        let (release, gate) = std::sync::mpsc::channel();
+        let gate = Mutex::new(gate);
+        let f = Fixture::new(move |path, id| {
+            if path == "/dictate/wait" && !transcript_first {
+                gate.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(8))
+                    .unwrap();
+            }
+            reply(path, id)
+        });
+        f.select("one");
+        command(
+            &f.app,
+            "update_comment",
+            &json!({"id":"one","text":"initial","excludeScreenshot":false}),
+        )
+        .unwrap();
+        f.select("two");
+        until(|| f.active("two", Phase::Recording)).await;
+        until(|| f.requests("wait") == ["one"]).await;
+        if transcript_first {
+            until(|| with(&f.app, |c| c.drafts.background["one"].phase == Phase::Idle)).await;
+        }
+        f.edit("one", "initial plus last edit");
+        assert!(with(&f.app, |c| {
+            let d = &c.drafts.background["one"];
+            d.typed_text == "initial plus last edit"
+                && d.exclude
+                && (d.phase == Phase::Idle) == transcript_first
+        }));
+        assert!(!f.root.join("outbox/journal.json").exists());
+        f.snapshot("one", "initial plus final edit", true);
+        f.snapshot("one", "stale", false);
+        if !transcript_first {
+            release.send(()).unwrap();
+        }
+        f.edit("two", "current");
+        assert_eq!(
+            f.saved("one").await["comment"],
+            "initial plus final edit spoken one"
+        );
+        assert_eq!(
+            f.journal()["batches"][0]["pins"][0]["excludeScreenshot"],
+            true
+        );
+        assert_eq!(f.journal()["batches"].as_array().unwrap().len(), 1);
+        assert!(f.active("two", Phase::Recording));
+        assert_eq!(
+            with(&f.app, |c| c.comment.as_ref().unwrap().text()),
+            "current"
+        );
+    }
+}
+
+#[tokio::test]
+async fn continuous_dictation_dropped_start_and_stop_clean_up_only_the_unconfirmed_session() {
+    for dropped in ["/dictate/start", "/dictate/stop"] {
+        let f = Fixture::new(move |path, id| {
+            if path == dropped && id == "two" {
+                return Reply::disconnect();
+            }
+            reply(path, id)
+        });
+        f.select("one");
+        f.select("two");
+        f.snapshot("one", "first", false);
+        if dropped == "/dictate/stop" {
+            until(|| f.active("two", Phase::Recording)).await;
+            f.action("two", "stop_dictation");
+        }
+        until(|| f.active("two", Phase::Idle)).await;
+        assert!(f.events("dictation").last().unwrap()["error"].is_string());
+        stop_annotating(&f.app);
+        until(|| !f.requests("cancel").is_empty()).await;
+        assert_eq!(f.saved("one").await["comment"], "first spoken one");
+        assert_eq!(f.requests("cancel"), ["two"]);
+        assert!(!with(&f.app, |c| c.annotating));
+    }
+}
+
+#[tokio::test]
+async fn continuous_dictation_dropped_wait_does_not_cancel_either_session() {
+    let f = Fixture::new(|path, id| match path {
+        "/dictate/wait" => Reply::disconnect(),
+        _ => reply(path, id),
+    });
+    f.select("one");
+    f.select("two");
+    f.snapshot("one", "typed", true);
+    assert_eq!(f.saved("one").await["comment"], "typed");
+    assert_eq!(f.events("background-notice").len(), 1);
+    assert!(f.active("two", Phase::Recording));
+    f.action("two", "submit_comment");
+    assert_eq!(f.saved("two").await["comment"], "spoken two");
+    assert!(f.requests("cancel").is_empty());
 }

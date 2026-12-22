@@ -41,6 +41,7 @@ enum Phase {
 pub(super) struct Comment {
     pub record: Value,
     typed_text: String,
+    editor_final: bool,
     exclude: bool,
     attempt: u32,
     phase: Phase,
@@ -63,6 +64,18 @@ impl Comment {
             .collect::<Vec<_>>()
             .join(" ")
     }
+    fn edit(&mut self, args: &Value) {
+        if let Some(text) = args["text"].as_str() {
+            self.typed_text = text.into();
+            if let Some(exclude) = args["excludeScreenshot"].as_bool() {
+                self.exclude = exclude;
+            }
+            if args["includedAttempt"] == self.attempt {
+                self.transcript.clear();
+            }
+        }
+    }
+
     fn update(&self, app: &AppHandle, error: Option<String>) {
         let phase = match self.phase {
             Phase::Idle => "idle",
@@ -88,12 +101,11 @@ enum Job {
     Start(Key, Option<Key>),
     Stop(Key),
     Cancel(Key),
-    Save(Key),
     Done(Key),
 }
 pub(super) struct Drafts {
     jobs: UnboundedSender<Job>,
-    background: HashMap<Key, Comment>,
+    background: HashMap<String, Comment>,
     seen: HashSet<String>,
 }
 impl Drafts {
@@ -130,9 +142,9 @@ impl Drafts {
                                 });
                             }
                             Err(e) => {
-                                let timed_out = matches!(e, SessionError::Timeout);
+                                let unconfirmed = e.unconfirmed();
                                 complete(&app, &key, Err(e.message()));
-                                if timed_out {
+                                if unconfirmed {
                                     if let Ok(api) = api {
                                         api.cancel(&key.session()).await;
                                     }
@@ -149,7 +161,6 @@ impl Drafts {
                     Job::Done(key) => {
                         sessions.remove(&key);
                     }
-                    Job::Save(key) => complete(&app, &key, Ok(String::new())),
                 }
             }
         });
@@ -172,8 +183,17 @@ fn finish(app: &AppHandle, sessions: &HashMap<Key, OperatorClient>, key: Key, de
     let app = app.clone();
     tokio::spawn(async move {
         let result = api.finish(&key.session(), detached).await;
-        complete(&app, &key, result);
-        with(&app, |core| core.drafts.send(Job::Done(key)));
+        // A dropped stop may have left the mic running. A wait only observes
+        // an already detached session. Queue cleanup before exposing Retry.
+        let cleanup = !detached && result.as_ref().is_err_and(SessionError::unconfirmed);
+        with(&app, |core| {
+            core.drafts.send(if cleanup {
+                Job::Cancel(key.clone())
+            } else {
+                Job::Done(key.clone())
+            })
+        });
+        complete(&app, &key, result.map_err(SessionError::message));
     });
 }
 
@@ -202,13 +222,14 @@ pub(super) fn selected(app: &AppHandle, event: Value) {
         }
         let mut previous = None;
         if let Some(old) = core.comment.take() {
-            let key = old.key();
-            match old.phase {
-                Phase::Idle => core.drafts.send(Job::Save(key.clone())),
-                Phase::Transcribing => (), // The existing poll owns completion.
-                _ => previous = Some(key.clone()),
+            // A manual stop already has its own poll. Only a live recording
+            // needs to be detached by the next start (or explicitly stopped).
+            if matches!(old.phase, Phase::Starting | Phase::Recording) {
+                previous = Some(old.key());
             }
-            core.drafts.background.insert(key, old);
+            core.drafts
+                .background
+                .insert(old.record.id().to_owned(), old);
         }
         let settings = &core.settings;
         let target = json!({"id":record.id(),"label":event["label"],"mode":event["mode"],
@@ -233,12 +254,28 @@ pub(super) fn selected(app: &AppHandle, event: Value) {
 }
 
 pub fn command(app: &AppHandle, action: &str, args: &Value) -> Result<(), String> {
+    let final_edit = action == "update_comment" && args["final"] == true;
     let result = with(app, |core| {
-        let Some(d) = core
-            .comment
-            .as_mut()
-            .filter(|d| args["id"] == d.record.id())
-        else {
+        let Some(id) = args["id"].as_str() else {
+            return Err("Missing draft ID.".into());
+        };
+        if action == "update_comment" {
+            if let Some(d) = core.drafts.background.get_mut(id) {
+                if d.editor_final {
+                    return Ok(());
+                }
+                if final_edit
+                    && (!args["text"].is_string() || !args["excludeScreenshot"].is_boolean())
+                {
+                    return Err("Incomplete final comment.".into());
+                }
+                d.edit(args);
+                d.editor_final = final_edit;
+                save_background_if_ready(app, core, id);
+                return Ok(());
+            }
+        }
+        let Some(d) = core.comment.as_mut().filter(|d| id == d.record.id()) else {
             return Ok(());
         };
         if matches!(action, "start_dictation" | "stop_dictation")
@@ -248,13 +285,7 @@ pub fn command(app: &AppHandle, action: &str, args: &Value) -> Result<(), String
         {
             return Ok(());
         }
-        if let Some(text) = args["text"].as_str() {
-            d.typed_text = text.into();
-            d.exclude = args["excludeScreenshot"].as_bool().unwrap_or(false);
-            if args["includedAttempt"] == d.attempt {
-                d.transcript.clear();
-            }
-        }
+        d.edit(args);
         match action {
             "start_dictation" if core.settings.operator_enabled && d.phase == Phase::Idle => {
                 core.drafts.send(Job::Start(d.start(app), None));
@@ -277,7 +308,7 @@ pub fn command(app: &AppHandle, action: &str, args: &Value) -> Result<(), String
         }
         Ok(())
     });
-    if action == "submit_comment" {
+    if action == "submit_comment" || final_edit {
         emit_state(app);
     }
     result
@@ -304,29 +335,46 @@ fn notice(app: &AppHandle, message: String) {
     let _ = app.emit("background-notice", message);
 }
 
+/// The helper and editor use separate pipes. Either the transcript or
+/// the editor's last snapshot can arrive first. Consume the pair just once.
+fn save_background_if_ready(app: &AppHandle, core: &mut Core, id: &str) {
+    let drafts = &mut core.drafts.background;
+    if !drafts
+        .get(id)
+        .is_some_and(|d| d.editor_final && d.phase == Phase::Idle)
+    {
+        return;
+    }
+    let d = drafts.remove(id).unwrap();
+    let (text, exclude) = (d.text(), d.exclude);
+    if text.is_empty() {
+        return;
+    }
+    match save_comment(
+        &mut Some(d),
+        &mut core.projects,
+        &core.settings,
+        &shared(app).outbox,
+        &text,
+        exclude,
+    ) {
+        Ok(record) => core.last_target = record,
+        Err(e) => notice(app, format!("Could not save an earlier comment. {e}")),
+    }
+}
+
 fn complete(app: &AppHandle, key: &Key, result: Result<String, String>) {
     with(app, |core| {
-        if let Some(mut d) = core.drafts.background.remove(key) {
-            match result {
-                Ok(text) if !text.is_empty() => d.transcript = text,
-                Err(e) => notice(app, format!("Earlier dictation failed. {e}")),
-                _ => (),
-            }
-            let (text, exclude) = (d.text(), d.exclude);
-            if text.is_empty() {
+        if let Some(d) = core.drafts.background.get_mut(&key.id) {
+            if d.attempt != key.attempt || d.phase == Phase::Idle {
                 return;
             }
-            match save_comment(
-                &mut Some(d),
-                &mut core.projects,
-                &core.settings,
-                &shared(app).outbox,
-                &text,
-                exclude,
-            ) {
-                Ok(record) => core.last_target = record,
-                Err(e) => notice(app, format!("Could not save an earlier comment. {e}")),
+            d.phase = Phase::Idle;
+            match result {
+                Ok(text) => d.transcript = text,
+                Err(e) => notice(app, format!("Earlier dictation failed. {e}")),
             }
+            save_background_if_ready(app, core, &key.id);
             return;
         }
         let Some(d) = core

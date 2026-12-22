@@ -37,8 +37,10 @@ UI events, in addition to the state and comment events below:
   tested multi-display placement; the UI sends the current screen and panel sizes.
 
 The helper excludes its parent (the core) and itself from capture and hit tests.
-The host's windows stay in, so Annotator can be annotated. `ANNOTATOR_HELPER`
-may select a controlled helper fixture in integration tests.
+The helper inherits `ANNOTATOR_HOST_PID` from Swift through the core. For live
+captures and frozen displays, it excludes the host and adds back only ordinary
+windows, including the Library and menu. Comment and notice panels stay out.
+`ANNOTATOR_HELPER` may select a controlled helper fixture in integration tests.
 
 ## 1. Helper protocol (Rust ↔ `annotator-native`)
 
@@ -135,6 +137,10 @@ Menu: `get_state`, `toggle_annotating`, `server_control {action: "start"|"stop"|
 
 The editor sends `update_comment` and `submit_comment` with `id`, `text`,
 `excludeScreenshot` and `includedAttempt` (the last transcript already in the text).
+On `comment-opened`, Swift sends one last `update_comment` with `final: true`
+for the outgoing ID before resetting the editor. Rust accepts edits for that
+draft until this snapshot arrives. It waits for both the snapshot and the
+transcript before saving. Neither delays the next recording.
 `start_dictation` and `stop_dictation` carry the ID and attempt. `cancel_comment`
 and `stop_annotating` exit selection. The `operator` command only reads status.
 

@@ -23,6 +23,27 @@ enum Capture {
         var screenSize: CGSize
     }
 
+    /// Exclude the host by default, including panels that appear during capture.
+    /// ScreenCaptureKit adds back only the listed windows of excluded apps.
+    private static func filter(_ content: SCShareableContent, display: SCDisplay) -> SCContentFilter {
+        let hostPID = ProcessInfo.processInfo.environment["ANNOTATOR_HOST_PID"].flatMap(Int32.init)
+        func isHost(_ app: SCRunningApplication) -> Bool {
+            if let hostPID { return app.processID == hostPID }
+            return app.bundleIdentifier == "com.nckrtl.annotator"
+        }
+        var excluded = content.applications.filter { ourPids.contains($0.processID) }
+        var exceptions: [SCWindow] = []
+        if let host = content.applications.first(where: isHost)
+            ?? content.windows.compactMap(\.owningApplication).first(where: isHost) {
+            excluded.append(host)
+            exceptions = content.windows.filter {
+                WindowRules.includeHostWindow(owner: $0.owningApplication?.processID,
+                                              host: host.processID, layer: $0.windowLayer)
+            }
+        }
+        return SCContentFilter(display: display, excludingApplications: excluded, exceptingWindows: exceptions)
+    }
+
     /// Capture only the authorized part of the display that holds the selection's center.
     /// The helper's windows are excluded, so the overlay is not in the image.
     static func capture(_ target: Target) async throws -> Result {
@@ -37,9 +58,7 @@ enum Capture {
         guard let display = content.displays.first(where: { CGDisplayBounds($0.displayID).contains(center) })
         else { throw CaptureError.noDisplay }
         let bounds = CGDisplayBounds(display.displayID)
-        let filter = SCContentFilter(
-            display: display, excludingApplications: content.applications.filter { ourPids.contains($0.processID) },
-            exceptingWindows: [])
+        let filter = filter(content, display: display)
         let scale = CGFloat(filter.pointPixelScale)
         guard let source = target.captureRect(on: bounds),
             let pixels = Geometry.pixelRect(of: source, scale: scale, imageSize: Geometry.pixelSize(of: bounds, scale: scale))
@@ -78,10 +97,9 @@ enum Capture {
         } catch {
             throw CaptureError.failed("Screen Recording is not available: \(error.localizedDescription)")
         }
-        let ours = content.applications.filter { ourPids.contains($0.processID) }
         var stills: [Still] = []
         for display in content.displays {
-            let filter = SCContentFilter(display: display, excludingApplications: ours, exceptingWindows: [])
+            let filter = filter(content, display: display)
             let bounds = CGDisplayBounds(display.displayID)
             let configuration = SCStreamConfiguration()
             let pixels = Geometry.pixelSize(of: bounds, scale: CGFloat(filter.pointPixelScale))

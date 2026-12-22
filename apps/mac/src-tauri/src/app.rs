@@ -74,11 +74,6 @@ pub struct Shared {
     pub realtime: tokio::sync::watch::Sender<Option<crate::processor::Destination>>,
 }
 
-fn realtime_target(settings: &Settings) -> Option<crate::processor::Destination> {
-    let destination = settings.destination();
-    (destination.selection.processor_id == crate::orbit::ORBIT).then_some(destination)
-}
-
 pub fn shared(app: &crate::runtime::AppHandle) -> Arc<Shared> {
     app.state::<Shared>()
 }
@@ -107,8 +102,9 @@ pub fn setup(app: &crate::runtime::AppHandle) {
     let mut settings = Settings::load(&Settings::file());
     let registry = Registry::builtin();
     settings.use_available_processor(&registry);
+    crate::orbit::vm::select_at_start(&mut settings.processor, &crate::orbit::vm::model_env());
     let outbox = Outbox::open(PendingStore::standard(), registry, &settings.destination());
-    let (realtime, target) = tokio::sync::watch::channel(realtime_target(&settings));
+    let (realtime, target) = tokio::sync::watch::channel(outbox.realtime_target(settings.destination()));
     let changed = app.clone();
     let reachable = app.clone();
     let queue = QueueMonitor::new(move || queue_changed(&changed), move || {
@@ -269,6 +265,12 @@ async fn run_scheduler(app: crate::runtime::AppHandle) {
     let state = shared(&app);
     loop {
         let destination = settings(&app).destination();
+        let target = state.outbox.realtime_target(destination.clone());
+        state.realtime.send_if_modified(|current| {
+            if *current == target { return false; }
+            *current = target;
+            true
+        });
         match state.outbox.step(&destination, outbox::now()).await {
             Ok(true) => { emit_state(&app); continue; }
             Ok(false) => {}
@@ -744,7 +746,7 @@ pub fn save_settings(app: &crate::runtime::AppHandle, new: Settings) -> Result<S
     })?;
     state.outbox.wake.notify_one();
     // Always publish: wake_remote matches the full destination, queue URL included.
-    state.realtime.send_replace(realtime_target(&merged));
+    state.realtime.send_replace(state.outbox.realtime_target(merged.destination()));
     if old.server_url != merged.server_url {
         with(app, |core| core.server.running = false);
         refresh_server_status(app, false);

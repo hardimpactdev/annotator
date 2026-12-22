@@ -677,7 +677,8 @@ async fn orbit_delivers_through_the_gateway_and_switching_to_local_keeps_accepte
         queue_url: f.dest.queue_url.clone(),
     };
     let local = Destination { selection: Selection::default(), ..f.dest.clone() };
-    let outbox = Outbox::open(f.store.clone(), Registry::builtin(), &orbit);
+    let mut outbox = Outbox::open(f.store.clone(), Registry::builtin(), &orbit);
+    outbox.model_env = f.store.root.join("absent-model.env");
     let record = |id: &str| {
         json!({"id":id,"comment":"Fix this","url":"https://app.example.test/a",
             "screenshot":"data:image/jpeg;base64,/9j/AAEC","native":{"project":"p",

@@ -1,5 +1,5 @@
-//! Optional Orbit processor. Orbit Gateway authenticates this Mac by its WireGuard identity,
-//! so no token or Keychain item exists. The destination key holds only the Gateway URL.
+//! Orbit uses WireGuard on the host and the Orbit services door in a guest.
+pub mod vm;
 use crate::processor::*;
 use base64::Engine;
 use serde_json::{json, Value};

@@ -186,7 +186,20 @@ also checks the built names, IDs, supplied `.icns` bytes and nested signatures.
 
 ## Orbit processor (optional)
 
-Local + MCP stays the default. Settings > General > Processor can switch new
+In an Orbit VM, Annotator selects Orbit on launch when
+`~/.config/orbit/model.env` contains both `ORBIT_SERVICES_URL` and
+`ORBIT_MODEL_KEY`. It reads the file again for Orbit requests. Only this file
+can name an HTTP service on a private IPv4 address. The key stays in memory.
+
+The VM sends each capture directly to Hub through the host's Orbit services.
+Hub assigns it to the active task. The outbox saves the returned owner before
+uploading a screenshot. After a permanent failure or three retries, it reports
+the screenshot missing so Hub can deliver the text. VM delivery uses no batch,
+project lookup or realtime subscription. The menu shows how many captures Hub
+accepted. Run the offline tests with
+`CARGO_TARGET_DIR=build/rust cargo test --locked --offline --manifest-path src-tauri/Cargo.toml vm_mode`.
+
+Outside a VM, Local + MCP stays the default. Settings > General > Processor can switch new
 captures to Orbit. Orbit keeps only the Gateway URL in `processor.destinationKey`
 (default `https://gateway.orbit`). Orbit Gateway knows this Mac by its WireGuard
 identity, so Annotator stores no token and sends no `Authorization` header. TLS

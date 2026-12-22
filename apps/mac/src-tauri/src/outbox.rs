@@ -2,6 +2,8 @@
 //! immutable capture files live outside the legacy retry directory, so no recovery
 //! path can mistake a remote pin for work intended for a local agent.
 use crate::annotations::{is_valid_id, without_screenshot, Item};
+use crate::orbit::vm::{Delivery, Door};
+use crate::orbit::ORBIT;
 use crate::pending::{durable_write, PendingStore};
 use crate::processor::*;
 use crate::settings::Settings;
@@ -12,6 +14,7 @@ use std::sync::Mutex;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+const VM_UPLOAD_RETRIES: u32 = 3;
 const DONE_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 pub fn now() -> i64 {
@@ -92,6 +95,8 @@ struct Batch {
     retry_at: Option<i64>,
     error: Option<String>,
     remote: Option<Status>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vm: Option<Delivery>,
     done_at: Option<i64>,
     #[serde(default)]
     releasing: bool,
@@ -119,6 +124,7 @@ impl Batch {
             retry_at: None,
             error: None,
             remote: None,
+            vm: None,
             done_at: None,
             releasing: false,
         }
@@ -136,7 +142,7 @@ impl Batch {
     }
 
     fn done(&self) -> bool {
-        self.remote.as_ref().is_some_and(|s| s.state == RemoteState::Done)
+        matches!(self.vm, Some(Delivery::Accepted)) || self.remote.as_ref().is_some_and(|s| s.state == RemoteState::Done)
     }
 
     fn schedule(&mut self, timing: &Timing) {
@@ -226,6 +232,7 @@ impl Journal {
 
 pub struct Outbox {
     pub store: PendingStore,
+    model_env: std::path::PathBuf,
     files: PendingStore,
     registry: Registry,
     journal: Mutex<Result<Journal, String>>,
@@ -253,7 +260,10 @@ impl Outbox {
             if j.batches.iter().any(|b| {
                 b.pins.is_empty()
                     || b.pins.iter().any(|p| !is_valid_id(&p.id))
-                    || (b.phase == Phase::Accepted) != b.remote.is_some()
+                    || (b.phase == Phase::Accepted) != (b.remote.is_some() || matches!(b.vm, Some(Delivery::Accepted)))
+                    || b.vm.is_some()
+                        && (b.remote.is_some() || b.releasing || b.pins.len() != 1
+                            || b.project.destination.selection.processor_id != ORBIT)
                     || b.releasing && (b.remote.is_some() || b.project.destination.local())
                     || b.phase == Phase::Retryable
                         && !matches!(b.resume, Some(Phase::Saved | Phase::Resolving | Phase::Uploading))
@@ -271,7 +281,8 @@ impl Outbox {
             }
             Ok(j)
         });
-        let outbox = Self { store, files, registry, journal: Mutex::new(journal), wake: Notify::new() };
+        let model_env = crate::orbit::vm::model_env();
+        let outbox = Self { model_env, store, files, registry, journal: Mutex::new(journal), wake: Notify::new() };
         // Pre-outbox pending files were always Local and follow the configured queue.
         let local = Destination { selection: Selection::default(), queue_url: destination.queue_url.clone() };
         for (id, body) in outbox.store.pending() {
@@ -284,6 +295,17 @@ impl Outbox {
             }
         }
         outbox
+    }
+
+    fn door(&self, destination: &Destination) -> Option<Door> {
+        if destination.selection.processor_id != ORBIT {
+            return None;
+        }
+        Door::read(&self.model_env)
+    }
+
+    pub fn realtime_target(&self, destination: Destination) -> Option<Destination> {
+        (destination.selection.processor_id == ORBIT && self.door(&destination).is_none()).then_some(destination)
     }
 
     pub fn validate(&self, selection: &Selection) -> Result<(), String> {
@@ -342,7 +364,10 @@ impl Outbox {
         if !is_valid_id(record.id()) {
             return Err("Invalid capture id.".into());
         }
-        let batch = Batch::new(destination.clone(), project, record, exclude, at);
+        let mut batch = Batch::new(destination.clone(), project, record, exclude, at);
+        if self.door(destination).is_some() {
+            batch.vm = Some(Delivery::Intake);
+        }
         self.edit(|journal| {
             if journal.batches.iter().any(|b| b.pins.iter().any(|p| p.id == record.id())) {
                 return Err("This capture was already saved.".into());
@@ -402,7 +427,7 @@ impl Outbox {
             b.phase == Phase::Retryable
                 && b.retry_at.is_some()
                 && (b.releasing && self.registry.contains(&b.project.destination.selection.processor_id)
-                    || destination.local() && b.project.destination == *destination)
+                    || (destination.local() || b.vm.is_some()) && b.project.destination == *destination)
         };
         if self.journal.lock().unwrap().as_ref().is_ok_and(|j| j.batches.iter().any(retry)) {
             self.edit(|j| {
@@ -475,6 +500,7 @@ impl Outbox {
                     b.error = None;
                 } else if disabled.as_ref() == Some(&b.project.destination.selection)
                     && b.remote.is_none()
+                    && b.vm.is_none()
                     && !b.releasing
                     && matches!(b.phase, Phase::Saved | Phase::Resolving | Phase::HeldBatching | Phase::Retryable)
                 {
@@ -491,6 +517,7 @@ impl Outbox {
 
     /// Bridge projection. The queue retains sole ownership of the local status.
     pub fn view(&self, destination: &Destination) -> Value {
+        let vm = self.door(destination).is_some();
         let guard = self.journal.lock().unwrap();
         let journal = match guard.as_ref() {
             Ok(j) => j,
@@ -507,6 +534,7 @@ impl Outbox {
         let mut pending = 0;
         let mut error = None;
         let mut attention = None;
+        let mut accepted = 0;
         for batch in &journal.batches {
             if batch.releasing && !self.registry.contains(&batch.project.destination.selection.processor_id) {
                 continue;
@@ -523,6 +551,28 @@ impl Outbox {
                 continue;
             }
             if batch.project.destination != *destination {
+                continue;
+            }
+            if batch.vm.is_some() {
+                let phase = match batch.phase {
+                    Phase::Accepted => {
+                        accepted += 1;
+                        "accepted"
+                    }
+                    Phase::NeedsAttention => {
+                        attention = batch.error.clone();
+                        "failed"
+                    }
+                    _ => {
+                        pending += 1;
+                        error = batch.error.clone();
+                        "sending"
+                    }
+                };
+                let pin = &batch.pins[0];
+                pins.insert(&pin.id, json!({
+                    "phase":phase, "excludeScreenshot":pin.exclude_screenshot, "projectId":batch.project.id
+                }));
                 continue;
             }
             let policy = journal.policy(&batch.project);
@@ -558,7 +608,7 @@ impl Outbox {
         }
         let visible: Vec<_> =
             projects.into_values().filter(|row| row["pending"] != 0 || row["paused"] == true).collect();
-        json!({"external":!destination.local(),"projects":visible,"pins":pins,"pending":pending,
+        json!({"vmMode":vm,"vmAccepted":accepted,"external":!destination.local(),"projects":visible,"pins":pins,"pending":pending,
             "destination":destination,"policies":policies,"defaults":Timing::default(),
             "failed":self.store.failed_count(),"lastError":error,"error":attention})
     }
@@ -566,6 +616,7 @@ impl Outbox {
     /// The scheduler is the only caller. Freeze under the journal lock before
     /// reading payloads or awaiting any I/O. A concurrent capture gets a new id.
     fn next(&self, destination: &Destination, at: i64) -> Result<Option<Batch>, String> {
+        let guest = self.door(destination).is_some();
         let guard = self.journal.lock().unwrap();
         let j = guard.as_ref().map_err(Clone::clone)?;
         let Some(batch) = j
@@ -581,6 +632,14 @@ impl Outbox {
                 }
                 if b.project.destination != *destination {
                     return false;
+                }
+                if b.vm.is_some() {
+                    // A missing model.env must not use up screenshot attempts or change routes.
+                    return guest && !matches!(b.phase, Phase::Accepted | Phase::NeedsAttention);
+                }
+                if guest {
+                    // Leave host receipts and already formed batches alone in a guest.
+                    return matches!(b.resume.unwrap_or(b.phase), Phase::Saved | Phase::Resolving);
                 }
                 if b.phase == Phase::Accepted {
                     return b.retry_at.is_some();
@@ -605,6 +664,9 @@ impl Outbox {
         };
         let mut job = batch.clone();
         drop(guard);
+        if guest && job.vm.is_none() && !job.releasing {
+            job.vm = Some(Delivery::Intake);
+        }
         if !job.releasing && job.phase == Phase::HeldBatching {
             let frozen = self.edit(|j| {
                 if j.policy(&job.project).paused {
@@ -658,6 +720,26 @@ impl Outbox {
             }
             Local::unreserve(dest, &first.id).await?;
             return Ok(Progress::Released);
+        }
+        if let Some(delivery) = &batch.vm {
+            let door = self.door(dest)
+                .ok_or_else(|| Failure::Retry("Waiting for Orbit services configuration.".into(), None))?;
+            let next = match delivery {
+                Delivery::Intake => {
+                    let expected = first.has_screenshot && !first.exclude_screenshot;
+                    door.intake(&self.capture(first, false)?, expected).await?
+                }
+                Delivery::Upload(owner) => {
+                    door.upload(owner, &self.capture(first, true)?).await?;
+                    Delivery::Accepted
+                }
+                Delivery::Missing(owner) => {
+                    door.missing(owner).await?;
+                    Delivery::Accepted
+                }
+                Delivery::Accepted => unreachable!("accepted VM captures are never polled"),
+            };
+            return Ok(Progress::Vm(next));
         }
         let processor = self.registry.get(&dest.selection).map_err(Failure::Permanent)?;
         if batch.phase != Phase::Saved || dest.local() {
@@ -714,7 +796,7 @@ impl Outbox {
         let started = std::time::Instant::now();
         let result = match tokio::time::timeout(std::time::Duration::from_secs(60), self.perform(&job)).await {
             Ok(result) => result,
-            Err(_) if !job.releasing && job.phase == Phase::Uploading => {
+            Err(_) if job.vm.is_none() && !job.releasing && job.phase == Phase::Uploading => {
                 Err(Failure::Unconfirmed("The processor did not confirm delivery.".into()))
             }
             Err(_) => Err(Failure::Retry("The processor timed out.".into(), None)),
@@ -723,11 +805,20 @@ impl Outbox {
         let remove = self.edit(|j| {
             let index = j.batches.iter().position(|b| b.id == job.id).ok_or("Missing batch.")?;
             let b = &mut j.batches[index];
+            b.vm = job.vm.clone();
             b.phase = job.phase;
             b.resume = None;
             b.retry_at = None;
             b.error = None;
             if let Err(failure) = result {
+                if let Some(Delivery::Upload(owner)) = &job.vm {
+                    // Commit the fallback before PATCH so a restart never replays the PUT.
+                    if !matches!(failure, Failure::Retry(..)) || job.attempts >= VM_UPLOAD_RETRIES {
+                        b.vm = Some(Delivery::Missing(owner.clone()));
+                        b.attempts = 0;
+                        return Ok(false);
+                    }
+                }
                 if job.project.destination.local() && matches!(failure, Failure::Permanent(_)) {
                     let id = &job.pins[0].id;
                     let file = self.store.failed_directory().join(format!("{id}.json"));
@@ -747,6 +838,15 @@ impl Outbox {
             }
             b.attempts = 0;
             match result.unwrap() {
+                Progress::Vm(delivery) => {
+                    b.vm = Some(delivery);
+                    if matches!(b.vm, Some(Delivery::Accepted)) {
+                        b.phase = Phase::Accepted;
+                        b.done_at = Some(completed);
+                        return Ok(true);
+                    }
+                    b.phase = Phase::Uploading;
+                }
                 Progress::Released => {
                     // Commit one unreserve at a time. A retry never replays a
                     // different pin or returns a released batch to dispatch.
@@ -807,7 +907,9 @@ impl Outbox {
         let files = root.join("outbox");
         std::fs::create_dir_all(&files).unwrap();
         std::fs::write(files.join("journal.json"), serde_json::to_vec(&journal).unwrap()).unwrap();
-        Self::open(PendingStore { root }, Registry::builtin(), destination)
+        let mut outbox = Self::open(PendingStore { root: root.clone() }, Registry::builtin(), destination);
+        outbox.model_env = root.join("absent-model.env");
+        outbox
     }
 
     /// The retry time of the batch for `task`.
@@ -821,6 +923,7 @@ impl Outbox {
 }
 
 enum Progress {
+    Vm(Delivery),
     Local,
     Released,
     Reserved,
@@ -831,3 +934,6 @@ enum Progress {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod vm_tests;

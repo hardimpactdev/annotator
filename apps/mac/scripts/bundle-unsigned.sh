@@ -29,6 +29,7 @@
 # `/usr/bin/ditto -c -k --keepParent --norsrc --noextattr --noacl` plus a `<zip>.sha256` sidecar.
 set -euo pipefail
 
+CALLER_PWD="$PWD"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MAC_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$MAC_DIR"
@@ -129,11 +130,17 @@ RELEASE_BUILD="${RELEASE_BUILD:-${RELEASE_VERSION%%[-+]*}}"
     || die "--build '$RELEASE_BUILD' must be one to three dot-separated integers"
 
 if [[ -n "$OUT_DIR" ]]; then
+    if [[ "$OUT_DIR" != /* ]]; then
+        OUT_DIR="$CALLER_PWD/$OUT_DIR"
+    fi
     OUT_DIR="${OUT_DIR%/}"
     [[ -n "$OUT_DIR" ]] || die "--out cannot be '/'"
     [[ ! -f "$OUT_DIR" && ! -L "$OUT_DIR" ]] || die "--out '$OUT_DIR' must be a directory path"
 fi
 if [[ -n "$ZIP_OUT" ]]; then
+    if [[ "$ZIP_OUT" != /* ]]; then
+        ZIP_OUT="$CALLER_PWD/$ZIP_OUT"
+    fi
     [[ "$ZIP_OUT" == *.zip ]] || die "--zip '$ZIP_OUT' must end with .zip"
     [[ ! -d "$ZIP_OUT" && ! -L "$ZIP_OUT" ]] || die "--zip '$ZIP_OUT' must be a regular file path"
 fi

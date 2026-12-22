@@ -3,11 +3,11 @@
 # --debug: a local ad-hoc bundle for testing; never installs it.
 # --unsigned-release: secretless unsigned release bundle (delegates to bundle-unsigned.sh).
 set -euo pipefail
-cd "$(dirname "$0")/.."
 if [[ ${1:-} == --unsigned-release ]]; then
   shift
-  exec bash scripts/bundle-unsigned.sh "$@"
+  exec bash "$(dirname "$0")/bundle-unsigned.sh" "$@"
 fi
+cd "$(dirname "$0")/.."
 source scripts/vm-build-cleanup.sh
 trap 'vm_build_cleanup "$?" "$PWD/build/swift-app" "$PWD/build/rust" "$PWD/build/swift-native"' EXIT
 configuration=release

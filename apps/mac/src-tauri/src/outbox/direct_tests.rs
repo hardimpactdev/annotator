@@ -85,6 +85,12 @@ impl Mac {
         self.outbox.save(&self.dest, "app", record, exclude, 0).unwrap();
     }
 
+    fn pause(&self, project: &str, paused: bool) {
+        self.outbox
+            .control(self.dest.clone(), project.into(), Control::Pause { paused })
+            .unwrap();
+    }
+
     fn restart(&mut self) {
         self.outbox = Outbox::open(self.outbox.store.clone(), Registry::builtin(), &self.dest);
     }
@@ -159,6 +165,78 @@ async fn direct_delivery_thread_owned_sends_notify_owner_and_no_batch() {
     mac.drain(1_000_000).await;
     mac.sent();
     assert_eq!(mac.hub.paths(), [INTAKE, UPLOAD]);
+}
+
+#[tokio::test]
+async fn direct_delivery_paused_project_waits_for_resume() {
+    let mut mac = Mac::new(vec![created(), Reply::new(204, "")]);
+    mac.pause("app", true);
+    mac.save(&record("owned", true), false);
+    mac.drain(0).await;
+    assert_eq!(mac.queue.paths(), ["/queue", "/queue/reserve"]);
+    assert!(mac.hub.paths().is_empty());
+    mac.restart();
+    check_paused_delivery(mac, "app").await;
+}
+
+#[tokio::test]
+async fn direct_delivery_paused_upload_resumes_without_repeating_intake() {
+    let mut mac = Mac::new(vec![created(), Reply::new(204, "")]);
+    mac.save(&record("owned", true), false);
+    for _ in 0..2 {
+        assert!(mac.outbox.step(&mac.dest, 0).await.unwrap());
+    }
+    assert_eq!(mac.hub.paths(), [INTAKE]);
+    mac.pause("app", true);
+    mac.restart();
+    mac.drain(1_000_000).await;
+    assert_eq!(mac.hub.paths(), [INTAKE]);
+    assert_eq!(mac.view()["pins"]["owned"]["phase"], "paused");
+    mac.pause("app", false);
+    mac.drain(1_000_001).await;
+    assert_eq!(mac.hub.paths(), [INTAKE, UPLOAD]);
+    mac.sent();
+}
+
+#[tokio::test]
+async fn direct_delivery_paused_held_upgrade_waits_for_resume() {
+    let mut mac = Mac::new(vec![created(), Reply::new(204, "")]);
+    let capture = record("owned", true);
+    let mut held = Batch::new(mac.dest.clone(), "7", &capture, false, 0);
+    held.phase = Phase::HeldBatching;
+    held.schedule(&Timing::default());
+    let policy = Policy {
+        project: held.project.clone(),
+        paused: true,
+        timing: Timing::default(),
+    };
+    let old = json!({"batches":[held], "policies":[policy], "last_external":mac.dest.selection});
+    mac.outbox
+        .files
+        .save("owned", &serde_json::to_vec(&capture).unwrap())
+        .unwrap();
+    std::fs::write(mac.outbox.files.root.join("journal.json"), old.to_string()).unwrap();
+    mac.restart();
+    check_paused_delivery(mac, "7").await;
+}
+
+async fn check_paused_delivery(mac: Mac, project: &str) {
+    mac.drain(1_000_000).await;
+    assert!(mac.hub.paths().is_empty());
+    let view = mac.view();
+    assert_eq!(view["pending"], 1);
+    assert_eq!(view["pins"]["owned"]["phase"], "paused");
+    // The resolved project may only be reachable through the library's Resume button.
+    let row = &view["projects"][0];
+    assert_eq!(row["projectId"], project);
+    assert_eq!(row["paused"], true);
+    assert_eq!(row["pending"], 1);
+    assert_eq!(row["ready"], 0);
+    mac.pause(row["projectId"].as_str().unwrap(), false);
+    mac.drain(1_000_001).await;
+    assert_eq!(mac.hub.paths(), [INTAKE, UPLOAD]);
+    assert_eq!(mac.body(0)["notify_owner"], true);
+    mac.sent();
 }
 
 #[tokio::test]
@@ -400,6 +478,7 @@ async fn direct_delivery_vm_mode_unchanged() {
 #[tokio::test]
 async fn direct_delivery_vm_adopts_before_first_send() {
     let mac = guest_fixture();
+    mac.pause("app", true);
     mac.save(&record("owned", true), false);
     mac.enable_vm();
     check_guest_delivery(mac).await;

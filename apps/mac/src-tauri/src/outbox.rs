@@ -672,7 +672,12 @@ impl Outbox {
             if !batch.matches_destination(destination, vm) {
                 continue;
             }
-            if batch.direct().is_some() {
+            // A migrated pin may have only a Hub project ID. Keep its Resume control in the library.
+            let paused_thread = !vm
+                && batch.thread.is_some()
+                && !matches!(batch.phase, Phase::Accepted | Phase::NeedsAttention)
+                && journal.policy(&batch.project).paused;
+            if batch.direct().is_some() && !paused_thread {
                 let phase = match batch.phase {
                     Phase::Accepted => {
                         if batch.thread.is_some() {
@@ -707,6 +712,14 @@ impl Outbox {
             });
             if batch.phase != Phase::Accepted {
                 row["pending"] = json!(row["pending"].as_u64().unwrap() + batch.pins.len() as u64);
+            }
+            if paused_thread {
+                pending += 1;
+                let pin = &batch.pins[0];
+                pins.insert(&pin.id, json!({
+                    "phase":"paused", "excludeScreenshot":pin.exclude_screenshot, "projectId":batch.project.id
+                }));
+                continue;
             }
             match batch.phase {
                 Phase::HeldBatching => {
@@ -755,7 +768,7 @@ impl Outbox {
                 if !b.matches_destination(destination, guest) {
                     return false;
                 }
-                if b.direct().is_some() {
+                if b.vm.is_some() {
                     return !matches!(b.phase, Phase::Accepted | Phase::NeedsAttention);
                 }
                 if guest {
@@ -763,12 +776,12 @@ impl Outbox {
                     return b.can_enter_vm();
                 }
                 if b.phase == Phase::Accepted {
-                    return b.retry_at.is_some();
+                    return b.remote.is_some() && b.retry_at.is_some();
                 }
                 if b.phase == Phase::NeedsAttention {
                     return false;
                 }
-                // Paused pins still belong in the reserved local queue.
+                // Reserve locally even while paused. Both host delivery paths wait after that.
                 if b.phase != Phase::Saved && b.resume != Some(Phase::Saved) && j.policy(&b.project).paused {
                     return false;
                 }
@@ -788,34 +801,26 @@ impl Outbox {
         // Commit the route before intake. A crash or lost reply must never switch owners on retry.
         let adopt = guest && job.vm.is_none();
         let host_intake = job.thread.is_some() && job.phase == Phase::Resolving;
-        if !job.releasing && (adopt || host_intake) {
-            job = self.edit(|j| {
+        if !job.releasing && (adopt || host_intake || job.phase == Phase::HeldBatching) {
+            let selected = self.edit(|j| {
+                // Recheck the host's pause and deadline after reacquiring the journal lock.
+                if !adopt && j.policy(&job.project).paused {
+                    return Ok(None);
+                }
                 let b = j.batches.iter_mut().find(|b| b.id == job.id).ok_or("Missing batch.")?;
                 if adopt {
                     b.thread = None;
                     b.vm = Some(Delivery::Intake);
                 } else {
+                    if b.deadline.is_some_and(|time| time > at) {
+                        return Ok(None);
+                    }
                     b.freeze();
                 }
-                Ok(b.clone())
+                Ok(Some(b.clone()))
             })?;
-        }
-        if !job.releasing && job.phase == Phase::HeldBatching {
-            let frozen = self.edit(|j| {
-                if j.policy(&job.project).paused {
-                    return Ok(false);
-                }
-                let b = j.batches.iter_mut().find(|b| b.id == job.id).ok_or("Missing batch.")?;
-                if b.deadline.is_some_and(|time| time > at) {
-                    return Ok(false);
-                }
-                b.freeze();
-                job = b.clone();
-                Ok(true)
-            })?;
-            if !frozen {
-                return Ok(None);
-            }
+            let Some(selected) = selected else { return Ok(None) };
+            job = selected;
         }
         if job.phase == Phase::Retryable {
             job.phase = job.resume.take().ok_or("Missing retry phase.")?;

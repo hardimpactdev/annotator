@@ -195,6 +195,10 @@ resolution and batching. Like VM delivery, it declares a screenshot as
 “Sent to thread” once Hub accepts the text and any screenshot is stored or
 reported missing.
 
+Pause delivery keeps new captures in the local queue and stops both thread
+delivery and project batches on the Mac. Use Resume in the library to continue,
+including for captures held before the update. VM delivery ignores host pauses.
+
 Other captures use `POST /api/v1/annotations/resolve-target` without a screenshot.
 Page lookups carry only `https://<host>`. Annotator groups them by project and
 sends the text to `POST /api/v1/tasks/annotator-batches`. Batches already uploading

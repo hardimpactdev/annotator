@@ -4,8 +4,8 @@ The Mac UI is SwiftUI on the shared DesignKit. See [AGENTS.md](AGENTS.md) for
 surface decisions, build requirements and verification limits.
 
 ```sh
-# Clone the private shared kit beside this repository, if missing.
-git clone https://github.com/nckrtl/design-kit ~/apps/design-kit
+# Clone the public shared kit beside this repository, if missing.
+git clone https://github.com/hardimpactdev/design-kit ~/apps/design-kit
 bun install --frozen-lockfile
 scripts/build-app.sh --debug
 open build/debug/Annotator.app

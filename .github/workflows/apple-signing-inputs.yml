@@ -108,7 +108,7 @@ jobs:
           apps/mac/scripts/bundle-unsigned.sh \
             --version "$VERSION" \
             --commit "$GITHUB_SHA" \
-            --zip "apps/mac/dist/unsigned/$zip_name"
+            --zip "$GITHUB_WORKSPACE/apps/mac/dist/unsigned/$zip_name"
           actual="$(find apps/mac/dist/unsigned -mindepth 1 -maxdepth 1 -type f -exec basename {} \; | LC_ALL=C sort)"
           want="$(printf '%s\n%s.sha256\n' "$zip_name" "$zip_name" | LC_ALL=C sort)"
           [ "$actual" = "$want" ] || { echo "::error::unexpected staged Annotator files: $actual"; exit 1; }

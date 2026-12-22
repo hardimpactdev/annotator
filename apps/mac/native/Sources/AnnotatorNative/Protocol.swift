@@ -62,9 +62,6 @@ final class Helper {
 
     init() {
         overlay.onSelect = { [weak self] target in self?.select(target) }
-        overlay.onClickWhileFrozen = { point in
-            emit(["type": "clickWhileFrozen", "x": point.x, "y": point.y])
-        }
         overlay.onEscape = { [weak self] in self?.overlay.hide(reason: "escape"); emit(["type": "escape"]) }
     }
 
@@ -86,24 +83,19 @@ final class Helper {
             emit(Permissions.event)
         case "annotate":
             guard let on = command["on"] as? Bool else { return emitError("annotate needs a boolean \"on\".") }
-            on ? overlay.show() : overlay.release(keepBackdrop: command["backdrop"] as? Bool ?? false)
+            on ? overlay.show() : overlay.hide()
         case "resume":
             guard overlay.isVisible else { return }
             overlay.resume()
-        case "selectAt":
-            guard let x = (command["x"] as? NSNumber)?.doubleValue, let y = (command["y"] as? NSNumber)?.doubleValue
-            else { return emitError("selectAt needs numbers \"x\" and \"y\".") }
-            guard overlay.isVisible else { return }
-            overlay.select(at: CGPoint(x: x, y: y))
         case let action:
             emitError("Unknown action: \(action ?? "none")")
         }
     }
 
-    /// The overlay froze on `target`. Capture before Annotator shows the panel,
+    /// The user selected `target`. Capture before Annotator shows the panel,
     /// so the image shows what the user clicked; then send the record.
     private func select(_ target: Target) {
-        let generation = overlay.generation
+        let generation = overlay.selection.generation
         let stills = overlay.stills
         Task {
             var capture: Capture.Result?
@@ -114,7 +106,7 @@ final class Helper {
             } catch {
                 captureError = "\(error)"
             }
-            guard generation == overlay.generation else { return }
+            guard generation == overlay.selection.generation else { return }
             let annotation = Annotation(
                 comment: "", target: target, screenSize: capture?.screenSize ?? .zero,
                 screenshot: capture?.dataURL, project: nil)

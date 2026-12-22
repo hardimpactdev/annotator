@@ -5,7 +5,7 @@ settings, queue and integrations. The capture helper owns Accessibility,
 ScreenCaptureKit and the desktop overlay. No Mac webviews remain.
 
 - `app/Sources/AnnotatorApp`: SwiftUI/AppKit views on DesignKit.
-- `app/Sources/AnnotatorCore`: UI-free JSON pipe client and dictation lifecycle.
+- `app/Sources/AnnotatorCore`: UI-free JSON pipe client and dictation display state.
 - `src-tauri`: historical directory name; now a plain Rust executable.
 - `native`: the existing capture helper and its UI-free record target.
 
@@ -17,8 +17,8 @@ Replies: `{"id":"uuid","result":...}` or `{"id":"uuid","error":"message"}`.
 Events: `{"event":"state","payload":...}`. Events and replies can interleave;
 request IDs match replies. Commands and camelCase argument names remain stable.
 Malformed arguments and unknown commands return errors. Host requests time out
-after 135 seconds by default. Dictation wraps these requests in independent
-5-second deadlines (18 seconds for stop) and cancels abandoned continuations. EOF stops the core
+after 135 seconds by default. Edits and microphone actions are ordered notifications
+without request IDs. Rust sets the HTTP deadlines for Operator. EOF stops the core
 and the capture helper. Logs go to stderr and the existing log file, never stdout.
 
 UI events, in addition to the state and comment events below:
@@ -54,9 +54,8 @@ Commands:
 | `permissions` | | answer `permissions` |
 | `requestScreenCapture` | | `CGRequestScreenCaptureAccess()`, then answer `permissions` |
 | `requestAccessibility` | | `AXIsProcessTrustedWithOptions(prompt: true)`, then answer `permissions` |
-| `annotate` | `on: bool`, `backdrop: bool` | map the focused window and open menus, freeze all screens, then show the overlay; or hide it; `backdrop` keeps a frozen screen behind the comment |
-| `resume` | | the comment panel closed: unfreeze the overlay and hover again |
-| `selectAt` | `x, y` (global top-left points) | select at this point as if clicked (moving the comment) |
+| `annotate` | `on: bool` | map the focused window and menus, freeze the screens and show the overlay, or hide it |
+| `resume` | | the comment closed and the overlay can become key again |
 
 Events:
 
@@ -64,9 +63,7 @@ Events:
 | --- | --- | --- |
 | `online` | | ready |
 | `permissions` | `accessibility, screenRecording: bool` | |
-| `selected` | see below | the user clicked an element, a window or dragged a region; the capture is done, cut from the frozen screen when there is one; the overlay is gone or a passive backdrop |
-| `clickWhileFrozen` | `x, y` | a click on the overlay while frozen (comment panel open) |
-| `overlay-timeout` | | the helper released its overlay after 15 s without input |
+| `selected` | see below | a click or region capture finished and selection remains active |
 | `escape` | | Esc while the overlay has focus (backup for the Carbon Esc hotkey) |
 | `log` | `message` | |
 | `error` | `message` | |
@@ -81,8 +78,7 @@ Events:
 - `captureError`: string or null. On a capture error `record.screenshot` is null.
 
 The helper skips its own windows and Annotator's (`getppid()`) in hit tests and in captures.
-Esc while hovering is a Carbon hotkey in Rust (as in `AppController.registerEscape`), released
-while the comment panel is open.
+The host keeps the global Escape shortcut registered until selection ends.
 
 ## 2. Rust core
 
@@ -102,9 +98,8 @@ Persisted state:
 - `state`: the whole `AppState` (below), after every change. Windows also call `get_state` once.
 - `queue`: the full `QueueItem[]` list from the server (detail windows read their item from it).
 - `comment-opened`: `CommentTarget` (to the `comment` window), when the panel opens.
-- `comment-finish`: (to `comment`) a click elsewhere: finish dictation, then call
-  `comment_finish_done { submit: bool, text }`.
-- `comment-cancel`: stop dictation when annotate mode ends.
+- `dictation` carries the draft ID, attempt, phase, transcript, error and submission state.
+- `background-notice` displays an earlier comment's error without taking focus.
 
 ```ts
 type Tone = "ok" | "warning" | "error";
@@ -126,8 +121,8 @@ type AppState = {
   pending: { count: number; lastError?: string }; failedCount: number;
   projects: { id: string; name: string; root: string }[]; projectsError?: string;
 };
-type CommentTarget = { label: string; mode: "element" | "window" | "region"; captureError?: string;
-  dictation: null | { url: string; app: string; autoStart: boolean } };
+type CommentTarget = { id: string; label: string; mode: "element" | "window" | "region"; captureError?: string;
+  dictation: null | { autoStart: boolean } };
 ```
 
 ### Commands
@@ -138,11 +133,10 @@ Menu: `get_state`, `toggle_annotating`, `server_control {action: "start"|"stop"|
 `retry_now`, `show_failed`, `copy_prompt {scope: "inbox"|"all"|projectId}`,
 `hide_menu`, `quit_app`.
 
-Comment: `submit_comment {text}` (closes the panel at once, posts in the background),
-`cancel_comment`, `comment_finish_done {submit, text}`, `operator {action: "status"|"start"|"stop"|"cancel"}`
-(proxies the live `src-tauri/src/operator.rs`; returns its JSON or an error string).
-`release_overlay` preserves the draft and ends selection. `stop_annotating` also
-closes the comment.
+The editor sends `update_comment` and `submit_comment` with `id`, `text`,
+`excludeScreenshot` and `includedAttempt` (the last transcript already in the text).
+`start_dictation` and `stop_dictation` carry the ID and attempt. `cancel_comment`
+and `stop_annotating` exit selection. The `operator` command only reads status.
 
 Settings: `get_settings`, `save_settings {settings}` (re-registers the hotkey, restarts the queue
 when the URL changed), `hotkey_recording {recording: bool}` (unregister the toggle hotkey while the
@@ -159,14 +153,11 @@ Folder selection uses the host’s `NSOpenPanel`. See AGENTS.md for window decis
 ### Flows (port from `AppController.swift`)
 - Toggle (hotkey, menu): without both permissions open onboarding; else `annotate on`,
   register Esc; menu bar icon shows annotating.
-- `selected` → release the overlay with `backdrop`, remember the record, keep Escape
-  registered, open the activating comment panel next to `frame`. Submit, Escape and a
-  click on the backdrop remove it.
-- Submit → fill comment and project, save to the retry store, POST, hide the panel,
-  unregister Escape. Start a new selection with the hotkey or menu.
-- Escape → close the panel immediately, cancel dictation, end selection.
-- The old `resume`/`selectAt`/`clickWhileFrozen` protocol remains for compatibility;
-  normal comments no longer use it or keep a full-screen click target.
+- On `selected`, open the new comment above the overlay. Finish the previous
+  draft in the background and save it if it has text.
+- On submit, finish the active recording, save to the outbox and hide the panel.
+  Send `resume` and keep Escape registered. Leave the editor open on failure.
+- Escape, Close and the toggle discard the active draft and end selection.
 - Queue: SSE + polling (`QueueMonitor.swift`); retry pending when reachable.
 - Menu bar: `pencil.tip.crop.circle`, with its filled variant during selection,
   and the open count. Identity and signing remain unchanged.
@@ -180,12 +171,10 @@ Projects and the menu provide server controls, retries, failed files and agent
 prompts. Annotator starts no agent sessions: users paste a copied prompt into any agent. The editor preserves project order because routing uses the
 first match. Saved locations stay the same. Dictation setting keys migrate as described in AGENTS.md.
 
-The comment owns one `Dictation` session. Start/stop/cancel stay serialized in
-Rust; Swift also waits for an old cancellation before starting a new recording.
-A session generation rejects late responses. Submit waits for start, then stop,
-then a changed and settled text field. A missing paste or silence keeps the
-comment open with an editable field and no blocking overlay. Operator cancellation closes it. Return submits, Shift-Return inserts
-a line, and marked text keeps input-method composition. Escape cancels.
+Rust serializes starts and cancellations. Transcript requests run independently.
+Swift checks the draft ID and attempt before merging a transcript into the latest
+text. Return submits, Shift-Return inserts a line and marked text keeps input-method
+composition.
 
 `ANNOTATOR_UI_DEMO=1` works only in debug builds. It uses made-up data and starts
 no core, helper, server or dictation session. Snapshot mode captures the actual

@@ -41,3 +41,19 @@ import Foundation
 }
 
 }
+
+@Test func continuousSelectionSurvivesIdleAfterSelectionAndResume() async throws {
+    var selection = ContinuousSelection()
+    selection.begin()
+    let first = selection.pick()
+    selection.selected()
+    try await Task.sleep(for: .seconds(16))
+    #expect(selection.active && selection.commenting)
+    #expect(selection.pick() != first)
+    selection.resume()
+    try await Task.sleep(for: .seconds(16))
+    #expect(selection.active && !selection.commenting)
+    let pending = selection.pick()
+    selection.exit()
+    #expect(!selection.active && selection.generation != pending)
+}

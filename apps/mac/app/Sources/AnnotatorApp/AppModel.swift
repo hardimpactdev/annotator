@@ -22,8 +22,8 @@ import AnnotatorCore
     var error: String? {
         didSet { if error != nil { showWindow?(); window?.makeKeyAndOrderFront(nil); NSApp.activate() } }
     }
-    var comment = ""
-    var excludeScreenshot = false
+    var comment = "" { didSet { syncDraft() } }
+    var excludeScreenshot = false { didSet { syncDraft() } }
     var externalProcessor: Bool { state["delivery"]["external"].bool }
     var batches: [JSON] {
         guard externalProcessor, page != "done" else { return [] }
@@ -65,14 +65,6 @@ import AnnotatorCore
     var filtered: [JSON] { AnnotationCollection.items(items, page: page, projects: projects, search: search) }
     func start() {
         panels = Panels(model: self); hotkeys = Hotkeys(model: self)
-        voice.call = { [weak self] action in guard let self else { throw CancellationError() }; return try await self.call("operator", ["action": .string(action)]) }
-        voice.text = { [weak self] in self?.comment ?? "" }
-        voice.focus = { [weak self] in
-            guard let panels = self?.panels else { throw CancellationError() }
-            try await panels.prepareDictation()
-        }
-        voice.releaseOverlay = { [weak self] _ in self?.releaseOverlay() }
-        voice.reportError = { [weak self] in self?.commentError = $0 }
         if demo { Demo.populate(self); return }
         bridge.onEvent = { [weak self] event, value in self?.event(event, value) }
         do {
@@ -144,15 +136,27 @@ import AnnotatorCore
         case "onboarding": panels?.permissions()
         case "alert": error = value["title"].string + ": " + value["message"].string
         case "bridge-error":
-            voice.cancel(); panels?.hideComment(); hotkeys?.unregister(2); bridge.stop()
+            clearComment(); hotkeys?.unregister(2); bridge.stop()
             DictationLog.write("overlay-release core-stopped")
             error = value.string
         case "hide-menu": panels?.menu?.orderOut(nil)
-        case "comment-opened": excludeScreenshot = false; voice.cancel(); target = value; hideLibraryForAnnotation(); comment = ""; commentError = value["captureError"] == .null ? nil : value["captureError"].string
+        case "comment-opened":
+            voice = Dictation()
+            excludeScreenshot = false
+            comment = ""
+            commentBusy = false
+            target = value
+            voice = Dictation(id: value["id"].string)
+            commentError = value["captureError"] == .null ? nil : value["captureError"].string
+            hideLibraryForAnnotation()
+        case "dictation":
+            var text = comment
+            guard voice.receive(value, text: &text) else { return }
+            commentBusy = value["submitting"].bool
+            if text != comment { comment = text }
+        case "background-notice": panels?.notice(value.string)
         case "show-comment": panels?.showComment(value)
-        case "hide-comment": panels?.hideComment()
-        case "comment-cancel": cancelDictation(); panels?.hideComment()
-        case "comment-finish": Task { await submit(moving: true) }
+        case "hide-comment": clearComment()
         case "register-hotkey": hotkeys?.register(value)
         case "unregister-hotkey": hotkeys?.unregister(value.int)
         case "quit": NSApp.terminate(nil)
@@ -163,25 +167,55 @@ import AnnotatorCore
         default: break
         }
     }
-    func cancelDictation() { voice.cancel() }
-    func releaseOverlay() { act("release_overlay") }
-    func cancelComment() {
-        cancelDictation(); panels?.hideComment(); hotkeys?.unregister(2); commentBusy = false
-        act("stop_annotating")
+    private var draft: [String: JSON] {
+        ["id": .string(voice.id), "text": .string(comment), "excludeScreenshot": .bool(excludeScreenshot),
+         "includedAttempt": .number(Double(voice.includedAttempt))]
     }
-    func startDictation() { voice.start() }
-    func finishDictation() async throws { try await voice.finish() }
-    func submit(moving: Bool = false) async {
-        guard !commentBusy else { return }; commentBusy = true; defer { commentBusy = false }
-        do {
-            try await finishDictation()
-            if moving { _ = try await call("comment_finish_done", ["submit": .bool(!comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty), "text": .string(comment), "excludeScreenshot": .bool(excludeScreenshot), "keep": .bool(false)]) }
-            else { _ = try await call("submit_comment", ["text": .string(comment), "excludeScreenshot": .bool(excludeScreenshot)]) }
-        } catch is CancellationError {
-            releaseOverlay(); return
-        } catch {
-            commentError = error.localizedDescription
-            if moving { act("comment_finish_done", ["submit": .bool(false), "text": .string(comment), "keep": .bool(true)]) }
+
+    private func syncDraft() {
+        guard !voice.id.isEmpty, !demo else { return }
+        do { try bridge.notify("update_comment", .object(draft)) }
+        catch { commentError = error.localizedDescription }
+    }
+
+    private func clearComment() {
+        voice = Dictation()
+        panels?.hideComment()
+        commentBusy = false
+        commentError = nil
+        comment = ""
+        excludeScreenshot = false
+        target = .null
+    }
+
+    func cancelComment() {
+        clearComment()
+        act("cancel_comment")
+    }
+
+    func startDictation() { sendVoiceCommand("start_dictation") }
+    func finishDictation() { sendVoiceCommand("stop_dictation") }
+
+    private func sendVoiceCommand(_ command: String) {
+        guard !voice.id.isEmpty, !demo else { return }
+        let args: JSON = .object(["id": .string(voice.id), "attempt": .number(Double(voice.attempt))])
+        do { try bridge.notify(command, args) }
+        catch { commentError = error.localizedDescription }
+    }
+
+    /// Capture the draft identity before yielding to the next selection.
+    @discardableResult func submit() -> Task<Void, Never>? {
+        guard !commentBusy else { return nil }
+        commentBusy = true
+        let id = voice.id
+        return Task {
+            guard id == voice.id else { return }
+            do { _ = try await call("submit_comment", draft) }
+            catch {
+                guard id == voice.id else { return }
+                commentBusy = false
+                commentError = error.localizedDescription
+            }
         }
     }
 }

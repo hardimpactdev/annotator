@@ -5,7 +5,8 @@ use crate::annotations::{without_screenshot, AnnotationClient, Item};
 use crate::geometry::Rect;
 use crate::hotkey::{self, Slot};
 use crate::local_server::{self, LocalServer};
-use crate::operator::OperatorQueue;
+pub mod dictation;
+use dictation::{Comment, Drafts, selected};
 use crate::pending::PendingStore;
 use crate::outbox::{self, Outbox};
 use crate::processor::Registry;
@@ -15,7 +16,7 @@ use crate::settings::{home, Settings};
 use crate::{helper, panels, windows};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
@@ -38,11 +39,6 @@ pub struct ServerState {
     pub error: Option<String>,
 }
 
-/// The open comment: the record the helper built, waiting for its comment.
-pub struct Comment {
-    pub record: Value,
-}
-
 pub struct Core {
     pub settings: Settings,
     pub hotkey_error: Option<String>,
@@ -52,9 +48,8 @@ pub struct Core {
     pub annotating: bool,
     pub server: ServerState,
     pub projects: ProjectsStore,
-    pub comment: Option<Comment>,
-    /// A click elsewhere is moving the comment: when it started and where to select next.
-    pub moving: Option<(Instant, f64, f64)>,
+    comment: Option<Comment>,
+    drafts: Drafts,
     /// The record of the last submitted annotation, to fill in project rules.
     pub last_target: Option<Value>,
     pub helper_error: Option<String>,
@@ -68,7 +63,6 @@ pub struct Shared {
     pub core: Mutex<Core>,
     pub queue: Arc<QueueMonitor>,
     pub outbox: Outbox,
-    pub operator: OperatorQueue,
     pub permission_waiters: Mutex<Vec<tokio::sync::oneshot::Sender<Permissions>>>,
     /// The Orbit destination the realtime listener follows; `None` on Local.
     pub realtime: tokio::sync::watch::Sender<Option<crate::processor::Destination>>,
@@ -121,7 +115,7 @@ pub fn setup(app: &crate::runtime::AppHandle) {
             server: ServerState::default(),
             projects: ProjectsStore::new(Routes::standard_file()),
             comment: None,
-            moving: None,
+            drafts: Drafts::new(app.clone(), crate::operator::OperatorClient::local),
             last_target: None,
             helper_error: None,
             screen_pane_pending: false,
@@ -129,7 +123,6 @@ pub fn setup(app: &crate::runtime::AppHandle) {
         }),
         queue,
         outbox,
-        operator: OperatorQueue::default(),
         permission_waiters: Mutex::default(),
         realtime,
     });
@@ -444,32 +437,14 @@ fn start_annotating(app: &crate::runtime::AppHandle) {
     emit_state(app);
 }
 
-/// Ends selection. A frozen screen stays behind the comment as a backdrop, so a closed menu still shows.
-pub fn release_overlay(app: &crate::runtime::AppHandle) {
-    let _ = helper::send(app, &json!({"action": "annotate", "on": false, "backdrop": true}));
-    let commenting = with(app, |core| { core.annotating = false; core.moving = None; core.comment.is_some() });
-    if commenting { register_escape(app); } else { hotkey::unregister(app, Slot::Escape); }
-    emit_state(app);
-}
-
 pub fn stop_annotating(app: &crate::runtime::AppHandle) {
-    drop_comment(app);
+    with(app, |core| {
+        core.annotating = false;
+        dictation::discard(core, app);
+    });
     let _ = helper::send(app, &json!({"action": "annotate", "on": false}));
-    with(app, |core| core.annotating = false);
     hotkey::unregister(app, Slot::Escape);
     emit_state(app);
-}
-
-/// Closes the comment panel without resuming the overlay; the view cancels Operator.
-fn drop_comment(app: &crate::runtime::AppHandle) {
-    let had = with(app, |core| {
-        core.moving = None;
-        core.comment.take().is_some()
-    });
-    if had {
-        panels::hide_comment(app);
-        let _ = app.emit_to("comment", "comment-cancel", ());
-    }
 }
 
 // MARK: - Helper events
@@ -489,8 +464,7 @@ pub fn helper_event(app: &crate::runtime::AppHandle, event: Value) {
             screen_recording: event["screenRecording"].as_bool().unwrap_or(false),
         }),
         "selected" => selected(app, event),
-        "clickWhileFrozen" => move_comment(app, event["x"].as_f64().unwrap_or(0.0), event["y"].as_f64().unwrap_or(0.0)),
-        "escape" | "overlay-timeout" => stop_annotating(app),
+        "escape" => stop_annotating(app),
         "log" => crate::log(&format!("helper: {}", event["message"].as_str().unwrap_or_default())),
         "error" => {
             let message = event["message"].as_str().unwrap_or("The native helper failed.").to_string();
@@ -507,8 +481,8 @@ pub fn helper_stopped(app: &crate::runtime::AppHandle, message: Option<String>) 
     if app.try_state::<Shared>().is_none() {
         return;
     }
-    drop_comment(app);
     with(app, |core| {
+        dictation::discard(core, app);
         core.annotating = false;
         core.helper_error = message;
     });
@@ -568,71 +542,6 @@ pub fn request_permission(app: &crate::runtime::AppHandle, kind: &str) -> Result
 
 // MARK: - Comment
 
-fn selected(app: &crate::runtime::AppHandle, event: Value) {
-    hotkey::unregister(app, Slot::Escape);
-    let Some(record) = event.get("record").filter(|r| r.is_object()).cloned() else {
-        crate::log("The helper sent a selection without a record.");
-        return;
-    };
-    let frame: Option<Rect> = serde_json::from_value(event["frame"].clone()).ok();
-    let settings = settings(app);
-    let opened = with(app, |core| {
-        if !core.annotating {
-            return false;
-        }
-        core.comment = Some(Comment { record });
-        core.moving = None;
-        true
-    });
-    if !opened {
-        return;
-    }
-    release_overlay(app);
-    let dictation = settings.operator_enabled.then(|| json!({
-        "autoStart": settings.operator_auto_start,
-    }));
-    let target = json!({
-        "label": event["label"].as_str().unwrap_or_default(),
-        "mode": event["mode"].as_str().unwrap_or("element"),
-        "bundleId": event["record"]["native"]["app"]["bundleId"].as_str(),
-        "captureError": event["captureError"].as_str(),
-        "dictation": dictation,
-    });
-    let _ = app.emit_to("comment", "comment-opened", target);
-    panels::show_comment(app, frame.unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0)));
-    emit_state(app);
-}
-
-/// Close the panel. Normal selections already released the overlay.
-fn comment_closed(app: &crate::runtime::AppHandle) {
-    panels::hide_comment(app);
-    hotkey::unregister(app, Slot::Escape);
-    let annotating = with(app, |core| {
-        core.moving = None;
-        core.annotating
-    });
-    if annotating {
-        let _ = helper::send(app, &json!({"action": "resume"}));
-        register_escape(app);
-    } else {
-        let _ = helper::send(app, &json!({"action": "annotate", "on": false}));
-    }
-    emit_state(app);
-}
-
-/// Keep the draft and the editor until the durable commit succeeds.
-pub fn submit_comment(app: &crate::runtime::AppHandle, text: &str, exclude: bool) -> Result<(), String> {
-    let state = shared(app);
-    let submitted = with(app, |core| {
-        save_comment(&mut core.comment, &mut core.projects, &core.settings, &state.outbox, text, exclude)
-            .map(|saved| {
-                if let Some(record) = saved { core.last_target = Some(record); true } else { false }
-            })
-    })?;
-    if submitted { comment_closed(app); }
-    Ok(())
-}
-
 fn save_comment(comment: &mut Option<Comment>, projects: &mut ProjectsStore, settings: &Settings,
     outbox: &Outbox, text: &str, exclude: bool) -> Result<Option<Value>, String> {
     let text = text.trim();
@@ -650,48 +559,6 @@ fn save_comment(comment: &mut Option<Comment>, projects: &mut ProjectsStore, set
     let target = without_screenshot(record);
     *comment = None;
     Ok(Some(target))
-}
-
-pub fn cancel_comment(app: &crate::runtime::AppHandle) {
-    stop_annotating(app);
-    panels::hide_comment(app);
-}
-
-/// Like the web annotator: a click elsewhere stops dictation, waits for the paste, submits the
-/// open comment, and opens a new one at the click. The view finishes dictation first.
-fn move_comment(app: &crate::runtime::AppHandle, x: f64, y: f64) {
-    let start = with(app, |core| {
-        // A finish that never answered does not block clicks forever (a stop waits at most 125 s).
-        let busy = core.moving.is_some_and(|(at, _, _)| at.elapsed() < Duration::from_secs(130));
-        if core.comment.is_none() || busy {
-            return false;
-        }
-        core.moving = Some((Instant::now(), x, y));
-        true
-    });
-    if start {
-        let _ = app.emit_to("comment", "comment-finish", ());
-    }
-}
-
-/// The view finished dictation. `keep`: it failed, so the panel stays open and says why.
-pub fn comment_finish_done(app: &crate::runtime::AppHandle, submit: bool, text: &str, keep: bool, exclude: bool) -> Result<(), String> {
-    let Some((_, x, y)) = with(app, |core| core.moving.take()) else { return Ok(()) };
-    if keep {
-        return Ok(());
-    }
-    if with(app, |core| core.comment.is_some()) {
-        if submit && !text.trim().is_empty() {
-            submit_comment(app, text, exclude)?;
-        } else {
-            cancel_comment(app);
-        }
-    }
-    hotkey::unregister(app, Slot::Escape);
-    if with(app, |core| core.annotating) {
-        let _ = helper::send(app, &json!({"action": "selectAt", "x": x, "y": y}));
-    }
-    Ok(())
 }
 
 // MARK: - Menu
@@ -772,7 +639,8 @@ mod tests {
         let settings = Settings::default();
         let destination = settings.destination();
         let outbox = Outbox::open(store.clone(), Registry::builtin(), &destination);
-        let mut draft = Some(Comment { record: json!({"native":{}, "id":"a"}) });
+        let mut draft = Some(Comment::default());
+        draft.as_mut().unwrap().record = json!({"native":{}, "id":"a"});
         std::fs::create_dir_all(root.join("outbox/journal.json")).unwrap();
         assert!(save_comment(&mut draft, &mut projects, &settings, &outbox, "Draft", false).is_err());
         assert_eq!(draft.as_ref().unwrap().record["comment"], "Draft");

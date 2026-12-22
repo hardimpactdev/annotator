@@ -87,7 +87,7 @@ struct HotkeySystem {
 
     func press(_ slot: Int) {
         if slot == 2 { cancel(); return }
-        if slot == 1, case .forward(let chord) = hotkeyRoute(focus: focus, chord: chords[1], frontmost: system.frontmost(), isRunning: system.isRunning) {
+        if slot == 1, chords[2] == nil, case .forward(let chord) = hotkeyRoute(focus: focus, chord: chords[1], frontmost: system.frontmost(), isRunning: system.isRunning) {
             system.post(HotkeySystem.forwardNotification, ["keyCode": chord.keyCode, "modifiers": chord.modifiers])
             return
         }

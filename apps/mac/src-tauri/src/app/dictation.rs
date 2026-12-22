@@ -1,0 +1,359 @@
+//! Draft transitions run under the core lock. Only the FIFO worker starts or
+//! cancels a recording. Long polls run independently and carry their own key.
+use super::*;
+use crate::{
+    operator::{OperatorClient, SessionError},
+    runtime::AppHandle,
+};
+use std::collections::{HashMap, HashSet};
+use tokio::sync::mpsc::{self, UnboundedSender};
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct Key {
+    id: String,
+    attempt: u32,
+}
+impl Key {
+    fn session(&self) -> String {
+        if self.attempt == 1 {
+            self.id.clone()
+        } else {
+            let suffix = format!("-{}", self.attempt);
+            format!(
+                "{}{}",
+                &self.id[..self.id.len().min(200 - suffix.len())],
+                suffix
+            )
+        }
+    }
+}
+
+#[derive(Default, PartialEq)]
+enum Phase {
+    #[default]
+    Idle,
+    Starting,
+    Recording,
+    Transcribing,
+}
+
+#[derive(Default)]
+pub(super) struct Comment {
+    pub record: Value,
+    typed_text: String,
+    exclude: bool,
+    attempt: u32,
+    phase: Phase,
+    submit: bool,
+    // Keep the transcript until the editor acknowledges it. Edits already
+    // in the pipe must not erase a stop reply.
+    transcript: String,
+}
+impl Comment {
+    fn key(&self) -> Key {
+        Key {
+            id: self.record.id().into(),
+            attempt: self.attempt,
+        }
+    }
+    fn text(&self) -> String {
+        [self.typed_text.trim(), self.transcript.trim()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    fn update(&self, app: &AppHandle, error: Option<String>) {
+        let phase = match self.phase {
+            Phase::Idle => "idle",
+            Phase::Starting => "starting",
+            Phase::Recording => "recording",
+            Phase::Transcribing => "transcribing",
+        };
+        let _ = app.emit(
+            "dictation",
+            json!({"id":self.record.id(),"attempt":self.attempt,"phase":phase,
+            "transcript":self.transcript,"error":error,"submitting":self.submit}),
+        );
+    }
+    fn start(&mut self, app: &AppHandle) -> Key {
+        self.attempt += 1;
+        self.phase = Phase::Starting;
+        self.update(app, None);
+        self.key()
+    }
+}
+
+enum Job {
+    Start(Key, Option<Key>),
+    Stop(Key),
+    Cancel(Key),
+    Save(Key),
+    Done(Key),
+}
+pub(super) struct Drafts {
+    jobs: UnboundedSender<Job>,
+    background: HashMap<Key, Comment>,
+    seen: HashSet<String>,
+}
+impl Drafts {
+    pub(super) fn new(
+        app: AppHandle,
+        client: impl Fn() -> Result<OperatorClient, String> + Send + 'static,
+    ) -> Self {
+        let (jobs, mut queue) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut sessions = HashMap::new();
+            while let Some(job) = queue.recv().await {
+                match job {
+                    Job::Start(key, previous) => {
+                        let api = client();
+                        let result = match &api {
+                            Ok(api) => api.start(&key.session()).await,
+                            Err(e) => Err(SessionError::Failed(e.clone())),
+                        };
+                        if let Some(old) = previous {
+                            finish(&app, &sessions, old, result.is_ok());
+                        }
+                        match result {
+                            Ok(()) => {
+                                sessions.insert(key.clone(), api.unwrap());
+                                with(&app, |core| {
+                                    if let Some(d) = core
+                                        .comment
+                                        .as_mut()
+                                        .filter(|d| d.key() == key && d.phase == Phase::Starting)
+                                    {
+                                        d.phase = Phase::Recording;
+                                        d.update(&app, None);
+                                    }
+                                });
+                            }
+                            Err(e) => {
+                                let timed_out = matches!(e, SessionError::Timeout);
+                                complete(&app, &key, Err(e.message()));
+                                if timed_out {
+                                    if let Ok(api) = api {
+                                        api.cancel(&key.session()).await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Job::Stop(key) => finish(&app, &sessions, key, false),
+                    Job::Cancel(key) => {
+                        if let Some(api) = sessions.remove(&key) {
+                            api.cancel(&key.session()).await;
+                        }
+                    }
+                    Job::Done(key) => {
+                        sessions.remove(&key);
+                    }
+                    Job::Save(key) => complete(&app, &key, Ok(String::new())),
+                }
+            }
+        });
+        Self {
+            jobs,
+            background: HashMap::new(),
+            seen: HashSet::new(),
+        }
+    }
+
+    fn send(&self, job: Job) {
+        self.jobs.send(job).expect("dictation worker");
+    }
+}
+
+fn finish(app: &AppHandle, sessions: &HashMap<Key, OperatorClient>, key: Key, detached: bool) {
+    let Some(api) = sessions.get(&key).cloned() else {
+        return;
+    };
+    let app = app.clone();
+    tokio::spawn(async move {
+        let result = api.finish(&key.session(), detached).await;
+        complete(&app, &key, result);
+        with(&app, |core| core.drafts.send(Job::Done(key)));
+    });
+}
+
+pub(super) fn discard(core: &mut Core, app: &AppHandle) {
+    if let Some(d) = core.comment.take() {
+        if d.phase != Phase::Idle {
+            core.drafts.send(Job::Cancel(d.key()));
+        }
+        panels::hide_comment(app);
+    }
+}
+
+pub(super) fn selected(app: &AppHandle, event: Value) {
+    let Some(mut record) = event.get("record").filter(|r| r.is_object()).cloned() else {
+        return;
+    };
+    with(app, |core| {
+        if !core.annotating {
+            return;
+        }
+        if !crate::annotations::is_valid_id(record.id()) {
+            record["id"] = json!(uuid::Uuid::new_v4().to_string());
+        }
+        if !core.drafts.seen.insert(record.id().to_owned()) {
+            return;
+        }
+        let mut previous = None;
+        if let Some(old) = core.comment.take() {
+            let key = old.key();
+            match old.phase {
+                Phase::Idle => core.drafts.send(Job::Save(key.clone())),
+                Phase::Transcribing => (), // The existing poll owns completion.
+                _ => previous = Some(key.clone()),
+            }
+            core.drafts.background.insert(key, old);
+        }
+        let settings = &core.settings;
+        let target = json!({"id":record.id(),"label":event["label"],"mode":event["mode"],
+            "bundleId":record["native"]["app"]["bundleId"],"captureError":event["captureError"],
+            "dictation":settings.operator_enabled.then(||json!({"autoStart":settings.operator_auto_start}))});
+        let _ = app.emit("comment-opened", target);
+        let frame =
+            serde_json::from_value(event["frame"].clone()).unwrap_or(Rect::new(0., 0., 0., 0.));
+        panels::show_comment(app, frame);
+        let mut d = Comment {
+            record,
+            ..Default::default()
+        };
+        if settings.operator_enabled && settings.operator_auto_start {
+            core.drafts.send(Job::Start(d.start(app), previous));
+        } else if let Some(key) = previous {
+            core.drafts.send(Job::Stop(key));
+        }
+        core.comment = Some(d);
+    });
+    emit_state(app);
+}
+
+pub fn command(app: &AppHandle, action: &str, args: &Value) -> Result<(), String> {
+    let result = with(app, |core| {
+        let Some(d) = core
+            .comment
+            .as_mut()
+            .filter(|d| args["id"] == d.record.id())
+        else {
+            return Ok(());
+        };
+        if matches!(action, "start_dictation" | "stop_dictation")
+            && args["attempt"]
+                .as_u64()
+                .is_some_and(|n| n != u64::from(d.attempt))
+        {
+            return Ok(());
+        }
+        if let Some(text) = args["text"].as_str() {
+            d.typed_text = text.into();
+            d.exclude = args["excludeScreenshot"].as_bool().unwrap_or(false);
+            if args["includedAttempt"] == d.attempt {
+                d.transcript.clear();
+            }
+        }
+        match action {
+            "start_dictation" if core.settings.operator_enabled && d.phase == Phase::Idle => {
+                core.drafts.send(Job::Start(d.start(app), None));
+            }
+            "stop_dictation" | "submit_comment" => {
+                d.submit |= action == "submit_comment";
+                if d.phase == Phase::Idle {
+                    if d.submit {
+                        return save_active(app, core);
+                    }
+                } else {
+                    if d.phase != Phase::Transcribing {
+                        d.phase = Phase::Transcribing;
+                        core.drafts.send(Job::Stop(d.key()));
+                    }
+                    d.update(app, None);
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    });
+    if action == "submit_comment" {
+        emit_state(app);
+    }
+    result
+}
+
+fn save_active(app: &AppHandle, core: &mut Core) -> Result<(), String> {
+    let d = core.comment.as_mut().unwrap();
+    d.submit = false;
+    let (text, exclude) = (d.text(), d.exclude);
+    core.last_target = save_comment(
+        &mut core.comment,
+        &mut core.projects,
+        &core.settings,
+        &shared(app).outbox,
+        &text,
+        exclude,
+    )?;
+    panels::hide_comment(app);
+    let _ = helper::send(app, &json!({"action":"resume"}));
+    Ok(())
+}
+
+fn notice(app: &AppHandle, message: String) {
+    let _ = app.emit("background-notice", message);
+}
+
+fn complete(app: &AppHandle, key: &Key, result: Result<String, String>) {
+    with(app, |core| {
+        if let Some(mut d) = core.drafts.background.remove(key) {
+            match result {
+                Ok(text) if !text.is_empty() => d.transcript = text,
+                Err(e) => notice(app, format!("Earlier dictation failed. {e}")),
+                _ => (),
+            }
+            let (text, exclude) = (d.text(), d.exclude);
+            if text.is_empty() {
+                return;
+            }
+            match save_comment(
+                &mut Some(d),
+                &mut core.projects,
+                &core.settings,
+                &shared(app).outbox,
+                &text,
+                exclude,
+            ) {
+                Ok(record) => core.last_target = record,
+                Err(e) => notice(app, format!("Could not save an earlier comment. {e}")),
+            }
+            return;
+        }
+        let Some(d) = core
+            .comment
+            .as_mut()
+            .filter(|d| d.key() == *key && d.phase != Phase::Idle)
+        else {
+            return;
+        };
+        d.phase = Phase::Idle;
+        let submit = std::mem::take(&mut d.submit);
+        match result {
+            Err(e) => d.update(app, Some(e)),
+            Ok(text) => {
+                d.transcript = text;
+                if submit {
+                    if let Err(e) = save_active(app, core) {
+                        core.comment.as_ref().unwrap().update(app, Some(e));
+                    }
+                } else {
+                    d.update(app, None);
+                }
+            }
+        }
+    });
+    emit_state(app);
+}
+
+#[cfg(test)]
+mod tests;

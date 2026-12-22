@@ -35,29 +35,37 @@ import AnnotatorCore
                 guard origin.array.count == 2 else { throw BridgeError("The comment panel could not be placed.") }
                 panel.setFrameOrigin(NSPoint(x: origin.array[0].double, y: origin.array[1].double))
                 focusComment()
-                if model.target["dictation"]["autoStart"].bool && !model.demo {
-                    try? await Task.sleep(for: .milliseconds(200))
-                    if generation == commentGeneration { model.startDictation() }
-                }
-            } catch { model.error = error.localizedDescription; model.cancelComment() }
+            } catch {
+                guard generation == commentGeneration else { return }
+                panel.center()
+                focusComment()
+                model.commentError = error.localizedDescription
+            }
         }
     }
 
-    /// Native Operator captures the workspace PID at start. Key status alone is insufficient.
-    func prepareDictation() async throws {
-        focusComment()
-        for _ in 0..<20 {
-            try Task.checkCancellation()
-            if NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid(),
-               NSApp.isActive, let panel = commentPanel, panel.isKeyWindow,
-               let field = panel.firstResponder as? NSTextView, field.isEditable {
-                DictationLog.write("dictation-focus-confirmed pid=\(getpid()) workspace=\(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1)")
-                return
-            }
-            try await Task.sleep(for: .milliseconds(50))
+    private var noticePanel: NSPanel?
+    func notice(_ message: String) {
+        noticePanel?.orderOut(nil)
+        let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let view = NSHostingView(rootView: KitGroup { KitNotice(message, tone: .error) }
+            .padding(12).frame(width: 380).fixedSize(horizontal: false, vertical: true).kitAppearance())
+        panel.contentView = view
+        panel.setContentSize(view.fittingSize)
+        panel.ignoresMouseEvents = true
+        panel.hidesOnDeactivate = false
+        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)) + 3)
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        if let frame = NSScreen.main?.visibleFrame {
+            panel.setFrameTopLeftPoint(NSPoint(x: frame.midX - 190, y: frame.maxY - 16))
         }
-        DictationLog.write("dictation-focus-failed pid=\(getpid()) workspace=\(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1) active=\(NSApp.isActive) key=\(commentPanel?.isKeyWindow ?? false)")
-        throw BridgeError("The comment field could not get focus. Click it and try again, or type your comment.")
+        noticePanel = panel
+        panel.orderFrontRegardless()
+        Task {
+            try? await Task.sleep(for: .seconds(5))
+            panel.orderOut(nil)
+            if noticePanel === panel { noticePanel = nil }
+        }
     }
 
     func makeComment() -> NSPanel {
@@ -89,7 +97,8 @@ struct CommentView: View {
                 KitToolbarGroup { KitToolbarButton(icon: .close, help: "Cancel comment") { model.cancelComment() }.keyboardShortcut(.cancelAction) }
             }
             if model.target["mode"].string == "window" { Text("Window selection · no accessible element found").font(.kitDetail).foregroundStyle(.secondary) }
-            CommentEditor(text: $model.comment, submit: { Task { await model.submit() } }, cancel: { model.cancelComment() })
+            CommentEditor(text: $model.comment, submit: { model.submit() }, cancel: { model.cancelComment() })
+                .id(model.voice.id)
                 .padding(8).background(Color.kitSurface, in: RoundedRectangle(cornerRadius: Kit.Radius.row))
                 .overlay(RoundedRectangle(cornerRadius: Kit.Radius.row).strokeBorder(Color.kitSeparator, lineWidth: 0.5))
                 .accessibilityLabel("Comment")
@@ -108,7 +117,7 @@ struct CommentView: View {
                             // Recording: a red button with a white stop square, like the system recorders.
                             Button {
                                 focused = true
-                                Task { do { try await model.finishDictation() } catch { model.commentError = error.localizedDescription } }
+                                model.finishDictation()
                             } label: {
                                 Image(systemName: "stop.fill").font(.system(size: 13, weight: .bold)).foregroundStyle(.white)
                                     .frame(width: Kit.toolbarGroupHeight, height: Kit.toolbarGroupHeight)
@@ -126,7 +135,7 @@ struct CommentView: View {
                     }
                 }
                 Spacer()
-                Button("Submit") { Task { await model.submit() } }.buttonStyle(.kitPrimary).keyboardShortcut(.return, modifiers: .command)
+                Button("Submit") { model.submit() }.buttonStyle(.kitPrimary).keyboardShortcut(.return, modifiers: .command)
                     .disabled(model.commentBusy || (model.comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && model.dictation == "idle"))
             }
         }.padding(20).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.kitContent)

@@ -89,14 +89,14 @@ helper. Read this file before you change it.
 4. **Region mode.** Hold ⌥ while dragging to annotate a free rectangle instead
    of an element. Use it for canvas apps, games and other UI without
    accessibility data.
-5. **Comment.** On click, remove the full-screen overlay and show a comment panel next
-   to the element. It must be able to become key, because Operator's dictation
-   pastes into the focused field. ⌘↩ submits, Esc cancels. Optional dictation
-   button: see Dictation.
+5. **Comment.** Open a key comment panel above the overlay. Keep hovering and
+   selecting outside the panel. Another selection hands the previous comment
+   to the core for background submission. Return or ⌘↩ submits and keeps
+   selection active. Esc or Close discards the active draft and exits.
 6. **Capture.** Use ScreenCaptureKit, with `SCScreenshotManager` and an
    `SCContentFilter` for the display. Capture the element frame plus a 24pt
-   margin. Exclude the helper's windows from the filter, so the overlay is not
-   in the image. Annotator's library and menu stay in: they can be annotated. Encode as
+   margin. Exclude the overlay, comment and notice panels from live captures
+   and frozen screens. Keep the library and menu selectable. Encode as
    JPEG (quality about 0.8) and downscale if needed to keep the request under
    the server's 10 MiB limit. Cut the image from the frozen screen, so it shows
    what the user saw, open menus included. Without one, capture right before you
@@ -195,31 +195,25 @@ Local API is fixed at `http://127.0.0.1:12321`, and its token is in
 `~/Library/Application Support/com.nckrtl.operator/control.json`. Annotator sends
 the token in the `X-Operator-Token` header. Never send that token to another endpoint.
 
-`POST /dictate/start` with `{"paste":true}` starts recording; `/dictate-stop`
-waits for paste dispatch (200), no dictation/focus change (409), or silence (422).
-`POST /dictate/cancel` cancels. `/status` carries `status`, `cancelledAt` (epoch
-milliseconds), and `error`; an HTTP 200 status can still report a worker error.
-The native contract is in `~/apps/operator/mac/app/Core/Sources/OperatorCore/Control`.
+Rust owns drafts and caller sessions. POST to `/dictate/start`, `/dictate/stop`,
+`/dictate/wait` and `/dictate/cancel` with `{"session":"<id>"}`. Use the annotation
+ID first and append `-2`, `-3` and so on for retries. Never use the clipboard.
+Allow 2 s for status, 5 s for start, 3 s for cancel and 125 s for stop or wait.
 
-At selection, the helper's full-screen panels go, or stay as a passive frozen backdrop that takes no focus and that one click removes.
-The comment uses an activating key panel. Before start and stop, verify that
-Annotator is frontmost and the editable text view is its first responder. Operator
-pins the frontmost PID at recording start. A 200 stop reply does not prove the
-paste reached the comment: wait for changed, settled text for at most three seconds.
+Serialize start and cancel. A successful start detaches the previous recording.
+Wait for that transcript in the background. If the new start fails or is off,
+stop the previous recording by ID. If the connection drops or times out on
+start or stop, cancel only the unconfirmed session. A failed wait cannot
+cancel a detached recording. Before saving a background draft, wait for
+Swift's final text and screenshot choice for that ID. Show active errors
+beside the editor and background errors in a nonactivating notice.
 
-Escape closes the comment and ends selection; it never resumes a blocking overlay.
-Annotator retains its global Escape shortcut through the comment. API errors stay
-beside the field, which remains editable. Every dictation exit releases the overlay
-before background cancellation. HTTP limits: status 2 s, start 4 s, cancel 3 s,
-stop 15 s. Swift independently bounds calls at 5 s (stop 18 s), stalled preparation
-or transcription at 20 s, and a recording at 120 s. The helper closes after 15 s
-without input, with a background exit backstop after one more second if its main
-actor cannot run. EOF and parent exit also stop the helper.
+Keep Escape registered and the overlay active through idle pauses, selection
+and submission. Exit on Escape, Close or the toggle. Cancel only the active
+recording. EOF and parent exit also stop the helper.
 
-Settings store the dictation choices as `operatorEnabled` and `operatorAutoStart`.
-There is no app picker or editable API URL. Dictation steps and overlay-release reasons go to `dictation.log` and
-`overlay.log` under Annotator's Application Support folder, with bounded file sizes.
-They contain step codes and focus PIDs, never tokens, response bodies, or comment text.
+Settings store `operatorEnabled` and `operatorAutoStart`. Never log tokens,
+response bodies or comment text.
 
 ## Permissions
 
@@ -251,7 +245,7 @@ use another checkout. Do not copy its controls into this repository.
 - Menu: SwiftUI `MenuBarExtra` with window style. Library, Projects and Settings
   provide the full queue, server and prompt controls.
 - Comment: SwiftUI hosted in an activating, key-capable AppKit `NSPanel` and visible over full-screen apps. `NSTextView` preserves input methods,
-  Operator paste, Return to submit, Shift-Return for a line, and Escape to cancel.
+  Return to submit, Shift-Return for a line, and Escape to cancel.
 - Permissions: a frosted SwiftUI prompt in an AppKit window.
 - Overlay: keep the existing AppKit panels, hit testing, region selection and
   ScreenCaptureKit capture. Its neutral outline has a contrasting halo, so it
@@ -276,7 +270,7 @@ docs/port.md          # process contracts
 
 Rust keeps settings, HTTP, SSE/polling, queue, pending/retry storage, routing,
 agent prompts and Operator serialization. It imports neither SwiftUI nor AppKit.
-`AnnotatorCore` keeps JSON framing, the pipe client and dictation lifecycle;
+`AnnotatorCore` keeps JSON framing, the pipe client and dictation display state;
 it imports neither SwiftUI nor AppKit. Only the UI target owns windows, Carbon
 shortcuts, focus and file pickers.
 
@@ -287,9 +281,9 @@ own `com.nckrtl.annotator.native` bundle ID and LSUIElement flag, matching its e
 ID. Keep the inherited TCC responsibility; never launch the helper through LaunchServices.
 Sign its bundle before signing the host. The installer terminates only the running application
 whose executable path matches the installed host, then waits for that PID. No network
-listener is added. The helper excludes only itself and the core from hit testing
-and capture; Annotator's own windows stay visible and selectable. Annotate mode
-does not hide them. The comment hides the library unless the annotation is of
+listener is added. The helper skips itself and the core in hit testing and
+capture. It also excludes the host's transient panels from screenshots.
+The comment hides the library unless the annotation is of
 Annotator itself. Closing the host's pipe stops the core
 and its helper. A core failure is visible and fails all outstanding requests.
 
@@ -336,7 +330,7 @@ CI checks out the private DesignKit repository using `DESIGN_KIT_DEPLOY_KEY`
   current-process API captures the actual windows, including glass and native
   chrome, without a Screen Recording grant.
 - Real capture and dictation still require granted macOS permissions and a
-  running Operator. Check hover/click, Option-drag, Escape, paste-before-submit,
+  running Operator. Check hover/click, Option-drag, Escape, mid-recording handoff,
   multi-display placement and full-screen panels on a signed installation.
 
 Logs: `~/Library/Logs/Annotator/annotator.log`. Past 1 MB it moves to

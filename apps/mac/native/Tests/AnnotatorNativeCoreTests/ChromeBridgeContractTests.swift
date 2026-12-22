@@ -146,6 +146,17 @@ private final class StubLoopbackServer: @unchecked Sendable {
 }
 
 private enum CompanionNativeFrameIO {
+    // Blocking pipe reads must leave Swift's workers free to send the next request.
+    static func respond(_ body: @escaping @Sendable () throws -> Void) -> Task<Void, Error> {
+        Task {
+            try await withCheckedThrowingContinuation { continuation in
+                Thread.detachNewThread {
+                    continuation.resume(with: Result { try body() })
+                }
+            }
+        }
+    }
+
     struct ReadyFrame: Decodable, Sendable {
         var type: String
         var token: String?
@@ -1486,7 +1497,7 @@ final class ChromeBridgeContractTests: XCTestCase {
         XCTAssertNotNil(registry.control(for: fakeChromePid), "Idle companion must publish local control endpoint")
 
         // Responder handles on-demand activation, 2 live hits (pre/post reflow), and deactivation.
-        let responder = Task.detached {
+        let responder = CompanionNativeFrameIO.respond {
             try CompanionNativeFrameIO.serveOnDemandCaptureAndTwoReflowHits(readFD: readFD, writeFD: writeFD)
         }
 
@@ -1516,7 +1527,8 @@ final class ChromeBridgeContractTests: XCTestCase {
         let activatedMap = await client.beginCapture(for: [statusBubble, frozenWindow, lowerWindow])
         let activatedSurfaces = try XCTUnwrap(activatedMap[fakeChromePid])
         XCTAssertEqual(activatedSurfaces.count, 1)
-        XCTAssertEqual(activatedSurfaces[0].windowId, 7001, "Window hint ID must bind without JXA")
+        let activated = try XCTUnwrap(activatedSurfaces.first)
+        XCTAssertEqual(activated.windowId, 7001, "Window hint ID must bind without JXA")
         let activatedDiag = await client.lastCaptureDiagnostic
         XCTAssertEqual(activatedDiag, "ax_focused:ok")
 
@@ -1652,7 +1664,7 @@ final class ChromeBridgeContractTests: XCTestCase {
         let notFrontmostDiag = await client.lastCaptureDiagnostic
         XCTAssertEqual(notFrontmostDiag, "skip_no_focus")
 
-        let responder = Task.detached {
+        let responder = CompanionNativeFrameIO.respond {
             try CompanionNativeFrameIO.serveFrontmostFallbackSequence(readFD: readFD, writeFD: writeFD)
         }
 
@@ -1668,7 +1680,8 @@ final class ChromeBridgeContractTests: XCTestCase {
         XCTAssertEqual(fallbackDiag, "frontmost_cg:ok")
         let chromeSurfaces = try XCTUnwrap(manifests[fakeChromePid])
         XCTAssertEqual(chromeSurfaces.count, 1)
-        XCTAssertEqual(chromeSurfaces[0].windowId, 7001)
+        let surface = try XCTUnwrap(chromeSurfaces.first)
+        XCTAssertEqual(surface.windowId, 7001)
 
         // Exact production Overlay.resolve route with frozenLookup == .live resolves individual button (180x36),
         // NOT the whole-page AXWebArea (1000x700)!

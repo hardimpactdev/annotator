@@ -19,9 +19,9 @@ impl Reply {
         Reply { status, disconnect: false, body: body.into(), delay: Duration::ZERO, headers: Vec::new() }
     }
 
-    /// Read and record the request, then close the connection without a reply.
+    /// Read and record the request, then close without sending any response.
     pub fn disconnect() -> Reply {
-        Reply { disconnect: true, ..Self::new(200, "") }
+        Reply { disconnect: true, ..Reply::new(0, "") }
     }
 
     pub fn header(mut self, name: &str, value: &str) -> Reply {
@@ -120,8 +120,8 @@ fn serve_indexed(listener: TcpListener, reply: impl Fn(usize, &Request) -> Reply
                 let request = Request { method, path, headers, body };
                 recorded.lock().unwrap().push(request.clone());
                 let reply = reply(index, &request);
-                if reply.disconnect { return; }
                 std::thread::sleep(reply.delay);
+                if reply.disconnect { return; }
                 let extra: String = reply.headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
                 let response = format!(
                     "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{}",

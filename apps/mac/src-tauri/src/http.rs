@@ -13,6 +13,12 @@ pub fn short() -> Client {
     CLIENT.clone()
 }
 
+/// Caller sessions set a deadline per route. Never proxy the loopback token.
+pub fn operator() -> Client {
+    static CLIENT: LazyLock<Client> = LazyLock::new(|| pinned(Client::builder().no_proxy()));
+    CLIENT.clone()
+}
+
 /// The annotation event stream. No total timeout: the stream stays open, and each read times out
 /// instead (see `QueueMonitor::listen`).
 pub fn event_stream() -> Client {

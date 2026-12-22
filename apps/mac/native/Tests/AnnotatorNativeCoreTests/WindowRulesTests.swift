@@ -3,6 +3,19 @@ import Testing
 @testable import AnnotatorNativeCore
 
 struct WindowRulesTests {
+    @Test func displayCaptureKeepsLibraryAndMenuButExcludesCommentAndNotice() {
+        let host: Int32 = 123
+        let screenSaver = Int(CGWindowLevelForKey(.screenSaverWindow))
+        for layer in [0, Int(CGWindowLevelForKey(.statusWindow)), Int(CGWindowLevelForKey(.popUpMenuWindow))] {
+            #expect(WindowRules.includeHostWindow(owner: host, host: host, layer: layer))
+        }
+        for layer in [screenSaver + 2, screenSaver + 3] {
+            #expect(!WindowRules.includeHostWindow(owner: host, host: host, layer: layer))
+        }
+        #expect(!WindowRules.includeHostWindow(owner: 456, host: host, layer: 0))
+        #expect(!WindowRules.includeHostWindow(owner: nil, host: host, layer: 0))
+    }
+
     @Test func screenshotCanvasDoesNotBlockMappedAppElements() {
         let displays = [CGRect(x: 0, y: 0, width: 1728, height: 1117),
                         CGRect(x: -3008, y: -575, width: 3008, height: 1692)]

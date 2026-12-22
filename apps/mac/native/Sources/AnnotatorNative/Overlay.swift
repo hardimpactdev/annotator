@@ -16,8 +16,6 @@ final class OverlayController {
     enum State {
         case hovering(Target?)
         case dragging(start: CGPoint, end: CGPoint)
-        /// A target was picked; the comment panel is open.
-        case frozen(Target)
     }
 
     private let reader: AXReader
@@ -30,24 +28,13 @@ final class OverlayController {
     /// Open menus and flyouts as they were then. They close once the comment panel takes focus.
     private var frozen = FrozenElements()
     private var frozenSurfaces: [Int32: [ValidatedSurface]] = [:]
-    /// The frozen screen stays behind the comment panel. It takes no hover; a click on it removes it.
-    private(set) var passive = false
+    private(set) var selection = ContinuousSelection()
     /// Mapping and freezing; the panels follow.
     private var preparing = false
     var onSelect: ((Target) -> Void)?
-    /// A click on the overlay while the comment panel is open: finish that comment, then move here.
-    var onClickWhileFrozen: ((CGPoint) -> Void)?
     /// Esc while an overlay panel is key. A backup for Annotator's global Esc hotkey.
     var onEscape: (() -> Void)?
 
-    private lazy var watchdog = OverlayWatchdog(forceRelease: {
-        logOverlayRelease("main-actor-unresponsive")
-        exit(70)
-    }) { [weak self] in
-        guard let self, self.isVisible else { return }
-        self.hide(reason: "watchdog")
-        emit(["type": "overlay-timeout"])
-    }
     private(set) var generation = 0
 
     private var hitTestRunning = false
@@ -64,7 +51,8 @@ final class OverlayController {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.isVisible || self.preparing else { return }
-                self.hide()
+                self.selection.invalidateCapture()
+                self.removePanels(reason: "display-change")
                 self.show()
             }
         }
@@ -74,9 +62,9 @@ final class OverlayController {
     /// maps the focused window and the menus, then freezes the screen, then shows the selector over both.
     /// Menus stay visible and selectable after they close. Unmapped windows keep live hit testing.
     func show() {
-        if passive { hide(reason: "restart") }
         guard panels.isEmpty, !preparing else { return }
         generation += 1
+        selection.begin()
         preparing = true
         let session = generation
         Task {
@@ -111,7 +99,6 @@ final class OverlayController {
             frozenSurfaces = manifests
             stills = captured
             state = .hovering(nil)
-            watchdog.activity()
             panels = NSScreen.screens.map { screen in
                 let panel = OverlayPanel(screen: screen, controller: self)
                 panel.orderFrontRegardless()
@@ -123,9 +110,13 @@ final class OverlayController {
     }
 
     func hide(reason: String = "cancel-or-release") {
+        selection.exit()
+        removePanels(reason: reason)
+    }
+
+    private func removePanels(reason: String) {
         generation += 1
         preparing = false
-        watchdog.stop()
         if isVisible { logOverlayRelease(reason) }
         queuedPoint = nil
         panels.forEach { $0.orderOut(nil) }
@@ -133,16 +124,9 @@ final class OverlayController {
         stills = []
         frozen = FrozenElements()
         frozenSurfaces = [:]
-        passive = false
         NSCursor.arrow.set()
         let surfaces = self.surfaces
         Task { await surfaces.endCapture() }
-    }
-
-    /// Annotator ended selection. With `keepBackdrop`, a frozen screen stays behind the comment.
-    func release(keepBackdrop: Bool) {
-        if keepBackdrop, passive { return }
-        hide()
     }
 
     /// The still of the screen that `window` covers.
@@ -151,27 +135,13 @@ final class OverlayController {
         return stills.first { abs($0.bounds.minX - frame.minX) < 1 && abs($0.bounds.minY - frame.minY) < 1 }?.image
     }
 
-    /// Back to hovering after the comment panel closes.
-    func resume() {
-        passive = false
-        watchdog.activity()
-        state = .hovering(nil)
-        redraw()
-        let session = generation
-        let frozenSnapshot = frozen
-        Task {
-            let manifests = await surfaces.beginCapture(for: frozenSnapshot)
-            let surfaceDiag = await surfaces.lastCaptureDiagnostic
-            if !surfaceDiag.isEmpty {
-                emit(["type": "log", "message": "Surface resume: \(surfaceDiag)"])
-            }
-            guard session == generation else {
-                await surfaces.endCapture()
-                return
-            }
-            frozenSurfaces = manifests
-            if case .hovering = state { mouseMoved() }
-        }
+    func finishCapture(id: String?) {
+        selection.finishCapture(id: id)
+    }
+
+    func resume(id: String) {
+        guard selection.resume(id: id), isVisible else { return }
+        if case .hovering = state { mouseMoved() }
     }
 
     // MARK: - Events from the panels
@@ -179,14 +149,12 @@ final class OverlayController {
     var cursor: CGPoint { Geometry.topLeft(fromAppKit: NSEvent.mouseLocation, mainScreenHeight: NSScreen.mainHeight) }
 
     func mouseMoved() {
-        if isVisible, !passive { watchdog.activity() }
         guard case .hovering = state else { return }
         NSCursor.crosshair.set()
         scheduleHitTest(cursor)
     }
 
     func mouseDown(option: Bool) {
-        if !passive { watchdog.activity() }
         guard case .hovering = state else { return }
         if option {
             state = .dragging(start: cursor, end: cursor)
@@ -195,13 +163,14 @@ final class OverlayController {
     }
 
     func mouseDragged() {
-        if !passive { watchdog.activity() }
         guard case .dragging(let start, _) = state else { return }
         state = .dragging(start: start, end: cursor)
         redraw()
     }
 
     func mouseUp() {
+        guard selection.active else { return }
+        let pick = selection.pick()
         switch state {
         case .dragging(let start, let end):
             let rect = CGRect(
@@ -211,19 +180,12 @@ final class OverlayController {
                 mouseMoved()
                 return
             }
-            Task { await selectRegion(rect) }
+            state = .hovering(nil)
+            Task { await selectRegion(rect, pick: pick) }
         case .hovering:
             let point = cursor
-            Task { await selectElement(at: point) }
-        case .frozen:
-            if passive { hide(reason: "backdrop-click") } else { onClickWhileFrozen?(cursor) }
+            Task { await selectElement(at: point, pick: pick) }
         }
-    }
-
-    /// Picks the element at `point` directly, for a click made while the comment panel was open.
-    func select(at point: CGPoint) {
-        state = .hovering(nil)
-        Task { await selectElement(at: point) }
     }
 
     // MARK: - Hit testing
@@ -253,13 +215,13 @@ final class OverlayController {
         }
     }
 
-    private func selectElement(at point: CGPoint) async {
+    private func selectElement(at point: CGPoint, pick: Int) async {
         // Hit-test again at the click point, so a stale hover result is never used.
         let session = generation
         guard var target = await resolve(point, for: .click), session == generation, isVisible else { return }
         guard case .hovering = state else { return }
         target.clickPoint = point
-        freeze(target)
+        select(target, pick: pick)
     }
 
     /// Checks registered offscreen webview surfaces first (for both live hover and click/frozen windows),
@@ -293,7 +255,7 @@ final class OverlayController {
         return await devTools.inspect(resolved.target, at: point, scale: Double(scale))
     }
 
-    private func selectRegion(_ rect: CGRect) async {
+    private func selectRegion(_ rect: CGRect, pick: Int) async {
         let session = generation
         let center = CGPoint(x: rect.midX, y: rect.midY)
         let target: Target
@@ -306,28 +268,19 @@ final class OverlayController {
                 window: WindowInfo(title: nil, id: 0, frame: screen), frame: rect)
         }
         guard session == generation, isVisible else { return }
-        freeze(target)
+        select(target, pick: pick)
     }
 
-    /// With a frozen screen, the overlay stays as a passive backdrop; otherwise it goes before capture.
-    private func freeze(_ target: Target) {
-        if stills.isEmpty {
-            hide(reason: "target-selected")
-        } else {
-            passive = true
-            watchdog.stop()
-            queuedPoint = nil
-            let surfaces = self.surfaces
-            Task { await surfaces.endCapture() }
-        }
-        state = .frozen(target)
+    private func select(_ target: Target, pick: Int) {
+        guard selection.generation == pick else { return }
+        selection.selected()
+        state = .hovering(target)
         redraw()
-        NSCursor.arrow.set()
         onSelect?(target)
     }
 
     #if DEBUG
-    func showDemo(_ target: Target) { state = .frozen(target) }
+    func showDemo(_ target: Target) { state = .hovering(target) }
     #endif
 
     private func redraw() {
@@ -359,12 +312,7 @@ final class OverlayPanel: NSPanel {
         contentView = OverlayView(controller: controller)
     }
 
-    /// A click while hovering may make the panel key, so Esc reaches it. Never while frozen:
-    /// the comment panel in Annotator keeps the focus, and Operator's dictation pastes there.
-    override var canBecomeKey: Bool {
-        if case .frozen = controller.state { return false }
-        return true
-    }
+    override var canBecomeKey: Bool { !controller.selection.commenting }
     override var canBecomeMain: Bool { false }
 
     override func sendEvent(_ event: NSEvent) {
@@ -406,7 +354,7 @@ final class OverlayView: NSView {
             NSGraphicsContext.current?.cgContext.draw(still, in: bounds)
         }
         switch controller.state {
-        case .hovering(let target?), .frozen(let target):
+        case .hovering(let target?):
             drawTarget(target, in: window)
         case .dragging(let start, let end):
             let rect = CGRect(

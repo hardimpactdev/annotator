@@ -9,7 +9,7 @@ name: Apple signing inputs
 # - Every job independently requires `github.event_name == 'push' && github.ref == 'refs/heads/main'
 #   && github.repository == 'hardimpactdev/annotator'`.
 # - `build-annotator` runs on GitHub-hosted `xcode-27` (arm64 macOS 27), uses zero Apple signing
-#   identities, and checks out private `nckrtl/design-kit` via `DESIGN_KIT_DEPLOY_KEY`.
+#   identities, and checks out public `hardimpactdev/design-kit` with no secret.
 # - `attest-annotator` (`id-token: write`, `attestations: write`) and `verify-annotator`
 #   (`attestations: read`, `actions: read`) run on GitHub-hosted `ubuntu-24.04` with NO checkout
 #   and NO secrets.
@@ -20,10 +20,6 @@ name: Apple signing inputs
 
 on:
   workflow_call:
-    secrets:
-      DESIGN_KIT_DEPLOY_KEY:
-        description: Deploy key for checking out private nckrtl/design-kit during macOS release build
-        required: true
     outputs:
       annotator_attempt:
         description: Run attempt in which Verify Annotator unsigned provenance succeeded
@@ -73,8 +69,7 @@ jobs:
       - name: Check out DesignKit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: nckrtl/design-kit
-          ssh-key: ${{ secrets.DESIGN_KIT_DEPLOY_KEY }}
+          repository: hardimpactdev/design-kit
           persist-credentials: false
           path: design-kit
 

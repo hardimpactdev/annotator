@@ -139,8 +139,6 @@ jobs:
       id-token: write
       attestations: write
     uses: ./.github/workflows/apple-signing-inputs.yml
-    secrets:
-      DESIGN_KIT_DEPLOY_KEY: ${{ secrets.DESIGN_KIT_DEPLOY_KEY }}
 
   required:
     name: Required checks

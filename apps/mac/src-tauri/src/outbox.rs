@@ -150,12 +150,18 @@ impl Batch {
         !self.releasing && self.phase == Phase::HeldBatching && &self.project == project
     }
 
+    // Neither local reservation nor target resolution can have created a Hub annotation.
+    fn can_enter_vm(&self) -> bool {
+        matches!(self.resume.unwrap_or(self.phase), Phase::Saved | Phase::Resolving)
+            && matches!(self.thread, None | Some(Delivery::Intake))
+    }
+
     // The guest door owns VM deliveries across changes to either host URL.
     fn matches_destination(&self, destination: &Destination, guest: bool) -> bool {
         if self.vm.is_some() {
             guest
         } else {
-            self.project.destination == *destination && !(guest && self.thread.is_some())
+            self.project.destination == *destination && (!guest || self.thread.is_none() || self.can_enter_vm())
         }
     }
 
@@ -251,8 +257,11 @@ impl Journal {
                     single.fail(error, now());
                 } else {
                     single.thread = Some(Delivery::Intake);
-                    if batch.resume.unwrap_or(batch.phase) != Phase::Saved {
-                        single.freeze();
+                    let phase = batch.resume.unwrap_or(batch.phase);
+                    if phase != Phase::Saved {
+                        // Drop obsolete lookup retries, but keep unbatched captures eligible for a guest.
+                        single.phase = if phase == Phase::HeldBatching { Phase::Uploading } else { Phase::Resolving };
+                        single.deadline = None;
                         single.resume = None;
                         single.retry_at = None;
                         single.attempts = 0;
@@ -751,7 +760,7 @@ impl Outbox {
                 }
                 if guest {
                     // Leave host receipts and already formed batches alone in a guest.
-                    return matches!(b.resume.unwrap_or(b.phase), Phase::Saved | Phase::Resolving);
+                    return b.can_enter_vm();
                 }
                 if b.phase == Phase::Accepted {
                     return b.retry_at.is_some();
@@ -776,8 +785,20 @@ impl Outbox {
         };
         let mut job = batch.clone();
         drop(guard);
-        if guest && job.vm.is_none() && !job.releasing {
-            job.vm = Some(Delivery::Intake);
+        // Commit the route before intake. A crash or lost reply must never switch owners on retry.
+        let adopt = guest && job.vm.is_none();
+        let host_intake = job.thread.is_some() && job.phase == Phase::Resolving;
+        if !job.releasing && (adopt || host_intake) {
+            job = self.edit(|j| {
+                let b = j.batches.iter_mut().find(|b| b.id == job.id).ok_or("Missing batch.")?;
+                if adopt {
+                    b.thread = None;
+                    b.vm = Some(Delivery::Intake);
+                } else {
+                    b.freeze();
+                }
+                Ok(b.clone())
+            })?;
         }
         if !job.releasing && job.phase == Phase::HeldBatching {
             let frozen = self.edit(|j| {
@@ -904,7 +925,6 @@ impl Outbox {
         let remove = self.edit(|j| {
             let index = j.batches.iter().position(|b| b.id == job.id).ok_or("Missing batch.")?;
             let b = &mut j.batches[index];
-            b.vm = job.vm.clone();
             b.phase = job.phase;
             b.resume = None;
             b.retry_at = None;
@@ -961,7 +981,6 @@ impl Outbox {
                     j.batches.remove(index);
                     return Ok(true);
                 }
-                Progress::Reserved if b.thread.is_some() => b.freeze(),
                 Progress::Reserved => b.phase = Phase::Resolving,
                 Progress::Resolved(target) => j.hold(index, target),
                 Progress::Uploaded(id, reference) => {

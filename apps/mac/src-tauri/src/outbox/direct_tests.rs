@@ -68,6 +68,19 @@ impl Mac {
         }
     }
 
+    fn enable_vm(&self) {
+        let path = &self.outbox.model_env;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path,
+            format!(
+                "ORBIT_SERVICES_URL={}\nORBIT_MODEL_KEY=test-key\n",
+                self.hub.url("/door")
+            ),
+        )
+        .unwrap();
+    }
+
     fn save(&self, record: &Value, exclude: bool) {
         self.outbox.save(&self.dest, "app", record, exclude, 0).unwrap();
     }
@@ -281,6 +294,12 @@ async fn direct_delivery_lost_reply_retries_with_the_same_key() {
     };
     mac.outbox.step(&local, 1).await.unwrap();
     assert_eq!(mac.queue.paths(), ["/queue", "/queue/reserve"]);
+    // The host may have accepted the lost request. A guest must never replay it.
+    mac.enable_vm();
+    mac.restart();
+    mac.drain(10_000).await;
+    assert_eq!(mac.hub.paths(), [INTAKE]);
+    std::fs::remove_file(&mac.outbox.model_env).unwrap();
     mac.drain(10_000).await;
     assert_eq!(mac.hub.paths(), [INTAKE, INTAKE, UPLOAD]);
     for i in [0, 1] {
@@ -329,28 +348,31 @@ async fn direct_delivery_unowned_status_updates_unchanged() {
     );
 }
 
-#[tokio::test]
-async fn direct_delivery_vm_mode_unchanged() {
-    let mac = Mac::new(vec![
+fn guest_fixture() -> Mac {
+    Mac::new(vec![
         Reply::new(
             201,
             r#"{"data":{"id":9,"owner":{"environment_id":"guest","thread_id":"active"}}}"#,
         ),
         Reply::new(204, ""),
-    ]);
-    let path = &mac.outbox.model_env;
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(
-        path,
-        format!(
-            "ORBIT_SERVICES_URL={}\nORBIT_MODEL_KEY=test-key\n",
-            mac.hub.url("/door")
-        ),
-    )
-    .unwrap();
-    mac.save(&record("owned", true), false);
-    mac.drain(0).await;
-    assert!(mac.queue.paths().is_empty());
+    ])
+}
+
+async fn check_guest_delivery(mut mac: Mac) {
+    let queue_paths = mac.queue.paths();
+    mac.restart();
+    let pending = mac.view();
+    assert_eq!(pending["vmMode"], true);
+    assert_eq!(pending["pending"], 1, "{pending}");
+    assert_eq!(pending["pins"]["owned"]["phase"], "sending");
+    assert!(mac.outbox.step(&mac.dest, 0).await.unwrap());
+    assert_eq!(mac.hub.paths(), ["/door/api/v1/annotations"]);
+    assert_eq!(mac.hub.request(0).header("Idempotency-Key"), Some("owned"));
+    // Reopening rejects a journal that retained both delivery states.
+    mac.restart();
+    assert_eq!(mac.view()["pending"], 1);
+    mac.drain(1).await;
+    assert_eq!(mac.queue.paths(), queue_paths);
     assert_eq!(
         mac.hub.paths(),
         [
@@ -361,6 +383,78 @@ async fn direct_delivery_vm_mode_unchanged() {
     assert_eq!(mac.hub.request(0).header("Authorization"), Some("Bearer test-key"));
     for key in ["notify_owner", "environment_id", "thread_id"] {
         assert!(mac.body(0).get(key).is_none());
+        assert!(mac.body(0)["capture"].get(key).is_none());
     }
     assert_eq!(mac.view()["vmAccepted"], 1);
+    assert_eq!(mac.view()["pins"]["owned"]["phase"], "accepted");
+}
+
+#[tokio::test]
+async fn direct_delivery_vm_mode_unchanged() {
+    let mac = guest_fixture();
+    mac.enable_vm();
+    mac.save(&record("owned", true), false);
+    check_guest_delivery(mac).await;
+}
+
+#[tokio::test]
+async fn direct_delivery_vm_adopts_before_first_send() {
+    let mac = guest_fixture();
+    mac.save(&record("owned", true), false);
+    mac.enable_vm();
+    check_guest_delivery(mac).await;
+}
+
+#[tokio::test]
+async fn direct_delivery_vm_adoption_survives_restart_before_reply() {
+    let mut mac = guest_fixture();
+    mac.save(&record("owned", true), false);
+    mac.enable_vm();
+    // Simulate a crash after dispatch, before the scheduler can save a response.
+    let job = mac.outbox.next(&mac.dest, true, 0).unwrap().unwrap();
+    assert!(matches!(job.vm, Some(Delivery::Intake)));
+    assert!(job.thread.is_none());
+    std::fs::remove_file(&mac.outbox.model_env).unwrap();
+    mac.restart();
+    mac.drain(0).await;
+    assert!(mac.hub.paths().is_empty());
+    assert!(mac.queue.paths().is_empty());
+    mac.enable_vm();
+    check_guest_delivery(mac).await;
+}
+
+#[tokio::test]
+async fn direct_delivery_vm_adopts_after_local_reservation() {
+    let mac = guest_fixture();
+    mac.save(&record("owned", true), false);
+    assert!(mac.outbox.step(&mac.dest, 0).await.unwrap());
+    assert_eq!(mac.queue.paths(), ["/queue", "/queue/reserve"]);
+    assert!(mac.hub.paths().is_empty());
+    mac.enable_vm();
+    check_guest_delivery(mac).await;
+}
+
+async fn check_guest_upgrade(phase: Phase) {
+    let mac = guest_fixture();
+    let capture = record("owned", true);
+    let mut batch = Batch::new(mac.dest.clone(), "app", &capture, false, 0);
+    batch.phase = phase;
+    let old = json!({"batches":[batch], "policies":[], "last_external":mac.dest.selection});
+    mac.outbox
+        .files
+        .save("owned", &serde_json::to_vec(&capture).unwrap())
+        .unwrap();
+    std::fs::write(mac.outbox.files.root.join("journal.json"), old.to_string()).unwrap();
+    mac.enable_vm();
+    check_guest_delivery(mac).await;
+}
+
+#[tokio::test]
+async fn direct_delivery_vm_adopts_legacy_saved() {
+    check_guest_upgrade(Phase::Saved).await;
+}
+
+#[tokio::test]
+async fn direct_delivery_vm_adopts_legacy_resolving() {
+    check_guest_upgrade(Phase::Resolving).await;
 }

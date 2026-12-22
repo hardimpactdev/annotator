@@ -164,6 +164,57 @@ async fn direct_delivery_split_before_hold_in_a_mixed_project() {
 }
 
 #[tokio::test]
+async fn direct_delivery_upgrade_splits_held_pins_and_preserves_accepted_work() {
+    let mut mac = Mac::new(vec![created(), task("todo")]);
+    // The old outbox had already reserved both pins and resolved them to project 7.
+    let mut held = Batch::new(mac.dest.clone(), "7", &record("unowned", false), true, 0);
+    let owned = Batch::new(mac.dest.clone(), "7", &record("owned", true), true, 1);
+    held.pins.extend(owned.pins);
+    held.phase = Phase::HeldBatching;
+    held.schedule(&Timing::default());
+    for pin in &held.pins {
+        let body = record(&pin.id, pin.id == "owned");
+        mac.outbox
+            .files
+            .save(&pin.id, &serde_json::to_vec(&body).unwrap())
+            .unwrap();
+    }
+
+    // Accepted captures no longer have a pending file to inspect.
+    let mut accepted = Batch::new(mac.dest.clone(), "7", &record("previous", true), false, 0);
+    accepted.phase = Phase::Accepted;
+    accepted.remote = Some(Status {
+        state: RemoteState::Done,
+        receipt: Receipt {
+            task_id: "16".into(),
+            source_environment_id: Some("mac".into()),
+            source_thread_id: Some("thread:1".into()),
+            ..Default::default()
+        },
+    });
+    let old = json!({"batches":[held, accepted], "policies":[], "last_external":mac.dest.selection});
+    std::fs::write(mac.outbox.files.root.join("journal.json"), old.to_string()).unwrap();
+    mac.restart();
+    assert_eq!(mac.view()["projects"][0]["ready"], 1);
+    mac.drain(2).await;
+    assert_eq!(mac.hub.paths(), [INTAKE]);
+    assert_eq!(mac.body(0)["capture"]["capture_id"], "owned");
+    assert_eq!(mac.body(0)["notify_owner"], true);
+    mac.restart();
+    mac.outbox
+        .control(mac.dest.clone(), "7".into(), Control::SendNow)
+        .unwrap();
+    mac.drain(3).await;
+    assert!(mac.queue.paths().is_empty());
+    assert_eq!(mac.hub.paths(), [INTAKE, BATCH]);
+    assert_eq!(mac.body(1)["batch_id"], held.id);
+    assert_eq!(mac.body(1)["annotations"], "1. unowned");
+    let pins = &mac.view()["pins"];
+    assert_eq!(pins["owned"]["phase"], "sent_to_thread");
+    assert_eq!(pins["previous"]["remote"], json!(accepted.remote));
+}
+
+#[tokio::test]
 async fn direct_delivery_text_only_thread_owned_is_sent() {
     let mac = Mac::new(vec![created()]);
     let mut text = record("owned", true);

@@ -196,6 +196,19 @@ struct MenuPanel: View {
         let items = AnnotationCollection.items(model.items, page: "all", projects: [], search: query).sorted { $0["number"].int > $1["number"].int }
         KitScrollView {
             VStack(alignment: .leading, spacing: 2) {
+                if let update = model.updater.availableUpdate {
+                    KitGroup {
+                        KitNotice("Update ready", icon: .download, tone: .info) {
+                            Button(model.updater.restarting ? "Restarting…" : "Restart") {
+                                model.restartForUpdate()
+                            }
+                            .buttonStyle(.kit)
+                            .disabled(model.updater.restarting)
+                        }
+                    }
+                    .help(update.helpText)
+                    .padding(.bottom, Kit.Space.m)
+                }
                 if let error = model.permissionRefreshError {
                     KitGroup { KitNotice(error, tone: .error) }.padding(.bottom, Kit.Space.m)
                 }
@@ -267,6 +280,9 @@ struct MenuPanel: View {
             KitToolbarGroup {
                 KitToolbarMenu(help: "More") {
                     Button("Open Annotator") { model.navigate("all") }
+                    if model.updater.availableUpdate != nil {
+                        Button("Restart to update") { model.restartForUpdate() }.disabled(model.updater.restarting)
+                    }
                     Button("Settings…") { model.navigate("settings") }.keyboardShortcut(",", modifiers: .command)
                     Divider()
                     Button("Open server") { model.act("open_server") }

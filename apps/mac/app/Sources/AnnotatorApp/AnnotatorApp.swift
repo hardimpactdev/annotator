@@ -63,7 +63,10 @@ private struct WindowOpener: View {
         }
         #endif
     }
-    func applicationWillTerminate(_ notification: Notification) { AppModel.shared.bridge.stop() }
+    func applicationWillTerminate(_ notification: Notification) {
+        AppModel.shared.updater.stop()
+        AppModel.shared.bridge.stop()
+    }
     func applicationDidBecomeActive(_ notification: Notification) {
         Task { await AppModel.shared.refreshPermissions() }
     }

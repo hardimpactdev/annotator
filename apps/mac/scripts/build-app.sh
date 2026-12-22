@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # Builds a native bundle. Default: release, signed with Nick's identity.
 # --debug: a local ad-hoc bundle for testing; never installs it.
+# --unsigned-release: secretless unsigned release bundle (delegates to bundle-unsigned.sh).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ ${1:-} == --unsigned-release ]]; then
+  shift
+  exec bash scripts/bundle-unsigned.sh "$@"
+fi
 source scripts/vm-build-cleanup.sh
 trap 'vm_build_cleanup "$?" "$PWD/build/swift-app" "$PWD/build/rust" "$PWD/build/swift-native"' EXIT
 configuration=release

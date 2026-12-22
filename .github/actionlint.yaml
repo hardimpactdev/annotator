@@ -1,0 +1,5 @@
+# actionlint's built-in runner list predates GitHub's xcode-27 image
+# (the GA macOS 27 arm64 GitHub-hosted runner in the `GitHub Actions` runner group).
+self-hosted-runner:
+  labels:
+    - xcode-27

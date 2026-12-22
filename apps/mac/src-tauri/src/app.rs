@@ -102,7 +102,7 @@ pub fn setup(app: &crate::runtime::AppHandle) {
     let mut settings = Settings::load(&Settings::file());
     let registry = Registry::builtin();
     settings.use_available_processor(&registry);
-    crate::orbit::vm::select_at_start(&mut settings.processor, &crate::orbit::vm::model_env());
+    crate::orbit::vm::select_if_configured(&mut settings.processor, &crate::orbit::vm::model_env());
     let outbox = Outbox::open(PendingStore::standard(), registry, &settings.destination());
     let (realtime, target) = tokio::sync::watch::channel(outbox.realtime_target(settings.destination()));
     let changed = app.clone();
@@ -738,8 +738,7 @@ pub fn save_settings(app: &crate::runtime::AppHandle, new: Settings) -> Result<S
         if new.server_url != core.settings.server_url && new.server().is_none() {
             return Err("Use an HTTPS annotation server or a local HTTP server on this Mac.".into());
         }
-        let merged = core.settings.merged(new);
-        state.outbox.check(&merged.destination())?;
+        let merged = state.outbox.merge_settings(&core.settings, new)?;
         merged.save(&Settings::file())?;
         let old = std::mem::replace(&mut core.settings, merged.clone());
         Ok((old, merged))

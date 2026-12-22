@@ -10,10 +10,10 @@ struct SettingsPage: View {
     @State private var section = "general"
     private var vmMode: Bool { model.state["delivery"]["vmMode"].bool }
     private var processorHelp: String {
+        if vmMode { return "Orbit sends each capture to the active task in this VM." }
         if ProcessorSetting.id(model.settings) == ProcessorSetting.local {
             return "Local keeps comments in the annotation server above. Agents claim them over MCP."
         }
-        if vmMode { return "Orbit sends each capture to the active task in this VM." }
         return "Orbit resolves each capture's project and sends batches to Hub. Orbit Gateway knows this Mac by its WireGuard identity, so no token is stored."
     }
     var body: some View {
@@ -29,9 +29,13 @@ struct SettingsPage: View {
                         }
                     }
                     KitGroup("Processor", footer: processorHelp) {
-                        KitRow("Send annotations to") { KitPicker(selection: processor, options: [(ProcessorSetting.local, "Local"), (ProcessorSetting.orbit, "Orbit")]).frame(width: 160) }
-                        if ProcessorSetting.id(model.settings) == ProcessorSetting.orbit && !vmMode {
-                            KitRow("Orbit Gateway URL") { KitTextField(ProcessorSetting.gateway, text: gateway).frame(width: 290) }
+                        if vmMode {
+                            KitRow("Send annotations to") { KitValue("Orbit") }
+                        } else {
+                            KitRow("Send annotations to") { KitPicker(selection: processor, options: [(ProcessorSetting.local, "Local"), (ProcessorSetting.orbit, "Orbit")]).frame(width: 160) }
+                            if ProcessorSetting.id(model.settings) == ProcessorSetting.orbit {
+                                KitRow("Orbit Gateway URL") { KitTextField(ProcessorSetting.gateway, text: gateway).frame(width: 290) }
+                            }
                         }
                     }
                     KitGroup("Server tools") {

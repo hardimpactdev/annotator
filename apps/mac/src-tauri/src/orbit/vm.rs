@@ -32,12 +32,16 @@ pub fn model_env() -> std::path::PathBuf {
     crate::settings::home().join(".config/orbit/model.env")
 }
 
-/// A fresh VM starts with Local settings. Keep the door and its key out of them.
-pub fn select_at_start(selection: &mut Selection, path: &Path) {
-    if Door::read(path).is_some() && selection.processor_id == crate::processor::LOCAL {
+/// Use the same route at launch, on settings edits and for each capture.
+pub fn select_if_configured(selection: &mut Selection, path: &Path) -> bool {
+    if Door::read(path).is_none() {
+        return false;
+    }
+    if selection.processor_id == crate::processor::LOCAL {
         selection.processor_id = super::ORBIT.into();
         selection.destination_key = super::DEFAULT_GATEWAY.into();
     }
+    selection.processor_id == super::ORBIT
 }
 
 impl Door {
@@ -74,7 +78,7 @@ impl Door {
     }
 
     // Never propagate request diagnostics or arbitrary error text from the door.
-    async fn send(request: RequestBuilder) -> Result<Value, Failure> {
+    async fn send(request: RequestBuilder, refused: fn(String) -> Failure) -> Result<Value, Failure> {
         let response = request.send().await.map_err(|_| Failure::Retry("Cannot reach Orbit services.".into(), None))?;
         let status = response.status().as_u16();
         let delay = crate::annotations::retry_after(&response);
@@ -85,7 +89,7 @@ impl Door {
                 Err(Failure::Permanent("No active Orbit task owns this VM. Start a task and capture again.".into()))
             }
             408 | 429 | 500..=599 => Err(Failure::Retry(format!("Hub request failed ({status})."), delay)),
-            _ => Err(Failure::Permanent(format!("Hub refused the annotation request ({status})."))),
+            _ => Err(refused(format!("Hub refused the annotation request ({status})."))),
         }
     }
 
@@ -100,7 +104,7 @@ impl Door {
             body["target"] = target;
         }
         let request = self.request(Method::POST, &[])?.header("Idempotency-Key", &capture.id).json(&body);
-        let created = Self::send(request).await?;
+        let created = Self::send(request, Failure::Permanent).await?;
         if !expected {
             return Ok(Delivery::Accepted);
         }
@@ -129,14 +133,15 @@ impl Door {
             .query(&[("environment_id", &owner.environment_id), ("thread_id", &owner.thread_id)])
             .header("Content-Type", "image/jpeg")
             .body(jpeg);
-        Self::send(request).await.map(|_| ())
+        // An image refusal can fall back to text. A missing owner fails the whole delivery.
+        Self::send(request, Failure::Capture).await.map(|_| ())
     }
 
     pub async fn missing(&self, owner: &Owner) -> Result<(), Failure> {
         let request = self.request(Method::PATCH, &[&owner.id])?.json(&json!({
             "environment_id": owner.environment_id, "thread_id": owner.thread_id, "screenshot": "missing"
         }));
-        Self::send(request).await.map(|_| ())
+        Self::send(request, Failure::Permanent).await.map(|_| ())
     }
 }
 

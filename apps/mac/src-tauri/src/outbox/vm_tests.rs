@@ -23,8 +23,7 @@ impl Guest {
             selection: Selection { processor_id: ORBIT.into(), destination_key: hub.url("/gateway").into() },
             queue_url: hub.url("/queue").into(),
         };
-        let mut outbox = Outbox::open(PendingStore { root: root.clone() }, Registry::builtin(), &dest);
-        outbox.model_env = root.join(".config/orbit/model.env");
+        let outbox = Outbox::open(PendingStore { root }, Registry::builtin(), &dest);
         fs::create_dir_all(outbox.model_env.parent().unwrap()).unwrap();
         fs::write(&outbox.model_env, format!("ORBIT_SERVICES_URL={}\nORBIT_MODEL_KEY={KEY}\n", hub.url("/door")))
             .unwrap();
@@ -41,9 +40,7 @@ impl Guest {
     }
 
     fn restart(&mut self) {
-        let path = self.outbox.model_env.clone();
         self.outbox = Outbox::open(self.outbox.store.clone(), Registry::builtin(), &self.dest);
-        self.outbox.model_env = path;
     }
 
     async fn step(&self, at: i64) {
@@ -77,7 +74,7 @@ fn vm_mode_detects_model_env() {
     let g = Guest::new(vec![]);
     let path = &g.outbox.model_env;
     let mut settings = Settings::default();
-    crate::orbit::vm::select_at_start(&mut settings.processor, path);
+    crate::orbit::vm::select_if_configured(&mut settings.processor, path);
     assert_eq!(settings.processor.processor_id, ORBIT);
     let file = g.outbox.store.root.join("settings.json");
     settings.save(&file).unwrap();
@@ -299,4 +296,64 @@ async fn vm_mode_reloads_credentials_before_upload() {
     assert_eq!(g.hub.request(1).header("Authorization"), Some("Bearer new-credential"));
     assert_eq!(g.hub.request(1).method, "PUT");
     g.done().await;
+}
+
+#[tokio::test]
+async fn vm_mode_upload_survives_queue_change_and_restart() {
+    for manual in [false, true] {
+        let mut g = Guest::new(vec![created(), Reply::new(503, ""), Reply::new(204, "")]);
+        g.save(true, false);
+        g.step(0).await;
+        g.step(1).await;
+        g.dest.queue_url = g.hub.url("/another-queue").into();
+        assert_eq!(g.view()["pending"], 1);
+        g.restart();
+        assert_eq!(g.view()["pending"], 1);
+        assert!(!g.outbox.step(&g.dest, 2).await.unwrap());
+        if manual {
+            g.outbox.retry_local(&g.dest).unwrap();
+            g.step(3).await;
+        } else {
+            g.step(10_000).await;
+        }
+        g.done().await;
+        assert_eq!(g.hub.paths().len(), 3);
+        assert_eq!(g.hub.request(2).method, "PUT");
+        assert_eq!(g.hub.request(2).path, g.hub.request(1).path);
+    }
+}
+
+#[tokio::test]
+async fn vm_mode_local_selection_cannot_bypass_door() {
+    let mut g = Guest::new(vec![created()]);
+    let current = Settings { processor: g.dest.selection.clone(), ..Settings::default() };
+    let merged = g.outbox.merge_settings(&current, Settings::default()).unwrap();
+    assert_eq!(merged.processor.processor_id, ORBIT);
+    // Even a stale Local selection at capture time must follow the VM route.
+    g.dest.selection = Selection::default();
+    g.save(false, false);
+    assert_eq!(g.view()["vmMode"], true);
+    assert_eq!(g.view()["pending"], 1);
+    g.restart();
+    g.step(0).await;
+    g.done().await;
+    assert_eq!(g.hub.paths(), [PATH]);
+}
+
+#[tokio::test]
+async fn vm_mode_upload_owner_required_is_permanent() {
+    let mut g = Guest::new(vec![
+        created(),
+        Reply::new(409, r#"{"error":{"code":"annotations.owner_required"}}"#),
+        Reply::new(204, ""),
+    ]);
+    g.save(true, false);
+    g.step(0).await;
+    g.step(1).await;
+    g.restart();
+    assert!(!g.outbox.step(&g.dest, 1_000_000).await.unwrap());
+    assert_eq!(g.hub.paths().len(), 2);
+    assert_eq!(g.view()["vmAccepted"], 0);
+    assert_eq!(g.view()["pins"]["capture-1"]["phase"], "failed");
+    assert!(g.view()["error"].as_str().unwrap().contains("No active Orbit task"));
 }

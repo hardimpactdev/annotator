@@ -85,8 +85,8 @@ final class Helper {
             guard let on = command["on"] as? Bool else { return emitError("annotate needs a boolean \"on\".") }
             on ? overlay.show() : overlay.hide()
         case "resume":
-            guard overlay.isVisible else { return }
-            overlay.resume()
+            guard let id = command["id"] as? String else { return }
+            overlay.resume(id: id)
         case let action:
             emitError("Unknown action: \(action ?? "none")")
         }
@@ -115,9 +115,10 @@ final class Helper {
                 record = try JSONSerialization.jsonObject(with: annotation.encoded())
             } catch {
                 emitError("Could not encode the annotation: \(error.localizedDescription)")
-                overlay.resume()
+                overlay.finishCapture(id: nil)
                 return
             }
+            overlay.finishCapture(id: annotation.id)
             emit([
                 "type": "selected",
                 "record": record,

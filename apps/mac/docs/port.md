@@ -57,7 +57,7 @@ Commands:
 | `requestScreenCapture` | | `CGRequestScreenCaptureAccess()`, then answer `permissions` |
 | `requestAccessibility` | | `AXIsProcessTrustedWithOptions(prompt: true)`, then answer `permissions` |
 | `annotate` | `on: bool` | map the focused window and menus, freeze the screens and show the overlay, or hide it |
-| `resume` | | the comment closed and the overlay can become key again |
+| `resume` | `id: string` | the matching editor closed. The overlay can take focus only after any pending capture finishes and no editor is open |
 
 Events:
 
@@ -162,7 +162,7 @@ Folder selection uses the host’s `NSOpenPanel`. See AGENTS.md for window decis
 - On `selected`, open the new comment above the overlay. Finish the previous
   draft in the background and save it if it has text.
 - On submit, finish the active recording, save to the outbox and hide the panel.
-  Send `resume` and keep Escape registered. Leave the editor open on failure.
+  Send `resume` with the saved record ID and keep Escape registered. Leave the editor open on failure.
 - Escape, Close and the toggle discard the active draft and end selection.
 - Queue: SSE + polling (`QueueMonitor.swift`); retry pending when reachable.
 - Menu bar: `pencil.tip.crop.circle`, with its filled variant during selection,

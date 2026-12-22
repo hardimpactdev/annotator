@@ -53,6 +53,8 @@ for line in sys.stdin:
     action = command.get('action')
     if action == 'ping': emit({'type': 'online'})
     if action == 'permissions': emit({'type': 'permissions'} | json.loads(Path(__file__).with_name('permissions.json').read_text()))
+    if action == 'resume':
+        Path(__file__).with_name('resume.json').write_text(json.dumps(command))
     if action in ('resume', 'fixture-select') or (action == 'annotate' and command.get('on')):
         record = {'id': str(uuid.uuid4()), 'comment': '', 'element': 'AXButton "Save"',
             'url': 'app://com.example.fixture', 'screenshot': 'data:image/png;base64,aGVsbG8=',
@@ -139,6 +141,7 @@ for line in sys.stdin:
             call('update_comment', id=original, text='Native bridge smoke test', excludeScreenshot=False)
             call('submit_comment', id=original)
             wait_for(lambda: call('get_state')['annotating'] and draft_id() != original)
+            assert json.loads((temp / 'resume.json').read_text()) == {'action': 'resume', 'id': original}
             call('submit_comment', id=original, text='Stale submit')
             assert call('get_state')['commentOpen']
             items = wait_for(lambda: call('get_queue'))
@@ -167,6 +170,7 @@ for line in sys.stdin:
             second = draft_id()
             call('submit_comment', id=second, text='Saved while offline')
             wait_for(lambda: call('get_state')['annotating'] and draft_id() != second)
+            assert json.loads((temp / 'resume.json').read_text()) == {'action': 'resume', 'id': second}
             wait_for(lambda: call('get_state')['pending']['count'] == 1)
             server = start_server()
             call('retry_now')

@@ -51,10 +51,9 @@ final class OverlayController {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.isVisible || self.preparing else { return }
-                let commenting = self.selection.commenting
-                self.hide()
+                self.selection.invalidateCapture()
+                self.removePanels(reason: "display-change")
                 self.show()
-                if commenting { self.selection.selected() }
             }
         }
     }
@@ -111,9 +110,13 @@ final class OverlayController {
     }
 
     func hide(reason: String = "cancel-or-release") {
+        selection.exit()
+        removePanels(reason: reason)
+    }
+
+    private func removePanels(reason: String) {
         generation += 1
         preparing = false
-        selection.exit()
         if isVisible { logOverlayRelease(reason) }
         queuedPoint = nil
         panels.forEach { $0.orderOut(nil) }
@@ -132,9 +135,12 @@ final class OverlayController {
         return stills.first { abs($0.bounds.minX - frame.minX) < 1 && abs($0.bounds.minY - frame.minY) < 1 }?.image
     }
 
-    /// Back to hovering after the comment panel closes.
-    func resume() {
-        selection.resume()
+    func finishCapture(id: String?) {
+        selection.finishCapture(id: id)
+    }
+
+    func resume(id: String) {
+        guard selection.resume(id: id), isVisible else { return }
         if case .hovering = state { mouseMoved() }
     }
 

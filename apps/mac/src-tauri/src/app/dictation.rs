@@ -317,6 +317,7 @@ pub fn command(app: &AppHandle, action: &str, args: &Value) -> Result<(), String
 fn save_active(app: &AppHandle, core: &mut Core) -> Result<(), String> {
     let d = core.comment.as_mut().unwrap();
     d.submit = false;
+    let id = d.record.id().to_owned();
     let (text, exclude) = (d.text(), d.exclude);
     core.last_target = save_comment(
         &mut core.comment,
@@ -327,7 +328,7 @@ fn save_active(app: &AppHandle, core: &mut Core) -> Result<(), String> {
         exclude,
     )?;
     panels::hide_comment(app);
-    let _ = helper::send(app, &json!({"action":"resume"}));
+    let _ = helper::send(app, &json!({"action":"resume","id":id}));
     Ok(())
 }
 

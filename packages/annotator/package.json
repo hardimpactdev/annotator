@@ -6,7 +6,7 @@
     "author": "Nick Retel",
     "repository": {
         "type": "git",
-        "url": "git+https://github.com/nckrtl/annotator.git",
+        "url": "git+https://github.com/hardimpactdev/annotator.git",
         "directory": "packages/annotator"
     },
     "bin": {

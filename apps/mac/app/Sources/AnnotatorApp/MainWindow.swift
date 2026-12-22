@@ -32,6 +32,13 @@ struct MainWindow: View {
             }.padding(.horizontal, Kit.sidebarInset)
             Spacer()
             VStack(spacing: 2) {
+                if let update = model.updater.availableUpdate {
+                    KitSidebarRow(model.updater.restarting ? "Restarting…" : "Update ready — Restart", icon: .download, count: nil, selected: false) {
+                        model.restartForUpdate()
+                    }
+                    .disabled(model.updater.restarting)
+                    .help(update.helpText)
+                }
                 row("Settings", .settings, "settings", nil)
             }.padding(Kit.sidebarInset)
         }

@@ -37,6 +37,7 @@ import AnnotatorCore
     }
     var target: JSON = .null
     var voice = Dictation()
+    var updater = UpdateWatcher()
     var demoDictation: String?
     var dictation: String { demoDictation ?? voice.phase }
     var commentError: String?
@@ -66,6 +67,7 @@ import AnnotatorCore
     func start() {
         panels = Panels(model: self); hotkeys = Hotkeys(model: self)
         if demo { Demo.populate(self); return }
+        updater.start()
         bridge.onEvent = { [weak self] event, value in self?.event(event, value) }
         do {
             let executable = Bundle.main.resourceURL!.appendingPathComponent("annotator-core")
@@ -129,6 +131,9 @@ import AnnotatorCore
     }
     func saveSettings() async {
         do { settings = try await call("save_settings", ["settings": settings]) } catch { self.error = error.localizedDescription }
+    }
+    func restartForUpdate() {
+        do { _ = try updater.restart() } catch { self.error = error.localizedDescription }
     }
     func event(_ event: String, _ value: JSON) {
         switch event {

@@ -6,6 +6,9 @@ on:
   pull_request:
   merge_group:
 
+permissions:
+  contents: read
+
 jobs:
   package:
     name: "Package: check, build and test"
@@ -100,3 +103,82 @@ jobs:
           scripts/test.sh
           scripts/build-app.sh --debug
           scripts/smoke-core.py
+
+  verdict:
+    name: Checks verdict
+    if: always()
+    needs: [package, mac]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      run_attempt: ${{ steps.verify_checks.outputs.run_attempt }}
+    steps:
+      - name: Verify all checks succeeded
+        id: verify_checks
+        env:
+          PACKAGE_RESULT: ${{ needs.package.result }}
+          MAC_RESULT: ${{ needs.mac.result }}
+        run: |
+          set -euo pipefail
+          if [[ "$PACKAGE_RESULT" != "success" || "$MAC_RESULT" != "success" ]]; then
+            echo "::error::Checks failed (package=$PACKAGE_RESULT, mac=$MAC_RESULT)"
+            exit 1
+          fi
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+  apple-signing-inputs:
+    name: Apple signing inputs
+    needs: [verdict]
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && github.repository == 'hardimpactdev/annotator'
+      && needs.verdict.result == 'success'
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/apple-signing-inputs.yml
+    secrets:
+      DESIGN_KIT_DEPLOY_KEY: ${{ secrets.DESIGN_KIT_DEPLOY_KEY }}
+
+  required:
+    name: Required checks
+    if: always()
+    needs: [package, mac, verdict, apple-signing-inputs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Verify required checks and signing inputs
+        env:
+          PACKAGE_RESULT: ${{ needs.package.result }}
+          MAC_RESULT: ${{ needs.mac.result }}
+          VERDICT_RESULT: ${{ needs.verdict.result }}
+          VERDICT_ATTEMPT: ${{ needs.verdict.outputs.run_attempt }}
+          APPLE_SIGNING_RESULT: ${{ needs.apple-signing-inputs.result }}
+          APPLE_SIGNING_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.annotator_attempt }}
+        run: |
+          set -euo pipefail
+          if [[ "$PACKAGE_RESULT" != "success" || "$MAC_RESULT" != "success" || "$VERDICT_RESULT" != "success" ]]; then
+            echo "::error::Required checks failed (package=$PACKAGE_RESULT, mac=$MAC_RESULT, verdict=$VERDICT_RESULT)"
+            exit 1
+          fi
+          if [[ "$VERDICT_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo "::error::Checks verdict ran in attempt '$VERDICT_ATTEMPT', expected '$GITHUB_RUN_ATTEMPT'"
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF" == "refs/heads/main" && "$GITHUB_REPOSITORY" == "hardimpactdev/annotator" ]]; then
+            if [[ "$APPLE_SIGNING_RESULT" != "success" ]]; then
+              echo "::error::Apple signing inputs must succeed on main pushes (got $APPLE_SIGNING_RESULT)"
+              exit 1
+            fi
+            if [[ "$APPLE_SIGNING_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+              echo "::error::Apple signing inputs ran in attempt '$APPLE_SIGNING_ATTEMPT', expected '$GITHUB_RUN_ATTEMPT'"
+              exit 1
+            fi
+          elif [[ "$APPLE_SIGNING_RESULT" != "skipped" ]]; then
+            echo "::error::Apple signing inputs must be skipped outside canonical main pushes (got $APPLE_SIGNING_RESULT)"
+            exit 1
+          fi

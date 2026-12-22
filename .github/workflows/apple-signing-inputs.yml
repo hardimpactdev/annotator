@@ -1,0 +1,653 @@
+name: Apple signing inputs
+
+# Builds, attests, and verifies the unsigned macOS `Annotator.app` signing-input artifact ONLY when
+# called by `.github/workflows/ci.yml` on a green `push` to protected `refs/heads/main` on
+# `hardimpactdev/annotator`.
+#
+# Trust and isolation boundaries (matching `hardimpactdev/orbit`'s signing-input contract):
+# - `workflow_call` only (no `push`, `pull_request`, `workflow_dispatch`, `schedule`, or tags).
+# - Every job independently requires `github.event_name == 'push' && github.ref == 'refs/heads/main'
+#   && github.repository == 'hardimpactdev/annotator'`.
+# - `build-annotator` runs on GitHub-hosted `xcode-27` (arm64 macOS 27), uses zero Apple signing
+#   identities, and checks out private `nckrtl/design-kit` via `DESIGN_KIT_DEPLOY_KEY`.
+# - `attest-annotator` (`id-token: write`, `attestations: write`) and `verify-annotator`
+#   (`attestations: read`, `actions: read`) run on GitHub-hosted `ubuntu-24.04` with NO checkout
+#   and NO secrets.
+# - The final verified artifact (`apple-signing-verified-annotator-darwin-arm64-<run_id>-<run_attempt>`)
+#   is uploaded ONLY by `verify-annotator` AFTER `gh attestation verify --deny-self-hosted-runners`
+#   and full ZIP/plist/Mach-O integrity verification succeed. Staging artifacts
+#   (`apple-signing-stage-*`) are internal handoff only and never consumed by Orbit Hub.
+
+on:
+  workflow_call:
+    secrets:
+      DESIGN_KIT_DEPLOY_KEY:
+        description: Deploy key for checking out private nckrtl/design-kit during macOS release build
+        required: true
+    outputs:
+      annotator_attempt:
+        description: Run attempt in which Verify Annotator unsigned provenance succeeded
+        value: ${{ jobs.verify-annotator.outputs.run_attempt }}
+      annotator_sha256:
+        description: SHA-256 of the verified unsigned Annotator ZIP
+        value: ${{ jobs.verify-annotator.outputs.zip_sha256 }}
+      annotator_artifact_id:
+        description: Artifact ID of the verified Annotator signing input
+        value: ${{ jobs.verify-annotator.outputs.artifact_id }}
+      annotator_artifact_name:
+        description: Artifact name of the verified Annotator signing input
+        value: ${{ jobs.verify-annotator.outputs.artifact_name }}
+      annotator_artifact_digest:
+        description: Immutable GitHub Actions artifact digest of the verified Annotator signing input
+        value: ${{ jobs.verify-annotator.outputs.artifact_digest }}
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build-annotator:
+    name: Build Annotator unsigned (macos-arm64)
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && github.repository == 'hardimpactdev/annotator'
+    runs-on: xcode-27
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      run_attempt: ${{ steps.version.outputs.run_attempt }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          persist-credentials: false
+
+      - name: Check out DesignKit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: nckrtl/design-kit
+          ssh-key: ${{ secrets.DESIGN_KIT_DEPLOY_KEY }}
+          persist-credentials: false
+          path: design-kit
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+
+      - name: Runner and version
+        id: version
+        run: |
+          set -euo pipefail
+          [ "$(uname -m)" = arm64 ] || { echo "::error::not an arm64 runner"; exit 1; }
+          sw_vers; swift --version; rustc --version
+          version="$(/usr/bin/python3 -I -c 'import json; print(json.load(open("apps/mac/package.json"))["version"])')"
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
+            || { echo "::error::invalid Annotator version: $version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Package unsigned Annotator.app ZIP
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          DESIGN_KIT_PATH: ${{ github.workspace }}/design-kit/DesignKit
+        run: |
+          set -euo pipefail
+          zip_name="annotator-$VERSION-macos-arm64-unsigned.zip"
+          rm -rf apps/mac/dist/unsigned
+          mkdir -p apps/mac/dist/unsigned
+          apps/mac/scripts/bundle-unsigned.sh \
+            --version "$VERSION" \
+            --commit "$GITHUB_SHA" \
+            --zip "apps/mac/dist/unsigned/$zip_name"
+          actual="$(find apps/mac/dist/unsigned -mindepth 1 -maxdepth 1 -type f -exec basename {} \; | LC_ALL=C sort)"
+          want="$(printf '%s\n%s.sha256\n' "$zip_name" "$zip_name" | LC_ALL=C sort)"
+          [ "$actual" = "$want" ] || { echo "::error::unexpected staged Annotator files: $actual"; exit 1; }
+          if find apps/mac/dist/unsigned -mindepth 1 \! -type f | grep -q .; then
+            echo "::error::non-regular entries in apps/mac/dist/unsigned"
+            exit 1
+          fi
+
+      - name: Upload staged Annotator unsigned app
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apple-signing-stage-annotator-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: apps/mac/dist/unsigned/
+          if-no-files-found: error
+          retention-days: 1
+
+  attest-annotator:
+    name: Attest Annotator unsigned provenance
+    needs: build-annotator
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && github.repository == 'hardimpactdev/annotator'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    outputs:
+      run_attempt: ${{ steps.same_attempt.outputs.run_attempt }}
+    steps:
+      - name: Require same run attempt
+        id: same_attempt
+        env:
+          BUILD_ATTEMPT: ${{ needs.build-annotator.outputs.run_attempt }}
+        run: |
+          set -euo pipefail
+          if [[ "$BUILD_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            msg="Partial workflow rerun refused in Attest Annotator unsigned provenance (build attempt '${BUILD_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT'). Run a full workflow rerun ('Re-run all jobs') to rebuild, re-attest, and re-verify in one attempt."
+            echo "::error::$msg"
+            {
+              echo "### Partial Workflow Rerun Refused"
+              echo "$msg"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Download staged Annotator unsigned app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: apple-signing-stage-annotator-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: unsigned
+
+      - name: Check staged Annotator archive
+        env:
+          VERSION: ${{ needs.build-annotator.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
+            || { echo "::error::invalid Annotator version: $VERSION"; exit 1; }
+          zip_name="annotator-$VERSION-macos-arm64-unsigned.zip"
+          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)"
+          want="$(printf '%s\n%s.sha256\n' "$zip_name" "$zip_name" | LC_ALL=C sort)"
+          [ "$actual" = "$want" ] || { echo "::error::unexpected staged Annotator files: $actual"; exit 1; }
+          if find unsigned -mindepth 1 \! -type f | grep -q .; then
+            echo "::error::non-regular entries in unsigned/"
+            exit 1
+          fi
+          (cd unsigned && sha256sum -c "${zip_name}.sha256")
+
+      - name: Attest Annotator unsigned archive
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: unsigned/annotator-${{ needs.build-annotator.outputs.version }}-macos-arm64-unsigned.zip
+
+  verify-annotator:
+    name: Verify Annotator unsigned provenance
+    needs: [build-annotator, attest-annotator]
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && github.repository == 'hardimpactdev/annotator'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      attestations: read
+      actions: read
+    outputs:
+      run_attempt: ${{ steps.same_attempt.outputs.run_attempt }}
+      artifact_name: ${{ steps.confirm_artifact.outputs.artifact_name }}
+      artifact_id: ${{ steps.confirm_artifact.outputs.artifact_id }}
+      artifact_digest: ${{ steps.confirm_artifact.outputs.artifact_digest }}
+      zip_sha256: ${{ steps.verify.outputs.zip_sha256 }}
+    steps:
+      - name: Require same run attempt
+        id: same_attempt
+        env:
+          BUILD_ATTEMPT: ${{ needs.build-annotator.outputs.run_attempt }}
+          ATTEST_ATTEMPT: ${{ needs.attest-annotator.outputs.run_attempt }}
+        run: |
+          set -euo pipefail
+          if [[ "$BUILD_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" || "$ATTEST_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            msg="Partial workflow rerun refused in Verify Annotator unsigned provenance (build attempt '${BUILD_ATTEMPT:-missing}', attest attempt '${ATTEST_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT'). Run a full workflow rerun ('Re-run all jobs') to rebuild, re-attest, and re-verify in one attempt."
+            echo "::error::$msg"
+            {
+              echo "### Partial Workflow Rerun Refused"
+              echo "$msg"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Download staged Annotator unsigned app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: apple-signing-stage-annotator-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: verified
+
+      - name: Verify Annotator provenance and bundle
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build-annotator.outputs.version }}
+          TARGET: annotator-darwin-arm64
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
+            || { echo "::error::invalid Annotator version: $VERSION"; exit 1; }
+          zip_name="annotator-$VERSION-macos-arm64-unsigned.zip"
+          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)"
+          want="$(printf '%s\n%s.sha256\n' "$zip_name" "$zip_name" | LC_ALL=C sort)"
+          [ "$actual" = "$want" ] || { echo "::error::unexpected files in verified/: $actual"; exit 1; }
+          if find verified -mindepth 1 \! -type f | grep -q .; then
+            echo "::error::non-regular entries in verified/"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/attestations"
+          gh attestation verify "verified/$zip_name" \
+            --repo hardimpactdev/annotator \
+            --signer-workflow hardimpactdev/annotator/.github/workflows/apple-signing-inputs.yml \
+            --source-ref refs/heads/main \
+            --source-digest "$GITHUB_SHA" \
+            --deny-self-hosted-runners \
+            --format json > "$RUNNER_TEMP/attestations/$zip_name.json"
+          python3 -I - "$zip_name" <<'PY'
+          import hashlib, json, os, plistlib, stat, struct, sys, zipfile
+          from pathlib import Path
+
+          zip_name = sys.argv[1]
+          repo = "hardimpactdev/annotator"
+          sha = os.environ["GITHUB_SHA"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          run_attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+          version = os.environ["VERSION"]
+          expected_invocation = f"https://github.com/{repo}/actions/runs/{run_id}/attempts/{run_attempt}"
+          expected_signer = f"https://github.com/{repo}/.github/workflows/apple-signing-inputs.yml@refs/heads/main"
+          expected_config = f"https://github.com/{repo}/.github/workflows/ci.yml@refs/heads/main"
+          att_dir = Path(os.environ["RUNNER_TEMP"]) / "attestations"
+
+          zip_path = Path("verified") / zip_name
+          sha_path = Path("verified") / f"{zip_name}.sha256"
+          h = hashlib.sha256()
+          with zip_path.open("rb") as fh:
+              magic = fh.read(4)
+              if magic != b"PK\x03\x04":
+                  raise SystemExit(f"{zip_name}: missing ZIP local header magic")
+              h.update(magic)
+              for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                  h.update(chunk)
+          zip_digest = h.hexdigest()
+
+          expected_sidecar = f"{zip_digest}  {zip_name}\n"
+          actual_sidecar = sha_path.read_text(encoding="utf-8")
+          if actual_sidecar != expected_sidecar:
+              raise SystemExit(
+                  f"{zip_name}: .sha256 sidecar mismatch (expected {expected_sidecar!r}, got {actual_sidecar!r})"
+              )
+
+          results = json.loads((att_dir / f"{zip_name}.json").read_text(encoding="utf-8"))
+          if not isinstance(results, list) or not results:
+              raise SystemExit(f"{zip_name}: empty attestation verification output")
+          matched = False
+          for entry in results:
+              vr = entry.get("verificationResult") or {}
+              cert = (vr.get("signature") or {}).get("certificate") or {}
+              stmt = vr.get("statement") or {}
+              wf = (((stmt.get("predicate") or {}).get("buildDefinition") or {}).get("externalParameters") or {}).get("workflow") or {}
+              subjects = stmt.get("subject") or []
+              cert_ok = (
+                  cert.get("sourceRepositoryURI") == f"https://github.com/{repo}"
+                  and cert.get("sourceRepositoryRef") == "refs/heads/main"
+                  and cert.get("sourceRepositoryDigest") == sha
+                  and cert.get("runnerEnvironment") == "github-hosted"
+                  and cert.get("buildSignerURI") == expected_signer
+                  and cert.get("buildConfigURI") == expected_config
+                  and cert.get("runInvocationURI") == expected_invocation
+              )
+              wf_ok = (
+                  wf.get("repository") == f"https://github.com/{repo}"
+                  and wf.get("path") == ".github/workflows/ci.yml"
+                  and wf.get("ref") == "refs/heads/main"
+              )
+              subj_ok = any(
+                  isinstance(s, dict)
+                  and s.get("name") == zip_name
+                  and (s.get("digest") or {}).get("sha256") == zip_digest
+                  for s in subjects
+              )
+              if cert_ok and wf_ok and subj_ok:
+                  matched = True
+                  break
+          if not matched:
+              raise SystemExit(
+                  f"{zip_name}: no verified attestation matched exact repo/workflow/main/sha/run/attempt/subject "
+                  f"(expected {expected_invocation}; partial reruns fail closed—run a full workflow rerun 'Re-run all jobs')"
+              )
+
+          ALLOWED_EXECUTABLES = {
+              "Annotator.app/Contents/MacOS/Annotator",
+              "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/MacOS/annotator-native",
+              "Annotator.app/Contents/Resources/annotator-core",
+          }
+          REQUIRED_FILES = ALLOWED_EXECUTABLES | {
+              "Annotator.app/Contents/Info.plist",
+              "Annotator.app/Contents/Resources/Annotator.icns",
+              "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/Info.plist",
+              "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/Resources/Annotator.icns",
+          }
+          ALLOWED_NESTED_APP = "Annotator.app/Contents/Helpers/AnnotatorNative.app"
+          FORBIDDEN_BUNDLE_SUFFIXES = (
+              ".app", ".xpc", ".framework", ".appex", ".plugin", ".kext", ".qlgenerator", ".mdimporter",
+          )
+          FORBIDDEN_NATIVE_SUFFIXES = (".dylib", ".so", ".node", ".exe", ".dll")
+
+          def is_arm64_mh_execute(data: bytes) -> bool:
+              if len(data) < 16:
+                  return False
+              magic, cputype, _cpusubtype, filetype = struct.unpack_from("<IIII", data, 0)
+              return magic == 0xFEEDFACF and cputype == 0x0100000C and filetype == 2
+
+          def is_macho_header(data: bytes) -> bool:
+              if len(data) < 4:
+                  return False
+              magic = struct.unpack_from(">I", data, 0)[0]
+              if magic in (0xFEEDFACE, 0xCEFAEDFE, 0xFEEDFACF, 0xCFFAEDFE, 0xCAFEBABF, 0xBFBAFECA):
+                  return True
+              if magic == 0xCAFEBABE and len(data) >= 8:
+                  return 1 <= struct.unpack_from(">I", data, 4)[0] <= 32
+              if magic == 0xBEBAFECA and len(data) >= 8:
+                  return 1 <= struct.unpack_from("<I", data, 4)[0] <= 32
+              return False
+
+          with zipfile.ZipFile(zip_path) as zf:
+              infos = zf.infolist()
+              seen_lower = set()
+              files_seen = set()
+              app_macos_entries = set()
+              helper_macos_entries = set()
+
+              for zi in infos:
+                  name = zi.filename
+                  if not name or name.startswith("/") or "\\" in name:
+                      raise SystemExit(f"{zip_name}: unsafe ZIP entry path {name!r}")
+                  if any(ord(ch) <= 0x1F or ord(ch) == 0x7F for ch in name):
+                      raise SystemExit(f"{zip_name}: control character in ZIP entry path {name!r}")
+                  norm = name.rstrip("/")
+                  parts = norm.split("/")
+                  if any(p in ("", ".", "..") for p in parts):
+                      raise SystemExit(f"{zip_name}: traversal or empty segment in ZIP entry {name!r}")
+                  if parts[0] != "Annotator.app":
+                      raise SystemExit(f"{zip_name}: unexpected top-level entry {name!r}")
+                  if any(p in ("__MACOSX", ".DS_Store", "_CodeSignature", "embedded.provisionprofile") or p.startswith("._") for p in parts):
+                      raise SystemExit(f"{zip_name}: disallowed metadata/signature/provisioning entry {name!r}")
+
+                  lower = norm.lower()
+                  if lower in seen_lower:
+                      raise SystemExit(f"{zip_name}: APFS case-colliding ZIP entry {name!r}")
+                  seen_lower.add(lower)
+
+                  unix_mode = (zi.external_attr >> 16) & 0xFFFF
+                  kind = stat.S_IFMT(unix_mode)
+                  if kind not in (0, stat.S_IFREG, stat.S_IFDIR):
+                      raise SystemExit(f"{zip_name}: unsupported file type {oct(kind)} in unsigned archive: {name!r}")
+                  if kind != 0:
+                      if name.endswith("/") and kind != stat.S_IFDIR:
+                          raise SystemExit(f"{zip_name}: directory entry {name!r} has non-directory mode {oct(kind)}")
+                      if not name.endswith("/") and kind != stat.S_IFREG:
+                          raise SystemExit(f"{zip_name}: file entry {name!r} has non-regular mode {oct(kind)}")
+
+                  dir_depth = len(parts) if name.endswith("/") else len(parts) - 1
+                  for i in range(2, len(parts) + 1):
+                      anc_parts = parts[:i]
+                      anc_path = "/".join(anc_parts)
+                      anc_last = anc_parts[-1].lower()
+                      if anc_path == ALLOWED_NESTED_APP and i <= dir_depth:
+                          continue
+                      if any(anc_last.endswith(ext) for ext in FORBIDDEN_BUNDLE_SUFFIXES):
+                          raise SystemExit(f"{zip_name}: disallowed nested bundle path {anc_path!r} (from {name!r})")
+                      if anc_last.endswith(".bundle") and not (
+                          i <= dir_depth
+                          and len(anc_parts) == 4
+                          and anc_parts[:3] == ["Annotator.app", "Contents", "Resources"]
+                      ):
+                          raise SystemExit(f"{zip_name}: disallowed .bundle location {anc_path!r} (from {name!r})")
+
+                  perm = stat.S_IMODE(unix_mode)
+                  if name.endswith("/"):
+                      if (perm & 0o7022) != 0:
+                          raise SystemExit(f"{zip_name}: disallowed directory mode {oct(perm)} on {name!r}")
+                      continue
+
+                  files_seen.add(name)
+                  if name.startswith("Annotator.app/Contents/MacOS/"):
+                      app_macos_entries.add(name[len("Annotator.app/Contents/MacOS/"):])
+                  elif name.startswith(f"{ALLOWED_NESTED_APP}/Contents/MacOS/"):
+                      helper_macos_entries.add(name[len(f"{ALLOWED_NESTED_APP}/Contents/MacOS/"):])
+
+                  if name in (
+                      "Annotator.app/Contents/Resources/Assets.car",
+                      "Annotator.app/Contents/Resources/icon.icns",
+                      f"{ALLOWED_NESTED_APP}/Contents/Resources/Assets.car",
+                      f"{ALLOWED_NESTED_APP}/Contents/Resources/icon.icns",
+                  ):
+                      raise SystemExit(f"{zip_name}: disallowed icon/asset-catalog resource {name!r}")
+
+                  data = zf.read(zi)
+                  if name in ALLOWED_EXECUTABLES:
+                      if not is_arm64_mh_execute(data):
+                          raise SystemExit(f"{zip_name}: {name} is not a thin arm64 MH_EXECUTE Mach-O binary")
+                      if perm != 0o755:
+                          raise SystemExit(f"{zip_name}: {name} must have mode 0755, got {oct(perm)}")
+                  else:
+                      if (perm & 0o7133) != 0:
+                          raise SystemExit(f"{zip_name}: disallowed mode {oct(perm)} on non-executable file {name!r}")
+                      if is_macho_header(data):
+                          raise SystemExit(f"{zip_name}: unexpected Mach-O binary {name!r}")
+                      if data[:4] == b"\x7fELF":
+                          raise SystemExit(f"{zip_name}: unexpected ELF binary {name!r}")
+                      if any(lower.endswith(ext) for ext in FORBIDDEN_NATIVE_SUFFIXES):
+                          raise SystemExit(f"{zip_name}: unexpected native library/binary {name!r}")
+                      if data[:2] == b"#!":
+                          raise SystemExit(f"{zip_name}: unexpected executable script (#!) {name!r}")
+
+              missing = REQUIRED_FILES - files_seen
+              if missing:
+                  raise SystemExit(f"{zip_name}: missing required files: {sorted(missing)}")
+              if app_macos_entries != {"Annotator"}:
+                  raise SystemExit(
+                      f"{zip_name}: expected exact Contents/MacOS entries ['Annotator'], got {sorted(app_macos_entries)}"
+                  )
+              if helper_macos_entries != {"annotator-native"}:
+                  raise SystemExit(
+                      f"{zip_name}: expected exact helper Contents/MacOS entries ['annotator-native'], got {sorted(helper_macos_entries)}"
+                  )
+
+              app_icon = zf.read("Annotator.app/Contents/Resources/Annotator.icns")
+              helper_icon = zf.read(f"{ALLOWED_NESTED_APP}/Contents/Resources/Annotator.icns")
+              if not app_icon or not app_icon.startswith(b"icns") or app_icon != helper_icon:
+                  raise SystemExit(f"{zip_name}: invalid or mismatched Annotator.icns")
+
+              info = plistlib.loads(zf.read("Annotator.app/Contents/Info.plist"))
+              if (
+                  info.get("CFBundleIdentifier") != "com.nckrtl.annotator"
+                  or info.get("CFBundleExecutable") != "Annotator"
+                  or info.get("CFBundleName") != "Annotator"
+                  or info.get("CFBundleDisplayName") != "Annotator"
+                  or info.get("CFBundlePackageType") != "APPL"
+                  or info.get("CFBundleShortVersionString") != version
+                  or info.get("AnnotatorCommit") != sha
+                  or info.get("CFBundleIconFile") != "Annotator"
+                  or "CFBundleIconName" in info
+                  or info.get("LSUIElement") is not True
+              ):
+                  raise SystemExit(f"{zip_name}: app Info.plist metadata mismatch")
+
+              helper_info = plistlib.loads(zf.read(f"{ALLOWED_NESTED_APP}/Contents/Info.plist"))
+              if (
+                  helper_info.get("CFBundleIdentifier") != "com.nckrtl.annotator.native"
+                  or helper_info.get("CFBundleExecutable") != "annotator-native"
+                  or helper_info.get("CFBundleName") != "Annotator Capture"
+                  or helper_info.get("CFBundlePackageType") != "APPL"
+                  or helper_info.get("CFBundleIconFile") != "Annotator"
+                  or "CFBundleIconName" in helper_info
+                  or helper_info.get("LSUIElement") is not True
+              ):
+                  raise SystemExit(f"{zip_name}: helper Info.plist metadata mismatch")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"zip_name={zip_name}\n")
+              out.write(f"zip_sha256={zip_digest}\n")
+              out.write(f"zip_bytes={zip_path.stat().st_size}\n")
+          PY
+
+      - name: Upload verified Annotator signing input
+        id: upload_verified
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apple-signing-verified-annotator-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: verified/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Confirm verified Annotator artifact record
+        id: confirm_artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: apple-signing-verified-annotator-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          ARTIFACT_ID: ${{ steps.upload_verified.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.upload_verified.outputs.artifact-digest }}
+          ZIP_NAME: ${{ steps.verify.outputs.zip_name }}
+          ZIP_SHA256: ${{ steps.verify.outputs.zip_sha256 }}
+          ZIP_BYTES: ${{ steps.verify.outputs.zip_bytes }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "::error::missing numeric artifact-id"; exit 1; }
+          [[ "$ARTIFACT_DIGEST" =~ ^(sha256:)?[0-9a-f]{64}$ ]] || { echo "::error::missing sha256 artifact-digest: $ARTIFACT_DIGEST"; exit 1; }
+          ARTIFACT_DIGEST="sha256:${ARTIFACT_DIGEST#sha256:}"
+          python3 -I - <<'PY'
+          import json, os, re, subprocess
+
+          artifact_id = int(os.environ["ARTIFACT_ID"])
+          artifact_name = os.environ["ARTIFACT_NAME"]
+          artifact_digest = os.environ["ARTIFACT_DIGEST"]
+          run_id = int(os.environ["GITHUB_RUN_ID"])
+          sha = os.environ["GITHUB_SHA"]
+
+          backoff_seconds = ("0.5", "1", "2", "4", "8")
+          max_attempts = len(backoff_seconds) + 1
+          retry_idx = 0
+
+          def pause_for_visibility(reason: str) -> None:
+              global retry_idx
+              if retry_idx >= len(backoff_seconds):
+                  raise SystemExit(f"{reason} after {max_attempts} attempts")
+              delay = backoff_seconds[retry_idx]
+              retry_idx += 1
+              print(f"::notice::{reason} (attempt {retry_idx}/{max_attempts}); retrying in {delay}s")
+              subprocess.run(["sleep", delay], check=True)
+
+          while True:
+              proc = subprocess.run(
+                  ["gh", "api", "-i", f"repos/hardimpactdev/annotator/actions/artifacts/{artifact_id}"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              first_line = (proc.stdout.splitlines() or [""])[0]
+              status_match = re.match(r"^HTTP/[0-9.]+ ([0-9]{3})\b", first_line)
+              status = int(status_match.group(1)) if status_match else None
+              if proc.returncode != 0 and status == 404:
+                  pause_for_visibility(
+                      f"Artifact {artifact_id} ({artifact_name}) metadata transiently returned HTTP 404"
+                  )
+                  continue
+              if proc.returncode != 0 or status != 200:
+                  raise SystemExit(
+                      f"Failed to read artifact {artifact_id} metadata (exit={proc.returncode}, http={status}): "
+                      f"{proc.stderr.strip() or first_line}"
+                  )
+              sep = "\r\n\r\n" if "\r\n\r\n" in proc.stdout else "\n\n"
+              if sep not in proc.stdout:
+                  raise SystemExit(f"Malformed gh api response for artifact {artifact_id}: missing header/body separator")
+              body = proc.stdout.split(sep, 1)[1]
+              try:
+                  item = json.loads(body)
+              except json.JSONDecodeError as err:
+                  raise SystemExit(f"Malformed artifact {artifact_id} metadata JSON: {err}") from err
+              if not isinstance(item, dict):
+                  raise SystemExit(f"Malformed artifact {artifact_id} metadata JSON: expected object")
+              wr = item.get("workflow_run")
+              if (
+                  not isinstance(wr, dict)
+                  or item.get("id") != artifact_id
+                  or item.get("name") != artifact_name
+                  or item.get("expired") is not False
+                  or item.get("digest") != artifact_digest
+                  or wr.get("id") != run_id
+                  or wr.get("head_sha") != sha
+                  or wr.get("head_branch") != "main"
+              ):
+                  raise SystemExit(f"Verified artifact record mismatch: {item}")
+              break
+
+          while True:
+              proc = subprocess.run(
+                  [
+                      "gh",
+                      "api",
+                      "--paginate",
+                      f"repos/hardimpactdev/annotator/actions/runs/{run_id}/artifacts?per_page=100",
+                      "--slurp",
+                  ],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  if "(HTTP 404)" in proc.stderr:
+                      pause_for_visibility(
+                          f"Run {run_id} artifacts list transiently returned HTTP 404 for {artifact_name}"
+                      )
+                      continue
+                  raise SystemExit(
+                      f"Failed to list run {run_id} artifacts (exit={proc.returncode}): {proc.stderr.strip()}"
+                  )
+              try:
+                  pages = json.loads(proc.stdout)
+              except json.JSONDecodeError as err:
+                  raise SystemExit(f"Malformed run {run_id} artifacts JSON: {err}") from err
+              if not isinstance(pages, list) or not all(
+                  isinstance(page, dict) and isinstance(page.get("artifacts"), list) for page in pages
+              ):
+                  raise SystemExit(f"Malformed run {run_id} artifacts JSON: expected list of artifact pages")
+              matches = [
+                  a for page in pages for a in page["artifacts"]
+                  if isinstance(a, dict) and a.get("name") == artifact_name
+              ]
+              if not matches:
+                  pause_for_visibility(
+                      f"Verified artifact {artifact_name} (id={artifact_id}) not yet visible in run {run_id} artifacts list"
+                  )
+                  continue
+              if (
+                  len(matches) != 1
+                  or matches[0].get("expired") is not False
+                  or matches[0].get("id") != artifact_id
+                  or matches[0].get("digest") != artifact_digest
+              ):
+                  raise SystemExit(f"Expected unique verified artifact {artifact_name} id={artifact_id}, got {matches}")
+              break
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"artifact_name={artifact_name}\n")
+              out.write(f"artifact_id={artifact_id}\n")
+              out.write(f"artifact_digest={artifact_digest}\n")
+          PY
+          {
+            echo "### Verified Annotator Signing Input"
+            echo "- Target: \`annotator-darwin-arm64\`"
+            echo "- Artifact: \`$ARTIFACT_NAME\` (id \`$ARTIFACT_ID\`, digest \`$ARTIFACT_DIGEST\`)"
+            echo "- ZIP: \`$ZIP_NAME\` ($ZIP_BYTES bytes, sha256 \`$ZIP_SHA256\`)"
+            echo "- Run: \`$GITHUB_RUN_ID\` attempt \`$GITHUB_RUN_ATTEMPT\`, commit \`$GITHUB_SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"

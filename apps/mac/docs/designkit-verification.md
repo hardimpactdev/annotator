@@ -59,8 +59,7 @@ full-screen placement were not verified. The demos validate rendering; core
 and fixture tests validate the covered workflows. Comment panels retain the
 old all-applications/all-spaces collection behavior.
 
-The app now requires macOS 26, as DesignKit does. At this verification, Mac CI
-could not check out the private DesignKit repository because `DESIGN_KIT_TOKEN`
-was absent. Local checks used the VM's authenticated DesignKit checkout.
-CI now uses `DESIGN_KIT_DEPLOY_KEY`, a read-only deploy key scoped to DesignKit,
-stored as an Annotator Actions secret and removed by checkout before build steps.
+The app and DesignKit require macOS 26. The original checks used a local
+DesignKit checkout because CI could not access the repository at the time.
+CI now checks out the public `hardimpactdev/design-kit` repository without
+a deploy key and sets `DESIGN_KIT_PATH` to its `DesignKit` package.

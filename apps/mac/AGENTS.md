@@ -126,7 +126,7 @@ Default base URL: `http://127.0.0.1:29703/annotations`, configurable in
 settings. Run a server for development with:
 
 ```bash
-npx @nckrtl/annotator serve --port 29703 --store ~/.annotator/annotations
+node ~/apps/annotator/packages/annotator/bin/serve.mjs serve --port 29703 --store ~/.annotator/annotations
 ```
 
 (The user also runs one from `~/apps/conn/apps/web` for Conn (T3 Code fork) work:
@@ -256,7 +256,7 @@ use another checkout. Do not copy its controls into this repository.
 - Overlay: keep the existing AppKit panels, hit testing, region selection and
   ScreenCaptureKit capture. Its neutral outline has a contrasting halo, so it
   stays visible on arbitrary content. It is desktop content, not a web page.
-- Browser annotation canvas: stays in the independent npm package. The Mac app
+- Browser annotation canvas: stays in the independent package. The Mac app
   only exchanges records with its HTTP server. No package imports.
 - No Mac surface is a web page, so Tauri and React are removed from the Mac app.
 - Notices always sit inside a `KitGroup`, with primary text. Only the icon

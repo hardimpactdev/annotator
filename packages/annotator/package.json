@@ -1,6 +1,7 @@
 {
     "name": "@nckrtl/annotator",
     "version": "0.3.0",
+    "private": true,
     "description": "Browser annotations with voice input and a local task server for coding agents.",
     "license": "MIT",
     "author": "Nick Retel",
@@ -36,10 +37,6 @@
             "types": "./bin/vite.d.mts",
             "import": "./bin/vite.mjs"
         }
-    },
-    "publishConfig": {
-        "access": "public",
-        "registry": "https://registry.npmjs.org/"
     },
     "scripts": {
         "build": "vp build && ANNOTATION_INJECT=1 vp build && ANNOTATION_TARGET=web-anchor vp build && tsc --emitDeclarationOnly",

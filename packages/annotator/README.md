@@ -2,13 +2,29 @@
 
 Browser annotations with voice input and a local task server for coding agents. Requires Node.js 22 or newer for the CLI.
 
-Install the toolbar in your development project:
+This package is not published to npm. Run it from a checkout of [hardimpactdev/annotator](https://github.com/hardimpactdev/annotator). The commands below assume the checkout is at `~/apps/annotator`, the path the Mac app uses, and run from its root.
+
+Build the package once, and again after you pull changes:
 
 ```sh
-npm install --save-dev @nckrtl/annotator
+bun install --frozen-lockfile
+bun run build
 ```
 
-Mount it once from your browser entry point:
+Start the local server:
+
+```sh
+node packages/annotator/bin/serve.mjs serve
+```
+
+`bun packages/annotator/bin/serve.mjs serve` works too. The Mac app runs `node ~/apps/annotator/packages/annotator/bin/serve.mjs start` with `--state`, `--port 29703` and `--store`; see [Local annotation server](#local-annotation-server).
+
+To use the toolbar in your development project, choose one:
+
+- Load the overlay from the running server: `<script src="http://127.0.0.1:<port>/inject.js"></script>`. See [Serving the overlay and queue agents](#serving-the-overlay-and-queue-agents).
+- Add the checkout as a local dependency in your project's `package.json`: `"@nckrtl/annotator": "file:../annotator/packages/annotator"`. Build the package first; the imports point to `dist`. Run your install again after you rebuild.
+
+Then mount it once from your browser entry point:
 
 ```ts
 import { mountAnnotation } from "@nckrtl/annotator";
@@ -17,7 +33,7 @@ const annotator = mountAnnotation();
 // Call annotator.destroy() when tearing down the host application.
 ```
 
-Start the local server with `npx @nckrtl/annotator serve`, then open the toolbar settings, choose **Local server**, paste the printed URL, and save. A host can pass the URL instead: `mountAnnotation({ serverUrl: "http://127.0.0.1:29703/annotations" })`.
+Open the toolbar settings, choose **Local server**, paste the URL that `serve` printed, and save. A host can pass the URL instead: `mountAnnotation({ serverUrl: "http://127.0.0.1:29703/annotations" })`.
 
 ## Options
 
@@ -57,13 +73,13 @@ The page passes only the action, never a URL. The host decides where the request
 
 ## Local annotation server
 
-Run `npx @nckrtl/annotator serve` and choose **Local server** in **Delivery mode**, and paste the printed annotation URL into **Annotation server URL** in the toolbar settings. The URL is remembered for the tab across refreshes. A failed submission can be retried manually while cached; it never falls back to another delivery mode. In server mode, the next successful list removes cached records not present on the server.
+Run `node packages/annotator/bin/serve.mjs serve` and choose **Local server** in **Delivery mode**, and paste the printed annotation URL into **Annotation server URL** in the toolbar settings. The URL is remembered for the tab across refreshes. A failed submission can be retried manually while cached; it never falls back to another delivery mode. In server mode, the next successful list removes cached records not present on the server.
 
 The server binds to `127.0.0.1` on a random available port. Use `--port 29703` for a fixed port. Use `--host` without an IP to bind to `0.0.0.0`; the printed URL then uses the machine's first network address. Each server has a separate port and store. The URL is `http://127.0.0.1:<port>/annotations`. A page on this machine (`localhost`, a `127.x.x.x` address or `[::1]`) can connect directly. For a page on another domain, add `--allow-origin` with its exact origin (for example `--allow-origin https://app.test`), or use the Vite bridge below. Local-network browser permission may be required. On mobile, loopback refers to the phone, not the development machine.
 
-To run the server in the background, use `npx @nckrtl/annotator start --state storage/annotator.json`. It returns when the server answers and prints the state as JSON: PID, port, URL, skill URL, and store. `status --state FILE` reports whether that server runs and removes a state file left by a crashed server. `stop --state FILE` stops it with SIGTERM, so the store closes cleanly; it never signals a process that does not answer as the annotation server. Output goes to a `.log` file next to the state file. `serve --state FILE` writes the same file for a foreground server.
+To run the server in the background, use `node packages/annotator/bin/serve.mjs start --state storage/annotator.json`. It returns when the server answers and prints the state as JSON: PID, port, URL, skill URL, and store. `status --state FILE` reports whether that server runs and removes a state file left by a crashed server. `stop --state FILE` stops it with SIGTERM, so the store closes cleanly; it never signals a process that does not answer as the annotation server. Output goes to a `.log` file next to the state file. `serve --state FILE` writes the same file for a foreground server.
 
-By default, annotations are saved in a new temporary directory printed at startup. To resume them later, run `npx @nckrtl/annotator serve --store /path/to/session`. If the port changes after restarting, paste the new URL into settings.
+By default, annotations are saved in a new temporary directory printed at startup. To resume them later, run `node packages/annotator/bin/serve.mjs serve --store /path/to/session`. If the port changes after restarting, paste the new URL into settings.
 
 Each annotation has one JSON file. Its directory matches its state:
 
@@ -109,20 +125,24 @@ When the browser runs on a different machine, its loopback address does not reac
 
 ## Use an MCP client
 
-Start the local server first. For automatic discovery, run `npx @nckrtl/annotator serve --state "$HOME/.annotator/server-local.json"`. Configure your MCP client to launch the installed `annotator-mcp` command over stdio. To select a specific queue, pass the printed URL:
+Start the local server first. For automatic discovery, run `node packages/annotator/bin/serve.mjs serve --state "$HOME/.annotator/server-local.json"`. Configure your MCP client to launch `bin/mcp.mjs` from the checkout with Node.js over stdio. Use the absolute path. To select a specific queue, pass the printed URL:
 
 ```json
 {
     "mcpServers": {
         "annotator": {
-            "command": "annotator-mcp",
-            "args": ["--url", "http://127.0.0.1:29703/annotations"]
+            "command": "node",
+            "args": [
+                "/path/to/annotator/packages/annotator/bin/mcp.mjs",
+                "--url",
+                "http://127.0.0.1:29703/annotations"
+            ]
         }
     }
 }
 ```
 
-The adapter uses `--url`, then `ANNOTATOR_SERVER_URL`, then the single live loopback server in `~/.annotator/server-*.json`. It only calls the server over HTTP. Use the same package version for both processes.
+The adapter uses `--url`, then `ANNOTATOR_SERVER_URL`, then the single live loopback server in `~/.annotator/server-*.json`. It only calls the server over HTTP. Run both processes from the same checkout.
 
 - `annotations_list` filters by `status` and `project`. `annotations_get` takes an `id`. Screenshots are omitted unless you set `includeScreenshots` on list or `includeScreenshot` on get.
 - `annotations_claim` accepts an optional `id` or takes the next eligible record. Both list and claim match `project` exactly. They check `native.project` for Mac captures, then fall back to `project` and finally `metadata.project`. An empty queue returns `null`.
@@ -197,7 +217,7 @@ the host is removed. Only mount one annotation integration per page.
 
 ## Serving the overlay and queue agents
 
-`GET /health` returns `{ok: true, service: "@nckrtl/annotator"}` without reading the annotation store. Lifecycle commands and the Vite bridge use it to identify the server. `GET /inject.js` serves the installed package's `dist/inject.js`; hosts can load the overlay from the same server and version rather than bundle a copy. A reverse proxy can publish the server under a path, for example `/__annotate`.
+`GET /health` returns `{ok: true, service: "@nckrtl/annotator"}` without reading the annotation store. Lifecycle commands and the Vite bridge use it to identify the server. `GET /inject.js` serves the checkout's built `dist/inject.js`; hosts can load the overlay from the same server and version rather than bundle a copy. A reverse proxy can publish the server under a path, for example `/__annotate`.
 
 A page on another domain cannot use the server by default; pages on this machine can. Pass `--allow-origin ORIGIN` once for each other browser origin, for example the site origin and an app scheme such as `app://host`. The allow-list applies to reads, writes, event streams, and DELETE, including preflight requests. Requests from other origins receive 403. Requests without an Origin header remain available to agents. Same-origin browser requests remain available. Private-network preflights are accepted only for an allowed origin. Any page may load `/inject.js`; it holds no data. The Vite bridge needs no allow-list entry because it forwards requests from the development server. To prevent DNS rebinding, the server answers only requests addressed to an IP address or to `localhost`; the port does not matter, so port forwards and tunnels work. To reach it by a name, such as the machine's host name or a reverse proxy that keeps its own Host, pass `--allow-host NAME`.
 

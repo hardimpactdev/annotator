@@ -14,7 +14,7 @@ struct SettingsPage: View {
         if ProcessorSetting.id(model.settings) == ProcessorSetting.local {
             return "Local keeps comments in the annotation server above. Agents claim them over MCP."
         }
-        return "Orbit resolves each capture's project and sends batches to Hub. Orbit Gateway knows this Mac by its WireGuard identity, so no token is stored."
+        return "Orbit sends Commander captures to their thread and batches other captures by project. Orbit Gateway knows this Mac by its WireGuard identity, so no token is stored."
     }
     var body: some View {
         ScrollView {

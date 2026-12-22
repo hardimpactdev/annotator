@@ -57,6 +57,7 @@ struct AnnotationList: View {
     @State private var deleteMarked = false
     @State private var deleting: String?
     var body: some View {
+        let pins = model.state["delivery"]["pins"]
         ScrollViewReader { proxy in
             KitScrollView {
                 LazyVStack(spacing: 2) {
@@ -72,7 +73,7 @@ struct AnnotationList: View {
                             .frame(maxWidth: .infinity).padding(.vertical, 70)
                     }
                     ForEach(model.filtered, id: \.self) { item in
-                        let pin = model.state["delivery"]["pins"][item["id"].string]
+                        let pin = pins[item["id"].string]
                         let app = item["native"]["app"]["name"].string
                         let subtitle = pin == .null ? (app.isEmpty ? item["pathname"].string : app) : AnnotationCollection.deliveryTitle(pin)
                         EntryListRow(title: item["comment"].string, subtitle: subtitle, selected: model.selected == item["id"].string || model.marked.contains(item["id"].string)) {

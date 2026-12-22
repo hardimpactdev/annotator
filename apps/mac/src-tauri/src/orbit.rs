@@ -1,4 +1,5 @@
 //! Orbit uses WireGuard on the host and the Orbit services door in a guest.
+pub mod direct;
 pub mod vm;
 use crate::processor::*;
 use base64::Engine;
@@ -385,6 +386,8 @@ impl AnnotationProcessor for Orbit {
         })
     }
 
+    // Only batches frozen before direct delivery can still upload owned captures here.
+    // Keep their original intake body and idempotency key on replay.
     fn upload<'a>(&'a self, destination: &'a Destination, capture: &'a Capture) -> Response<'a, String> {
         Box::pin(async move {
             let record = &capture.record;

@@ -2,7 +2,8 @@
 //! immutable capture files live outside the legacy retry directory, so no recovery
 //! path can mistake a remote pin for work intended for a local agent.
 use crate::annotations::{is_valid_id, without_screenshot, Item};
-use crate::orbit::vm::{self, Delivery, Door};
+use crate::orbit::direct::{Delivery, Hub};
+use crate::orbit::vm::{self, Door};
 use crate::orbit::ORBIT;
 use crate::pending::{durable_write, PendingStore};
 use crate::processor::*;
@@ -14,7 +15,7 @@ use std::sync::Mutex;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-const VM_UPLOAD_RETRIES: u32 = 3;
+const DIRECT_UPLOAD_RETRIES: u32 = 3;
 const DONE_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 pub fn now() -> i64 {
@@ -97,6 +98,8 @@ struct Batch {
     remote: Option<Status>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vm: Option<Delivery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thread: Option<Delivery>,
     done_at: Option<i64>,
     #[serde(default)]
     releasing: bool,
@@ -125,8 +128,21 @@ impl Batch {
             error: None,
             remote: None,
             vm: None,
+            thread: None,
             done_at: None,
             releasing: false,
+        }
+    }
+
+    fn direct(&self) -> Option<&Delivery> {
+        self.vm.as_ref().or(self.thread.as_ref())
+    }
+
+    fn advance(&mut self, delivery: Delivery) {
+        if self.vm.is_some() {
+            self.vm = Some(delivery);
+        } else {
+            self.thread = Some(delivery);
         }
     }
 
@@ -134,12 +150,18 @@ impl Batch {
         !self.releasing && self.phase == Phase::HeldBatching && &self.project == project
     }
 
+    // Neither local reservation nor target resolution can have created a Hub annotation.
+    fn can_enter_vm(&self) -> bool {
+        matches!(self.resume.unwrap_or(self.phase), Phase::Saved | Phase::Resolving)
+            && matches!(self.thread, None | Some(Delivery::Intake))
+    }
+
     // The guest door owns VM deliveries across changes to either host URL.
     fn matches_destination(&self, destination: &Destination, guest: bool) -> bool {
         if self.vm.is_some() {
             guest
         } else {
-            self.project.destination == *destination
+            self.project.destination == *destination && (!guest || self.thread.is_none() || self.can_enter_vm())
         }
     }
 
@@ -151,7 +173,7 @@ impl Batch {
     }
 
     fn done(&self) -> bool {
-        matches!(self.vm, Some(Delivery::Accepted)) || self.remote.as_ref().is_some_and(|s| s.state == RemoteState::Done)
+        matches!(self.direct(), Some(Delivery::Accepted)) || self.remote.as_ref().is_some_and(|s| s.state == RemoteState::Done)
     }
 
     fn schedule(&mut self, timing: &Timing) {
@@ -203,9 +225,56 @@ struct Journal {
     batches: Vec<Batch>,
     policies: Vec<Policy>,
     last_external: Option<Selection>,
+    #[serde(default)]
+    thread_routing: bool,
 }
 
 impl Journal {
+    // Old held batches may contain both kinds of pin. Split them before Send Now
+    // or a deadline can freeze them. Never change a batch that might have reached Hub.
+    fn route_threads(&mut self, files: &PendingStore) {
+        if self.thread_routing {
+            return;
+        }
+        self.thread_routing = true;
+        let mut separate = Vec::new();
+        for batch in &mut self.batches {
+            if batch.project.destination.selection.processor_id != ORBIT || batch.releasing || batch.direct().is_some()
+                || !matches!(batch.resume.unwrap_or(batch.phase), Phase::Saved | Phase::Resolving | Phase::HeldBatching)
+            {
+                continue;
+            }
+            for pin in std::mem::take(&mut batch.pins) {
+                let capture = read_capture(files, &pin, false);
+                if capture.as_ref().is_ok_and(|c| crate::orbit::owner(&c.record).is_none()) {
+                    batch.pins.push(pin);
+                    continue;
+                }
+                let mut single = batch.clone();
+                single.id = Uuid::new_v4().to_string();
+                single.pins = vec![pin];
+                if let Err(error) = capture {
+                    single.fail(error, now());
+                } else {
+                    single.thread = Some(Delivery::Intake);
+                    let phase = batch.resume.unwrap_or(batch.phase);
+                    if phase != Phase::Saved {
+                        // Drop obsolete lookup retries, but keep unbatched captures eligible for a guest.
+                        single.phase = if phase == Phase::HeldBatching { Phase::Uploading } else { Phase::Resolving };
+                        single.deadline = None;
+                        single.resume = None;
+                        single.retry_at = None;
+                        single.attempts = 0;
+                        single.error = None;
+                    }
+                }
+                separate.push(single);
+            }
+        }
+        self.batches.retain(|b| !b.pins.is_empty());
+        self.batches.extend(separate);
+    }
+
     fn policy(&self, project: &Project) -> Policy {
         self.policies.iter().find(|p| &p.project == project).cloned().unwrap_or_else(|| Policy {
             project: project.clone(),
@@ -239,6 +308,25 @@ impl Journal {
     }
 }
 
+fn read_capture(files: &PendingStore, pin: &Pin, screenshot: bool) -> Result<Capture, Failure> {
+    let invalid = |reason: String| Failure::Capture(format!("Cannot read capture {}: {reason}", pin.id));
+    let bytes = files.read(&pin.id).map_err(invalid)?;
+    let mut record: Value = serde_json::from_slice(&bytes).map_err(|e| invalid(e.to_string()))?;
+    if record.id() != pin.id || !record["comment"].is_string() {
+        return Err(invalid("Invalid capture data.".into()));
+    }
+    if !screenshot || pin.exclude_screenshot {
+        record = without_screenshot(&record);
+    }
+    Ok(Capture {
+        id: pin.id.clone(),
+        revision: pin.revision,
+        record,
+        exclude_screenshot: pin.exclude_screenshot,
+        upload_ref: pin.upload_ref.clone(),
+    })
+}
+
 pub struct Outbox {
     pub store: PendingStore,
     model_env: std::path::PathBuf,
@@ -265,13 +353,14 @@ impl Outbox {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Journal::default()),
             Err(e) => Err(format!("Cannot open the outbox: {e}")),
         };
-        let journal = journal.and_then(|j| {
+        let journal = journal.and_then(|mut j| {
             if j.batches.iter().any(|b| {
                 b.pins.is_empty()
                     || b.pins.iter().any(|p| !is_valid_id(&p.id))
-                    || (b.phase == Phase::Accepted) != (b.remote.is_some() || matches!(b.vm, Some(Delivery::Accepted)))
-                    || b.vm.is_some()
-                        && (b.remote.is_some() || b.releasing || b.pins.len() != 1
+                    || (b.phase == Phase::Accepted) != (b.remote.is_some() || matches!(b.direct(), Some(Delivery::Accepted)))
+                    || b.vm.is_some() && b.thread.is_some()
+                    || b.direct().is_some()
+                        && (b.remote.is_some() || b.releasing || b.pins.len() != 1 || b.phase == Phase::HeldBatching
                             || b.project.destination.selection.processor_id != ORBIT)
                     || b.releasing && (b.remote.is_some() || b.project.destination.local())
                     || b.phase == Phase::Retryable
@@ -280,6 +369,7 @@ impl Outbox {
             }) {
                 return Err("The outbox has an invalid batch. Its files have been kept.".into());
             }
+            j.route_threads(&files);
             // A crash after committing the receipt can leave a redundant image.
             for b in j.batches.iter().filter(|b| {
                 b.phase == Phase::Accepted && registry.contains(&b.project.destination.selection.processor_id)
@@ -383,6 +473,8 @@ impl Outbox {
         let mut batch = Batch::new(effective, project, record, exclude, at);
         if guest {
             batch.vm = Some(Delivery::Intake);
+        } else if destination.selection.processor_id == ORBIT && crate::orbit::owner(record).is_some() {
+            batch.thread = Some(Delivery::Intake);
         }
         self.enqueue(batch, record)
     }
@@ -453,7 +545,7 @@ impl Outbox {
             b.phase == Phase::Retryable
                 && b.retry_at.is_some()
                 && (b.releasing && self.registry.contains(&b.project.destination.selection.processor_id)
-                    || (effective.local() || b.vm.is_some()) && b.matches_destination(&effective, guest))
+                    || (effective.local() || b.direct().is_some()) && b.matches_destination(&effective, guest))
         };
         if self.journal.lock().unwrap().as_ref().is_ok_and(|j| j.batches.iter().any(retry)) {
             self.edit(|j| {
@@ -526,7 +618,7 @@ impl Outbox {
                     b.error = None;
                 } else if disabled.as_ref() == Some(&b.project.destination.selection)
                     && b.remote.is_none()
-                    && b.vm.is_none()
+                    && b.direct().is_none()
                     && !b.releasing
                     && matches!(b.phase, Phase::Saved | Phase::Resolving | Phase::HeldBatching | Phase::Retryable)
                 {
@@ -580,11 +672,20 @@ impl Outbox {
             if !batch.matches_destination(destination, vm) {
                 continue;
             }
-            if batch.vm.is_some() {
+            // A migrated pin may have only a Hub project ID. Keep its Resume control in the library.
+            let paused_thread = !vm
+                && batch.thread.is_some()
+                && !matches!(batch.phase, Phase::Accepted | Phase::NeedsAttention)
+                && journal.policy(&batch.project).paused;
+            if batch.direct().is_some() && !paused_thread {
                 let phase = match batch.phase {
                     Phase::Accepted => {
-                        accepted += 1;
-                        "accepted"
+                        if batch.thread.is_some() {
+                            "sent_to_thread"
+                        } else {
+                            accepted += 1;
+                            "accepted"
+                        }
                     }
                     Phase::NeedsAttention => {
                         attention = batch.error.clone();
@@ -611,6 +712,14 @@ impl Outbox {
             });
             if batch.phase != Phase::Accepted {
                 row["pending"] = json!(row["pending"].as_u64().unwrap() + batch.pins.len() as u64);
+            }
+            if paused_thread {
+                pending += 1;
+                let pin = &batch.pins[0];
+                pins.insert(&pin.id, json!({
+                    "phase":"paused", "excludeScreenshot":pin.exclude_screenshot, "projectId":batch.project.id
+                }));
+                continue;
             }
             match batch.phase {
                 Phase::HeldBatching => {
@@ -664,15 +773,15 @@ impl Outbox {
                 }
                 if guest {
                     // Leave host receipts and already formed batches alone in a guest.
-                    return matches!(b.resume.unwrap_or(b.phase), Phase::Saved | Phase::Resolving);
+                    return b.can_enter_vm();
                 }
                 if b.phase == Phase::Accepted {
-                    return b.retry_at.is_some();
+                    return b.remote.is_some() && b.retry_at.is_some();
                 }
                 if b.phase == Phase::NeedsAttention {
                     return false;
                 }
-                // Paused pins still belong in the reserved local queue.
+                // Reserve locally even while paused. Both host delivery paths wait after that.
                 if b.phase != Phase::Saved && b.resume != Some(Phase::Saved) && j.policy(&b.project).paused {
                     return false;
                 }
@@ -689,49 +798,34 @@ impl Outbox {
         };
         let mut job = batch.clone();
         drop(guard);
-        if guest && job.vm.is_none() && !job.releasing {
-            job.vm = Some(Delivery::Intake);
-        }
-        if !job.releasing && job.phase == Phase::HeldBatching {
-            let frozen = self.edit(|j| {
-                if j.policy(&job.project).paused {
-                    return Ok(false);
+        // Commit the route before intake. A crash or lost reply must never switch owners on retry.
+        let adopt = guest && job.vm.is_none();
+        let host_intake = job.thread.is_some() && job.phase == Phase::Resolving;
+        if !job.releasing && (adopt || host_intake || job.phase == Phase::HeldBatching) {
+            let selected = self.edit(|j| {
+                // Recheck the host's pause and deadline after reacquiring the journal lock.
+                if !adopt && j.policy(&job.project).paused {
+                    return Ok(None);
                 }
                 let b = j.batches.iter_mut().find(|b| b.id == job.id).ok_or("Missing batch.")?;
-                if b.deadline.is_some_and(|time| time > at) {
-                    return Ok(false);
+                if adopt {
+                    b.thread = None;
+                    b.vm = Some(Delivery::Intake);
+                } else {
+                    if b.deadline.is_some_and(|time| time > at) {
+                        return Ok(None);
+                    }
+                    b.freeze();
                 }
-                b.freeze();
-                job = b.clone();
-                Ok(true)
+                Ok(Some(b.clone()))
             })?;
-            if !frozen {
-                return Ok(None);
-            }
+            let Some(selected) = selected else { return Ok(None) };
+            job = selected;
         }
         if job.phase == Phase::Retryable {
             job.phase = job.resume.take().ok_or("Missing retry phase.")?;
         }
         Ok(Some(job))
-    }
-
-    fn capture(&self, pin: &Pin, screenshot: bool) -> Result<Capture, Failure> {
-        let invalid = |reason: String| Failure::Capture(format!("Cannot read capture {}: {reason}", pin.id));
-        let bytes = self.files.read(&pin.id).map_err(invalid)?;
-        let mut record: Value = serde_json::from_slice(&bytes).map_err(|e| invalid(e.to_string()))?;
-        if record.id() != pin.id || !record["comment"].is_string() {
-            return Err(invalid("Invalid capture data.".into()));
-        }
-        if !screenshot || pin.exclude_screenshot {
-            record = without_screenshot(&record);
-        }
-        Ok(Capture {
-            id: pin.id.clone(),
-            revision: pin.revision,
-            record,
-            exclude_screenshot: pin.exclude_screenshot,
-            upload_ref: pin.upload_ref.clone(),
-        })
     }
 
     async fn perform(&self, batch: &Batch) -> Result<Progress, Failure> {
@@ -741,30 +835,35 @@ impl Outbox {
             // Saved may have crashed after create or reserve. Idempotently make
             // sure the original queue has the record, then release only our owner.
             if batch.phase == Phase::Saved || batch.resume == Some(Phase::Saved) {
-                Local::post(dest, &self.capture(first, true)?.record).await?;
+                Local::post(dest, &read_capture(&self.files, first, true)?.record).await?;
             }
             Local::unreserve(dest, &first.id).await?;
             return Ok(Progress::Released);
         }
-        if let Some(delivery) = &batch.vm {
-            let door = Door::read(&self.model_env)
-                .ok_or_else(|| Failure::Retry("Waiting for Orbit services configuration.".into(), None))?;
+        // Host captures stay visible and reserved in the local library. A VM skips the queue.
+        if let Some(delivery) = batch.direct().filter(|_| batch.vm.is_some() || batch.phase != Phase::Saved) {
+            let hub = if batch.vm.is_some() {
+                Hub::Guest(Door::read(&self.model_env)
+                    .ok_or_else(|| Failure::Retry("Waiting for Orbit services configuration.".into(), None))?)
+            } else {
+                Hub::Host(dest)
+            };
             let next = match delivery {
                 Delivery::Intake => {
                     let expected = first.has_screenshot && !first.exclude_screenshot;
-                    door.intake(&self.capture(first, false)?, expected).await?
+                    hub.intake(&read_capture(&self.files, first, false)?, expected).await?
                 }
                 Delivery::Upload(owner) => {
-                    door.upload(owner, &self.capture(first, true)?).await?;
+                    hub.upload(owner, &read_capture(&self.files, first, true)?).await?;
                     Delivery::Accepted
                 }
                 Delivery::Missing(owner) => {
-                    door.missing(owner).await?;
+                    hub.missing(owner).await?;
                     Delivery::Accepted
                 }
-                Delivery::Accepted => unreachable!("accepted VM captures are never polled"),
+                Delivery::Accepted => unreachable!("accepted direct captures are never polled"),
             };
-            return Ok(Progress::Vm(next));
+            return Ok(Progress::Direct(next));
         }
         let processor = self.registry.get(&dest.selection).map_err(Failure::Permanent)?;
         if batch.phase != Phase::Saved || dest.local() {
@@ -772,13 +871,13 @@ impl Outbox {
         }
         match batch.phase {
             Phase::Saved if !dest.local() => {
-                let capture = self.capture(first, true)?;
+                let capture = read_capture(&self.files, first, true)?;
                 Local::post(dest, &capture.record).await?;
                 Local::reserve(dest, &first.id).await?;
                 Ok(Progress::Reserved)
             }
             Phase::Resolving => {
-                let capture = self.capture(first, false)?;
+                let capture = read_capture(&self.files, first, false)?;
                 let target = processor.resolve_target(dest, &batch.project.id, &capture.record).await?;
                 if target.project_id.is_empty() {
                     return Err(Failure::Permanent("No matching project.".into()));
@@ -790,7 +889,7 @@ impl Outbox {
                     if let Some(pin) =
                         batch.pins.iter().find(|p| p.has_screenshot && !p.exclude_screenshot && p.upload_ref.is_none())
                     {
-                        let capture = self.capture(pin, true)?;
+                        let capture = read_capture(&self.files, pin, true)?;
                         let reference = processor.upload(dest, &capture).await?;
                         return Ok(Progress::Uploaded(pin.id.clone(), reference));
                     }
@@ -799,7 +898,7 @@ impl Outbox {
                     id: batch.id.clone(),
                     destination: dest.clone(),
                     project_id: batch.project.id.clone(),
-                    captures: batch.pins.iter().map(|p| self.capture(p, dest.local())).collect::<Result<_, _>>()?,
+                    captures: batch.pins.iter().map(|p| read_capture(&self.files, p, dest.local())).collect::<Result<_, _>>()?,
                 };
                 match processor.submit_batch(&submission).await? {
                     Accepted::Local if dest.local() => Ok(Progress::Local),
@@ -822,7 +921,7 @@ impl Outbox {
         let started = std::time::Instant::now();
         let result = match tokio::time::timeout(std::time::Duration::from_secs(60), self.perform(&job)).await {
             Ok(result) => result,
-            Err(_) if job.vm.is_none() && !job.releasing && job.phase == Phase::Uploading => {
+            Err(_) if job.direct().is_none() && !job.releasing && job.phase == Phase::Uploading => {
                 Err(Failure::Unconfirmed("The processor did not confirm delivery.".into()))
             }
             Err(_) => Err(Failure::Retry("The processor timed out.".into(), None)),
@@ -831,18 +930,17 @@ impl Outbox {
         let remove = self.edit(|j| {
             let index = j.batches.iter().position(|b| b.id == job.id).ok_or("Missing batch.")?;
             let b = &mut j.batches[index];
-            b.vm = job.vm.clone();
             b.phase = job.phase;
             b.resume = None;
             b.retry_at = None;
             b.error = None;
             if let Err(failure) = result {
-                if let Some(Delivery::Upload(owner)) = &job.vm {
+                if let Some(Delivery::Upload(owner)) = job.direct() {
                     // Commit the fallback before PATCH so a restart never replays the PUT.
                     if matches!(failure, Failure::Capture(_))
-                        || matches!(failure, Failure::Retry(..)) && job.attempts >= VM_UPLOAD_RETRIES
+                        || matches!(failure, Failure::Retry(..)) && job.attempts >= DIRECT_UPLOAD_RETRIES
                     {
-                        b.vm = Some(Delivery::Missing(owner.clone()));
+                        b.advance(Delivery::Missing(owner.clone()));
                         b.attempts = 0;
                         return Ok(false);
                     }
@@ -866,9 +964,9 @@ impl Outbox {
             }
             b.attempts = 0;
             match result.unwrap() {
-                Progress::Vm(delivery) => {
-                    b.vm = Some(delivery);
-                    if matches!(b.vm, Some(Delivery::Accepted)) {
+                Progress::Direct(delivery) => {
+                    b.advance(delivery);
+                    if matches!(b.direct(), Some(Delivery::Accepted)) {
                         b.phase = Phase::Accepted;
                         b.done_at = Some(completed);
                         return Ok(true);
@@ -949,7 +1047,7 @@ impl Outbox {
 }
 
 enum Progress {
-    Vm(Delivery),
+    Direct(Delivery),
     Local,
     Released,
     Reserved,
@@ -963,3 +1061,6 @@ mod tests;
 
 #[cfg(test)]
 mod vm_tests;
+
+#[cfg(test)]
+mod direct_tests;

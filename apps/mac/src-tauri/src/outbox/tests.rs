@@ -662,10 +662,9 @@ async fn unknown_intake_outcome_keeps_ownership_until_reconciled() {
 
 /// The real Orbit processor against a fake Gateway, then a switch back to standalone Local + MCP.
 #[tokio::test]
-async fn orbit_delivers_through_the_gateway_and_switching_to_local_keeps_accepted_work() {
+async fn direct_delivery_pending_batch_upload_across_upgrade_finishes_on_batch() {
     let f = Fixture::new();
     let gateway = serve(vec![
-        Reply::new(200, r#"{"data":{"outcome":"resolved","target":{"project_id":42,"instance_id":"i","route":"/"}}}"#),
         Reply::new(201, r#"{"data":{"id":1}}"#),
         Reply::new(204, ""),
         Reply::new(201, r#"{"data":{"task_id":77,"status":"todo"}}"#),
@@ -684,6 +683,20 @@ async fn orbit_delivers_through_the_gateway_and_switching_to_local_keeps_accepte
             "app":{"bundleId":"com.example.commander"},
             "surface":{"surfaceKind":"browser","environmentId":"env","threadId":"thread"}}})
     };
+    // A previous version reserved the capture, resolved it and froze the batch.
+    // The intake reply may have been lost. The original request must be replayed.
+    let old = record("sent");
+    Local::post(&orbit, &old).await.unwrap();
+    Local::reserve(&orbit, "sent").await.unwrap();
+    let mut batch = Batch::new(orbit.clone(), "42", &old, false, 0);
+    batch.freeze();
+    let batch_id = batch.id.clone();
+    outbox.enqueue(batch, &old).unwrap();
+    let path = outbox.files.root.join("journal.json");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    saved.as_object_mut().unwrap().remove("thread_routing");
+    std::fs::write(path, saved.to_string()).unwrap();
+    let outbox = Outbox::open(f.store.clone(), Registry::builtin(), &orbit);
     let drain = |dest: Destination, at: i64| {
         let outbox = &outbox;
         async move {
@@ -695,10 +708,6 @@ async fn orbit_delivers_through_the_gateway_and_switching_to_local_keeps_accepte
             panic!("Scheduler did not settle");
         }
     };
-    outbox.save(&orbit, "p", &record("sent"), false, 0).unwrap();
-    drain(orbit.clone(), 0).await;
-    let held = f.batch(&outbox, "sent");
-    assert_eq!((held.phase, held.project.id.as_str()), (Phase::HeldBatching, "42"));
     assert_eq!(claim(&local, "sent").await, 409);
     drain(orbit.clone(), 300_000).await;
     let sent = f.batch(&outbox, "sent");
@@ -708,18 +717,23 @@ async fn orbit_delivers_through_the_gateway_and_switching_to_local_keeps_accepte
     assert_eq!(
         gateway.paths(),
         [
-            "/api/v1/annotations/resolve-target",
             "/api/v1/annotations",
             "/api/v1/annotations/1/screenshot?environment_id=env&thread_id=thread",
             "/api/v1/tasks/annotator-batches",
         ]
     );
-    let batch: Value = serde_json::from_slice(&gateway.request(3).body).unwrap();
+    let intake: Value = serde_json::from_slice(&gateway.request(0).body).unwrap();
+    assert!(intake.get("notify_owner").is_none());
+    assert_eq!(gateway.request(0).header("Idempotency-Key"), Some("sent"));
+    assert_eq!(sent.id, batch_id);
+    let batch: Value = serde_json::from_slice(&gateway.request(2).body).unwrap();
     assert_eq!(batch["batch_id"], json!(sent.id));
     assert_eq!((batch["project_id"].clone(), batch["entry"].clone()), (json!(42), json!("thread")));
 
     // A later capture is reserved and resolved, but not yet accepted.
-    outbox.save(&orbit, "p", &record("later"), false, 301_000).unwrap();
+    let mut later = record("later");
+    later["native"]["surface"] = Value::Null;
+    outbox.save(&orbit, "p", &later, false, 301_000).unwrap();
     drain(orbit.clone(), 301_000).await;
     assert_eq!(f.batch(&outbox, "later").phase, Phase::HeldBatching);
 
@@ -729,7 +743,7 @@ async fn orbit_delivers_through_the_gateway_and_switching_to_local_keeps_accepte
     assert!(!outbox.contains("later"));
     assert_eq!(claim(&local, "sent").await, 409);
     assert_eq!(f.batch(&outbox, "sent").phase, Phase::Accepted);
-    assert_eq!(gateway.paths().len(), 5);
+    assert_eq!(gateway.paths().len(), 4);
 
     // Back on Orbit, the accepted batch is polled, never resubmitted.
     drain(orbit.clone(), 400_000).await;
@@ -740,7 +754,7 @@ async fn orbit_delivers_through_the_gateway_and_switching_to_local_keeps_accepte
     assert_eq!(remote.receipt.uploaded_ids, ["1"]);
     // Best-effort reads follow. Their unusable replies leave the task status intact.
     assert_eq!(
-        gateway.paths()[5..],
+        gateway.paths()[4..],
         [
             "/api/v1/tasks/77",
             "/api/v1/tasks/77/agents",

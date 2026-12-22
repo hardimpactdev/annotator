@@ -187,15 +187,23 @@ identity, so Annotator stores no token and sends no `Authorization` header. TLS
 uses the macOS trust store (`rustls-tls-native-roots`), so Orbit's root CA works
 without turning off verification. Plain `http://` is allowed only on loopback, for tests.
 
-`src-tauri/src/orbit.rs` resolves each capture's project with
-`POST /api/v1/annotations/resolve-target` (no screenshot). It uploads Commander
-thread captures with `POST /api/v1/annotations` plus a JPEG
-`PUT /api/v1/annotations/{id}/screenshot`, submits batches with
-`POST /api/v1/tasks/annotator-batches`, and polls `GET /api/v1/tasks/{id}`. The
-page path never leaves the Mac: target lookups carry only `https://<host>`.
-Captures from Chrome or native apps outside a Commander thread are sent as text
-only for now. Switching back to Local returns unaccepted captures to the queue
-and keeps accepted Orbit batches.
+On the Mac, Annotator reserves each Orbit capture in the local queue. A capture
+with a Commander thread goes straight to `POST /api/v1/annotations` with
+`notify_owner: true` and the capture ID as its idempotency key. It skips target
+resolution and batching. Like VM delivery, it declares a screenshot as
+`expected` or `none` and reports a failed upload as `missing`. The library shows
+“Sent to thread” once Hub accepts the text and any screenshot is stored or
+reported missing.
+
+Pause delivery keeps new captures in the local queue and stops both thread
+delivery and project batches on the Mac. Use Resume in the library to continue,
+including for captures held before the update. VM delivery ignores host pauses.
+
+Other captures use `POST /api/v1/annotations/resolve-target` without a screenshot.
+Page lookups carry only `https://<host>`. Annotator groups them by project and
+sends the text to `POST /api/v1/tasks/annotator-batches`. Batches already uploading
+at upgrade keep their original delivery path. Switching to Local returns
+unaccepted batches to the queue and keeps accepted Orbit receipts.
 
 Accepted batches are polled every 30 s. While Orbit is selected,
 `src-tauri/src/orbit/realtime.rs` also listens for Hub change notices over NATS

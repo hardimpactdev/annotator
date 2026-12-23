@@ -29,9 +29,15 @@ import DesignKit
                 environment.colorScheme = scheme
                 #expect(badge.color.resolve(in: environment) == color.resolve(in: environment))
             }
-            // The named initializer checks DesignKit's bundled catalog in debug builds.
-            let glyph = NSHostingView(rootView: KitIconImage(named: badge.name, size: 12, scale: 1.0))
-            #expect(glyph.fittingSize == NSSize(width: 12, height: 12))
+            let glyph = AnnotationBadgeIcon(badge: badge)
+            #expect(NSHostingView(rootView: glyph).fittingSize == NSSize(width: 12, height: 12))
+            // Both compiled and raw catalogs must draw a glyph, not just reserve space.
+            let renderer = ImageRenderer(content: glyph)
+            renderer.scale = 2
+            let bitmap = NSBitmapImageRep(cgImage: try #require(renderer.cgImage))
+            #expect((0..<bitmap.pixelsWide).contains { x in
+                (bitmap.colorAt(x: x, y: bitmap.pixelsHigh / 2)?.alphaComponent ?? 0) > 0
+            }, "Missing badge image for \(name)")
         }
         for value in ["done", "unknown", ""] {
             let status = AnnotationStatus(item("a", status: value))

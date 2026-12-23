@@ -36,11 +36,51 @@ struct AnnotationStatus {
     }
 }
 
+struct AnnotationBadgeIcon: View {
+    let badge: AnnotationStatus.Badge
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    // Native SwiftPM copies the catalog beside the executable or test bundle without compiling it.
+    // AppKit can't resolve those images by name, so read the same SuperHeroicons SVGs directly.
+    private static let rawCatalog: URL? = {
+        let host = Bundle(for: AppDelegate.self)
+        let directory = host.bundleURL.pathExtension == "xctest"
+            ? host.bundleURL.deletingLastPathComponent() : host.resourceURL
+        guard let url = directory?.appendingPathComponent("DesignKit_DesignKit.bundle"),
+              let kit = Bundle(url: url), kit.url(forResource: "Assets", withExtension: "car") == nil else { return nil }
+        return kit.url(forResource: "SuperHeroicons", withExtension: "xcassets")
+    }()
+    private static var images: [String: NSImage] = [:]
+    private var rawImage: NSImage? {
+        guard let catalog = Self.rawCatalog else { return nil }
+        let name = badge.name
+        if let image = Self.images[name] { return image }
+        let image = NSImage(contentsOf: catalog.appendingPathComponent("hero-\(name).imageset/\(name).svg"))
+        Self.images[name] = image
+        return image
+    }
+
+    var body: some View {
+        let spinning = badge.spins && !reduceMotion
+        if let rawImage {
+            let glyph = Image(nsImage: rawImage).renderingMode(.template).resizable().frame(width: 12, height: 12)
+            if spinning {
+                glyph.keyframeAnimator(initialValue: 0.0) { content, angle in
+                    content.rotationEffect(.degrees(angle))
+                } keyframes: { _ in LinearKeyframe(360.0, duration: 1) }
+            } else {
+                glyph
+            }
+        } else {
+            KitIconImage(named: badge.name, size: 12, scale: 1.0, spinning: spinning)
+        }
+    }
+}
+
 /// The installed app's icon at 26 pt, as in Operator's `AppIconTile`, or a quiet tile when unknown.
 struct AnnotationAppIcon: View {
     let bundleId: String
     let status: AnnotationStatus
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// Keeps misses too, so an app that is not installed is looked up once.
     @MainActor private static var cache: [String: NSImage?] = [:]
@@ -73,7 +113,7 @@ struct AnnotationAppIcon: View {
         .compositingGroup()
         .overlay(alignment: .topTrailing) {
             if let badge = status.badge {
-                KitIconImage(named: badge.name, size: 12, scale: 1.0, spinning: badge.spins && !reduceMotion)
+                AnnotationBadgeIcon(badge: badge)
                     .foregroundStyle(badge.color)
                     .frame(width: 16, height: 16).offset(x: 5, y: -5)
             }

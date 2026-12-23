@@ -184,7 +184,8 @@ struct MenuPanel: View {
     @State private var contentHeight: CGFloat = 480
     @State private var scrolled = false
     @State private var query = ""
-    private static let maxHeight: CGFloat = 620
+    @State private var deletion = AnnotationDeletion()
+    nonisolated private static let maxHeight: CGFloat = 620
     private var pending: Int { model.state["pending"]["count"].int }
     private var failed: Int { model.state["failedCount"].int }
     /// Pending and refused comments have their own notices; any other unhealthy state shows here.
@@ -193,8 +194,17 @@ struct MenuPanel: View {
         return tone == "error" || (tone == "warning" && pending == 0 && failed == 0)
     }
     var body: some View {
+        ScrollViewReader { proxy in
+            panel.onChange(of: deletion.id) { _, id in
+                // Reveal the new controls when the row is at the bottom of a long list.
+                if let id { proxy.scrollTo(id) }
+            }
+        }
+    }
+
+    private var panel: some View {
         let items = AnnotationCollection.items(model.items, page: "all", projects: [], search: query).sorted { $0["number"].int > $1["number"].int }
-        KitScrollView {
+        return KitScrollView {
             VStack(alignment: .leading, spacing: 2) {
                 if let update = model.updater.availableUpdate {
                     KitGroup {
@@ -240,7 +250,17 @@ struct MenuPanel: View {
                 // As in Operator's flyout: every annotation, newest first, full width, split by hairlines.
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(items, id: \.["id"].string) { item in
-                        MenuAnnotationRow(item: item) { model.navigate("all", id: item["id"].string) }
+                        let id = item["id"].string
+                        MenuAnnotationRow(item: item, confirming: deletion.id == id) {
+                            model.navigate("all", id: id)
+                        } requestDelete: {
+                            deletion.arm(id)
+                        } confirm: {
+                            deletion.confirm(id, model: model)
+                        } cancel: {
+                            deletion.reset()
+                        }
+                        .id(id)
                         if item["id"] != items.last?["id"] { Rectangle().fill(Color.kitSeparator).frame(height: 0.5) }
                     }
                 }.padding(.horizontal, -Kit.columnMargin)
@@ -267,16 +287,23 @@ struct MenuPanel: View {
         .frame(width: 360, height: min(Kit.containerBarHeight + contentHeight, min(Self.maxHeight, (NSScreen.main?.visibleFrame.height ?? 700) - 24)))
         .background(Color.kitContent).background(WindowReader { model.panels?.menu = $0 })
         .onAppear { model.act("menu_opened") }
+        .onChange(of: query) { deletion.reset() }
+        .onDisappear { deletion.reset() }
         // MenuBarExtra can retain its SwiftUI view between openings.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { notification in
+            guard let window = notification.object as? NSWindow, window === model.panels?.menu else { return }
+            deletion.reset()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { notification in
             guard let window = notification.object as? NSWindow, window === model.panels?.menu else { return }
+            deletion.reset()
             model.act("menu_opened")
         }
     }
     /// A search field across the header, and one ⋯ menu that holds the app’s actions.
     private var header: some View {
         HStack(spacing: Kit.Space.m) {
-            KitHeaderSearchField(text: $query, prompt: "Search annotations", showsSeparator: false) {}
+            KitHeaderSearchField(text: $query, prompt: "Search annotations", showsSeparator: false) { deletion.reset() }
             KitToolbarGroup {
                 KitToolbarMenu(help: "More") {
                     Button("Open Annotator") { model.navigate("all") }
@@ -298,18 +325,21 @@ struct MenuPanel: View {
     }
 }
 
-/// One recent annotation, styled like Operator's transcript row: the source app's icon, the
-/// comment, a detail line, and the status icon at the end. The whole row opens the annotation.
+/// Keep confirmation inside the flyout so a system sheet cannot dismiss it.
 struct MenuAnnotationRow: View {
     let item: JSON
+    let confirming: Bool
     let action: () -> Void
+    let requestDelete: () -> Void
+    let confirm: () -> Void
+    let cancel: () -> Void
     @State private var hovering = false
     private var status: AnnotationStatus { AnnotationStatus(item) }
     private var details: String {
         let app = item["native"]["app"]["name"].string.isEmpty ? item["pathname"].string : item["native"]["app"]["name"].string
         return [app, item["native"]["project"].string].filter { !$0.isEmpty }.joined(separator: " · ")
     }
-    /// The header's ⋯ column, so the icon and status line up with the header controls (Operator's `controlWidth`).
+    /// The header's ⋯ column, so the icon and trash line up with the header controls (Operator's `controlWidth`).
     static let controlWidth = Kit.toolbarGroupHeight + 2
     /// Operator's flyout time: "9:02 PM", "9:02 PM - Yesterday" or "9:02 PM - 2026-10-12".
     static func timestamp(_ milliseconds: Double, now: Date = Date(), calendar: Calendar = .current) -> String {
@@ -334,31 +364,51 @@ struct MenuAnnotationRow: View {
         return day
     }()
     var body: some View {
-        Button(action: action) {
-            // The first line's cap height starts at the icon's top edge, as in Operator.
-            HStack(alignment: .capTop, spacing: Kit.Space.m) {
-                MenuAppIcon(bundleId: item["native"]["app"]["bundleId"].string)
-                    .frame(width: Self.controlWidth).alignmentGuide(.capTop) { $0[.top] + 1.5 }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(item["comment"].string).font(.kitBody).foregroundStyle(.primary).lineLimit(5).truncationMode(.tail)
-                        .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
-                    HStack(spacing: 6) {
-                        if !details.isEmpty { Text(details).lineLimit(1).truncationMode(.tail).layoutPriority(-1); Text(verbatim: "·").foregroundStyle(.tertiary) }
-                        Text(verbatim: Self.timestamp(item["createdAt"].double)).monospacedDigit().fixedSize()
-                    }.font(.kitDetail).foregroundStyle(.secondary)
-                }.alignmentGuide(.capTop) { $0[.firstTextBaseline] - NSFont.systemFont(ofSize: 14).capHeight }
-                Group {
-                    if status.label == "In progress" { KitStatusIcon(.working, size: 16, label: status.label) }
-                    else { KitIconImage(status.icon, size: 16).foregroundStyle(.secondary) }
-                }.frame(width: Self.controlWidth).alignmentGuide(.capTop) { $0[.top] }.help(status.label)
+        VStack(spacing: 0) {
+            Button(action: action) {
+                content
+                    .padding(.trailing, Self.controlWidth + Kit.Space.m)
+                    .padding(.horizontal, Kit.columnMargin).padding(.vertical, Kit.rowInset)
+                    .contentShape(Rectangle())
             }
-            .padding(.horizontal, Kit.columnMargin).padding(.vertical, Kit.rowInset)
-            .background(hovering ? Color.kitHover : .clear)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(item["comment"].string), \(status.label)")
+            .annotationDeleteAction(requestDelete)
+            .overlay(alignment: .topTrailing) {
+                KitIconButton(.trash, help: "Delete annotation…", action: requestDelete)
+                    .frame(width: Self.controlWidth)
+                    .hoverControl(visible: hovering && !confirming)
+                    .padding(.trailing, Kit.columnMargin).padding(.top, Kit.rowInset)
+            }
+            if confirming {
+                HStack(spacing: Kit.Space.m) {
+                    Text("Delete this annotation?").font(.kitLabel)
+                    Spacer()
+                    Button("Delete", role: .destructive, action: confirm)
+                    Button("Cancel", action: cancel)
+                }
+                .buttonStyle(.kit)
+                .padding(.horizontal, Kit.columnMargin).padding(.bottom, Kit.rowInset)
+            }
         }
-        .buttonStyle(.plain)
+        .background(hovering ? Color.kitHover : .clear)
         .onHover { hovering = $0 }
-        .accessibilityLabel("\(item["comment"].string), \(status.label)")
+    }
+
+    private var content: some View {
+        // The first line's cap height starts at the icon's top edge, as in Operator.
+        HStack(alignment: .capTop, spacing: Kit.Space.m) {
+            AnnotationAppIcon(bundleId: item["native"]["app"]["bundleId"].string, status: status)
+                .frame(width: Self.controlWidth).alignmentGuide(.capTop) { $0[.top] + 1.5 }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item["comment"].string).font(.kitBody).foregroundStyle(.primary).lineLimit(5).truncationMode(.tail)
+                    .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 6) {
+                    if !details.isEmpty { Text(details).lineLimit(1).truncationMode(.tail).layoutPriority(-1); Text(verbatim: "·").foregroundStyle(.tertiary) }
+                    Text(verbatim: Self.timestamp(item["createdAt"].double)).monospacedDigit().fixedSize()
+                }.font(.kitDetail).foregroundStyle(.secondary)
+            }.alignmentGuide(.capTop) { $0[.firstTextBaseline] - NSFont.systemFont(ofSize: 14).capHeight }
+        }
     }
 }
 
@@ -366,33 +416,6 @@ extension VerticalAlignment {
     private enum CapTopAlignment: AlignmentID { static func defaultValue(in context: ViewDimensions) -> CGFloat { context[.top] } }
     /// The top of the capital letters of a row's first line, as in Operator's rows.
     static let capTop = VerticalAlignment(CapTopAlignment.self)
-}
-
-/// The installed app's icon at 26 pt, as in Operator's `AppIconTile`, or a quiet tile when unknown.
-private struct MenuAppIcon: View {
-    let bundleId: String
-    /// Keeps misses too, so an app that is not installed is looked up once.
-    @MainActor private static var cache: [String: NSImage?] = [:]
-    private var image: NSImage? {
-        if let image = Self.cache[bundleId] { return image }
-        let url = bundleId.isEmpty ? nil : NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId)
-        let image = url.map { NSWorkspace.shared.icon(forFile: $0.path) }
-        Self.cache[bundleId] = image
-        return image
-    }
-    var body: some View {
-        Group {
-            if let image {
-                // macOS icons carry a margin around their shape; fill the tile with the shape.
-                Image(nsImage: image).resizable().interpolation(.high).scaledToFit().scaleEffect(1.18)
-            } else {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 26 * 0.24, style: .continuous).fill(Color.kitTile)
-                    KitIconImage(.allItems, size: 13).foregroundStyle(.secondary)
-                }
-            }
-        }.frame(width: 26, height: 26).accessibilityHidden(true)
-    }
 }
 
 /// No annotations yet: how to start, with the shortcut as a key cap (Operator's `TranscriptsEmpty`).

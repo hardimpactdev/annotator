@@ -20,7 +20,7 @@ import AnnotatorCore
     var search = ""
     var searching = false
     var error: String? {
-        didSet { if error != nil { showWindow?(); window?.makeKeyAndOrderFront(nil); NSApp.activate() } }
+        didSet { if error != nil { showWindow?(); window?.makeKeyAndOrderFront(nil); NSApp?.activate() } }
     }
     var comment = "" { didSet { syncDraft() } }
     var excludeScreenshot = false { didSet { syncDraft() } }
@@ -96,8 +96,17 @@ import AnnotatorCore
         if demo { return .null }
         return try await bridge.request(command, .object(args))
     }
-    func act(_ command: String, _ args: [String: JSON] = [:]) {
-        Task { do { _ = try await call(command, args) } catch { self.error = error.localizedDescription } }
+    @discardableResult func act(_ command: String, _ args: [String: JSON] = [:]) -> Task<Void, Never> {
+        Task {
+            do {
+                _ = try await call(command, args)
+                // The queue refresh owns the items. Retire only the confirmed selection.
+                if command == "delete_annotation", case let .string(id) = args["id"] {
+                    if page != "projects" { marked.remove(id) }
+                    if selected == id { selected = "" }
+                }
+            } catch { self.error = error.localizedDescription }
+        }
     }
     func requestPermission(_ permission: Permission) {
         panels?.menu?.orderOut(nil)

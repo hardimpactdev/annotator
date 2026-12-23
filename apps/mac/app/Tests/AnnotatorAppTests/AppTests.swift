@@ -73,7 +73,7 @@ import AnnotatorCore
 @MainActor @Test func cancelledHasItsOwnFinishedStatus() {
     let status = { (value: String) in AnnotationStatus(.object(["status": .string(value)])) }
     #expect(status("cancelled").label == "Cancelled")
-    #expect(status("cancelled").icon == .clear)
+    #expect(status("cancelled").badge?.name == "x-circle")
     #expect(status("in_progress").label == "In progress")
     #expect(status("todo").label == "To do")
     #expect(status("done").label == "Done")

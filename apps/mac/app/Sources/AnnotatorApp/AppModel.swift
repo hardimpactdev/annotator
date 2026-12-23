@@ -20,7 +20,7 @@ import AnnotatorCore
     var search = ""
     var searching = false
     var error: String? {
-        didSet { if error != nil { showWindow?(); window?.makeKeyAndOrderFront(nil); NSApp.activate() } }
+        didSet { if error != nil { showWindow?(); window?.makeKeyAndOrderFront(nil); NSApp?.activate() } }
     }
     var comment = "" { didSet { syncDraft() } }
     var excludeScreenshot = false { didSet { syncDraft() } }

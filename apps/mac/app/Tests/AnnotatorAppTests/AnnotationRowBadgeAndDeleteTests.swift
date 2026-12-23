@@ -119,6 +119,8 @@ import DesignKit
     @Test func failedDeletePreservesItemsAndSelection() async {
         let model = library()
         let original = model.items
+        var openedLibrary = false
+        model.showWindow = { openedLibrary = true }
         model.demoRequest = { command, args in
             #expect(command == "delete_annotation")
             #expect(args == ["id": .string("c")])
@@ -128,6 +130,7 @@ import DesignKit
         deletion.arm("c")
         await deletion.confirm("c", model: model)?.value
         #expect(model.error == "Server refused deletion")
+        #expect(openedLibrary)
         #expect(model.items == original)
         #expect(model.marked == ["a", "b", "c"])
         #expect(model.selected == "c")

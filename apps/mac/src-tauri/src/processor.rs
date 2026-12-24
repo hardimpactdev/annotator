@@ -210,14 +210,11 @@ impl Local {
     async fn reservation(destination: &Destination, id: &str, reserve: bool) -> Result<(), Failure> {
         let action = if reserve { "reserve" } else { "unreserve" };
         let owner = format!("annotator:{id}");
-        let mut url = destination.client()?.base;
+        let client = destination.client()?;
+        let mut url = client.base.clone();
         url.path_segments_mut().unwrap().pop_if_empty().push(action);
-        let response = crate::http::short()
-            .post(url)
-            .json(&json!({"id":id,"reservedBy":owner}))
-            .send()
-            .await
-            .map_err(|e| Failure::Retry(crate::annotations::describe(&e), None))?;
+        let request = crate::http::short().post(url).json(&json!({"id":id,"reservedBy":owner}));
+        let response = client.send(request).await.map_err(|e| Failure::Retry(e, None))?;
         let code = response.status().as_u16();
         let message = format!("Could not {action} the local annotation ({code}).");
         if code == 408 || code == 429 || code >= 500 {

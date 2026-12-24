@@ -34,7 +34,6 @@ impl Permissions {
 
 #[derive(Default)]
 pub struct ServerState {
-    pub busy: bool,
     pub running: bool,
     pub error: Option<String>,
 }
@@ -55,8 +54,6 @@ pub struct Core {
     pub helper_error: Option<String>,
     /// Open the Screen Recording pane when the next answer still lacks the permission.
     pub screen_pane_pending: bool,
-    /// The queue connection last used to decide whether to ask the local server if it runs.
-    pub server_watch: Option<Connection>,
 }
 
 pub struct Shared {
@@ -92,7 +89,8 @@ fn local_server(settings: &Settings) -> Option<LocalServer> {
 
 // MARK: - Setup
 
-pub fn setup(app: &crate::runtime::AppHandle) {
+pub fn setup(app: &crate::runtime::AppHandle) -> tokio::task::JoinHandle<()> {
+    local_server::enable();
     let mut settings = Settings::load(&Settings::file());
     let registry = Registry::builtin();
     settings.use_available_processor(&registry);
@@ -105,6 +103,8 @@ pub fn setup(app: &crate::runtime::AppHandle) {
         let app = reachable.clone();
         crate::runtime::spawn(async move { retry_pending(&app).await });
     });
+    let (control, changes) = tokio::sync::watch::channel(local_server::Target::Set(local_server(&settings)));
+    app.manage(control);
     app.manage(Shared {
         core: Mutex::new(Core {
             settings,
@@ -119,7 +119,6 @@ pub fn setup(app: &crate::runtime::AppHandle) {
             last_target: None,
             helper_error: None,
             screen_pane_pending: false,
-            server_watch: None,
         }),
         queue,
         outbox,
@@ -132,7 +131,6 @@ pub fn setup(app: &crate::runtime::AppHandle) {
         with(app, |core| core.helper_error = Some(error.clone()));
         crate::log(&error);
     }
-    refresh_server_status(app, settings_auto_start(app));
     register_hotkey(app);
     shared(app).queue.start(client(app));
     let scheduler = app.clone();
@@ -148,10 +146,22 @@ pub fn setup(app: &crate::runtime::AppHandle) {
         crate::log(&format!("Pruned {pruned} stale surface manifest(s)"));
     }
     emit_state(app);
-}
-
-fn settings_auto_start(app: &crate::runtime::AppHandle) -> bool {
-    with(app, |core| core.settings.server_auto_start)
+    let app = app.clone();
+    crate::runtime::spawn(local_server::supervise(changes, move |local, error| {
+        let ready = error.is_none();
+        let current = with(&app, |core| {
+            if local_server(&core.settings).as_ref() != Some(local) { return false; }
+            core.server = ServerState { running: ready, error };
+            true
+        });
+        if !current { return; }
+        if ready {
+            shared(&app).queue.start(client(&app));
+            let handle = app.clone();
+            crate::runtime::spawn(async move { retry_pending(&handle).await });
+        }
+        emit_state(&app);
+    }))
 }
 
 // MARK: - State
@@ -190,7 +200,7 @@ pub fn app_state(app: &crate::runtime::AppHandle) -> Value {
         ("error", error.to_owned())
     } else { (tone, title) };
     let local = local_server(&core.settings).map(|server| json!({
-        "busy": core.server.busy, "running": core.server.running, "error": core.server.error,
+        "mcpURL": format!("{}/mcp", server.origin()), "running": core.server.running, "error": core.server.error,
         "hasLog": server.log().exists(),
     }));
     let queue = summary.map(|s| json!({
@@ -203,7 +213,7 @@ pub fn app_state(app: &crate::runtime::AppHandle) -> Value {
         "health": {"tone": tone, "title": title},
         "serverURL": core.settings.server_url,
         "localServer": local,
-        "queueReachable": !matches!(connection, Connection::Unreachable(_)),
+        "queueReachable": core.server.error.is_none() && !matches!(connection, Connection::Unreachable(_)),
         "annotating": core.annotating,
         "commentOpen": core.comment.is_some(),
         "hotkey": {"keyCode": core.settings.hotkey.key_code, "modifiers": core.settings.hotkey.modifiers,
@@ -234,16 +244,6 @@ pub fn emit_state(app: &crate::runtime::AppHandle) {
 fn queue_changed(app: &crate::runtime::AppHandle) {
     emit_state(app);
     let _ = app.emit("queue", shared(app).queue.items());
-    // Ask the local server only when the connection changes, not on every queue event.
-    let connection = shared(app).queue.connection();
-    let changed = with(app, |core| {
-        let changed = core.server_watch.as_ref() != Some(&connection);
-        core.server_watch = Some(connection.clone());
-        changed
-    });
-    if changed && !matches!(connection, Connection::Connecting | Connection::InvalidUrl) {
-        refresh_server_status(app, false);
-    }
 }
 
 pub async fn retry_pending(app: &crate::runtime::AppHandle) {
@@ -304,87 +304,8 @@ pub fn open(target: &str) -> Result<(), String> {
 
 // MARK: - Local server
 
-/// Reads whether the local server runs; with `auto_start`, starts it unless another server answers.
-pub fn refresh_server_status(app: &crate::runtime::AppHandle, auto_start: bool) {
-    let server = with(app, |core| {
-        let server = local_server(&core.settings).filter(|_| !core.server.busy)?;
-        core.server.busy = true;
-        Some(server)
-    });
-    let Some(server) = server else { return };
-    let app = app.clone();
-    crate::runtime::spawn(async move {
-        let result = async {
-            let status = server.run("status").await?;
-            let same = || local_server(&settings(&app)).is_some_and(|s| s.state() == server.state());
-            if !same() {
-                return Ok(());
-            }
-            with(&app, |core| {
-                core.server.running = status.running;
-                core.server.error = None;
-            });
-            if auto_start && !status.running {
-                // An existing external server can serve the queue without becoming ours.
-                let url = settings(&app).server();
-                if url.is_some() && !local_server::answers(url.as_ref().unwrap()).await {
-                    let started = server.run("start").await?;
-                    with(&app, |core| core.server.running = started.running);
-                    shared(&app).queue.start(client(&app));
-                }
-            }
-            Ok::<(), String>(())
-        }.await;
-        with(&app, |core| {
-            if let Err(error) = result {
-                core.server.error = Some(error);
-            }
-            core.server.busy = false;
-        });
-        emit_state(&app);
-    });
-}
-
-/// `start`, `stop` or `restart`.
-pub async fn server_control(app: &crate::runtime::AppHandle, command: &str) -> Result<(), String> {
-    if !matches!(command, "start" | "stop" | "restart") {
-        return Err(format!("Unknown server action: {command}"));
-    }
-    let server = with(app, |core| {
-        let server = local_server(&core.settings).filter(|_| !core.server.busy)?;
-        core.server.busy = true;
-        core.server.error = None;
-        Some(server)
-    });
-    let Some(server) = server else { return Ok(()) };
-    emit_state(app);
-    let result = async {
-        if command == "restart" {
-            server.run("stop").await?;
-        }
-        server.run(if command == "restart" { "start" } else { command }).await
-    }.await;
-    let outcome = match result {
-        Ok(outcome) => {
-            if local_server(&settings(app)).is_some_and(|s| s.state() == server.state()) {
-                with(app, |core| core.server.running = outcome.running);
-            }
-            shared(app).queue.start(client(app));
-            Ok(())
-        }
-        Err(error) => {
-            with(app, |core| core.server.error = Some(error.clone()));
-            alert(app, &format!("Could not {command} the server"), &error);
-            Err(error)
-        }
-    };
-    with(app, |core| core.server.busy = false);
-    emit_state(app);
-    outcome
-}
-
 pub fn show_server_log(app: &crate::runtime::AppHandle) -> Result<(), String> {
-    let server = local_server(&settings(app)).ok_or("Start and stop are available for a local HTTP server.")?;
+    let server = local_server(&settings(app)).ok_or("The server log is available only for the built-in server.")?;
     open(&server.log().to_string_lossy())
 }
 
@@ -608,14 +529,21 @@ pub fn save_settings(app: &crate::runtime::AppHandle, new: Settings) -> Result<S
         let merged = state.outbox.merge_settings(&core.settings, new)?;
         merged.save(&Settings::file())?;
         let old = std::mem::replace(&mut core.settings, merged.clone());
+        if old.server_url != merged.server_url {
+            core.server = ServerState::default();
+            let target = local_server::Target::Set(local_server(&merged));
+            app.state::<local_server::Control>().send_if_modified(|current| {
+                if matches!(current, local_server::Target::Quit) { return false; }
+                *current = target;
+                true
+            });
+        }
         Ok((old, merged))
     })?;
     state.outbox.wake.notify_one();
     // Always publish: wake_remote matches the full destination, queue URL included.
     state.realtime.send_replace(state.outbox.realtime_target(merged.destination()));
     if old.server_url != merged.server_url {
-        with(app, |core| core.server.running = false);
-        refresh_server_status(app, false);
         shared(app).queue.start(client(app));
     }
     if old.hotkey != merged.hotkey {

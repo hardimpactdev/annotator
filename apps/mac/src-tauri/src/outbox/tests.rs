@@ -1,7 +1,6 @@
 use super::*;
 use crate::testutil::{serve, temp_dir, Reply};
 use std::collections::VecDeque;
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -77,46 +76,25 @@ impl AnnotationProcessor for Mock {
 
 /// Exercise the real 8E1 HTTP protocol on a random loopback port and an isolated store.
 struct Fixture {
-    server: Child,
+    _server: crate::local_server::Running,
     store: PendingStore,
     dest: Destination,
     mock: Arc<Mock>,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    async fn new() -> Self {
         let root = temp_dir("processor");
-        std::fs::create_dir_all(&root).unwrap();
-        let state = root.join("state.json");
-        let server = Command::new("node")
-            .env("HOME", &root)
-            .arg("../../../packages/annotator/bin/serve.mjs")
-            .arg("serve")
-            .arg("--store")
-            .arg(root.join("queue"))
-            .arg("--state")
-            .arg(&state)
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut fixture = Self {
-            server,
+        let (server, queue_url) = crate::local_server::Running::fixture(root.clone()).await;
+        Self {
+            _server: server,
             store: PendingStore { root },
             dest: Destination {
-                queue_url: String::new(),
+                queue_url,
                 selection: Selection { processor_id: "mock".into(), destination_key: "one".into() },
             },
             mock: Arc::new(Mock::default()),
-        };
-        for _ in 0..250 {
-            if let Ok(data) = std::fs::read(&state) {
-                let info: Value = serde_json::from_slice(&data).unwrap();
-                fixture.dest.queue_url = info["url"].as_str().unwrap().to_string();
-                return fixture;
-            }
-            std::thread::sleep(Duration::from_millis(20));
         }
-        panic!("Local fixture did not start");
     }
     fn open(&self) -> Outbox {
         let mut registry = Registry::builtin();
@@ -163,15 +141,13 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = self.server.kill();
-        let _ = self.server.wait();
         let _ = std::fs::remove_dir_all(&self.store.root);
     }
 }
 
 #[tokio::test]
 async fn idle_deadlines_are_durable_capped_and_require_active_confirmation() {
-    let f = Fixture::new();
+    let f = Fixture::new().await;
     let outbox = f.open();
     f.pin(&outbox, "shop", "one", false, 0);
     assert_eq!(f.batch(&outbox, "one").phase, Phase::Saved);
@@ -203,7 +179,7 @@ async fn idle_deadlines_are_durable_capped_and_require_active_confirmation() {
 
 #[tokio::test]
 async fn send_now_freezes_membership_before_the_network_and_survives_lost_reply() {
-    let f = Fixture::new();
+    let f = Fixture::new().await;
     let outbox = Arc::new(f.open());
     f.pin(&outbox, "shop", "one", false, 0);
     f.pin(&outbox, "shop", "two", true, 1);
@@ -240,7 +216,7 @@ async fn send_now_freezes_membership_before_the_network_and_survives_lost_reply(
 
 #[tokio::test]
 async fn pause_and_timing_survive_restart_and_do_not_block_other_projects() {
-    let f = Fixture::new();
+    let f = Fixture::new().await;
     let outbox = f.open();
     f.control(&outbox, "shop", Control::Configure { timing: Timing { initial_seconds: 90, ..Timing::default() } });
     f.pin(&outbox, "shop", "one", true, 0);
@@ -264,7 +240,7 @@ async fn pause_and_timing_survive_restart_and_do_not_block_other_projects() {
 
 #[tokio::test]
 async fn retry_after_and_backoff_preserve_uploads_and_batch_identity() {
-    let f = Fixture::new();
+    let f = Fixture::new().await;
     let outbox = f.open();
     f.pin(&outbox, "p", "one", false, 0);
     f.mock.failures.lock().unwrap().extend([
@@ -292,7 +268,7 @@ async fn retry_after_and_backoff_preserve_uploads_and_batch_identity() {
 
 #[tokio::test]
 async fn switching_hubs_does_not_redirect_or_release_queued_captures() {
-    let f = Fixture::new();
+    let f = Fixture::new().await;
     let outbox = f.open();
     f.pin(&outbox, "p", "queued", false, 0);
     f.drain(&outbox, 1).await;
@@ -325,7 +301,7 @@ async fn claim(dest: &Destination, id: &str) -> u16 {
 
 #[tokio::test]
 async fn disable_returns_unaccepted_pins_to_mcp_but_never_accepted_work() {
-    let f = Fixture::new();
+    let f = Fixture::new().await;
     let outbox = f.open();
     let local = Destination { selection: Selection::default(), ..f.dest.clone() };
     f.pin(&outbox, "p", "sent", true, 0);
@@ -366,7 +342,7 @@ async fn disable_returns_unaccepted_pins_to_mcp_but_never_accepted_work() {
 
 #[tokio::test]
 async fn receipt_and_status_survive_retention_without_resubmitting() {
-    let f = Fixture::new();
+    let f = Fixture::new().await;
     let outbox = f.open();
     f.pin(&outbox, "p", "sent", false, 0);
     f.drain(&outbox, 300_000).await;
@@ -404,7 +380,7 @@ async fn receipt_and_status_survive_retention_without_resubmitting() {
 #[tokio::test]
 async fn reservation_conflict_never_dispatches() {
     let server = serve(vec![Reply::new(201, "{}"), Reply::new(409, "{}")]);
-    let mut f = Fixture::new();
+    let mut f = Fixture::new().await;
     f.dest.queue_url = server.url("/annotations").to_string();
     let outbox = f.open();
     f.pin(&outbox, "p", "one", true, 0);
@@ -416,7 +392,7 @@ async fn reservation_conflict_never_dispatches() {
 
 #[tokio::test]
 async fn standalone_accepts_https_or_loopback_http_and_only_contacts_the_queue() {
-    let f = Fixture::new();
+    let f = Fixture::new().await;
     let outbox = f.open();
     let settings = Settings { server_url: "https://queue.example.test/annotations".into(), ..Settings::default() };
     assert_eq!(settings.processor.processor_id, LOCAL);
@@ -466,7 +442,7 @@ async fn local_queue_change_retargets_pending_and_retryable_captures_even_after_
 
 #[tokio::test]
 async fn capture_after_sleep_does_not_postpone_an_overdue_batch() {
-    let f = Fixture::new();
+    let f = Fixture::new().await;
     let outbox = f.open();
     f.pin(&outbox, "p", "before", true, 0);
     f.drain(&outbox, 1).await;
@@ -508,7 +484,7 @@ fn broken_journal_is_never_replaced_by_a_new_capture() {
 
 #[tokio::test]
 async fn missing_and_corrupt_files_are_quarantined_without_stalling_delivery() {
-    let f = Fixture::new();
+    let f = Fixture::new().await;
     let local = Destination { selection: Selection::default(), ..f.dest.clone() };
     let outbox = f.open();
     for id in ["missing", "corrupt", "wrong", "good"] {
@@ -534,7 +510,7 @@ async fn missing_and_corrupt_files_are_quarantined_without_stalling_delivery() {
 
 #[tokio::test]
 async fn done_receipts_expire_only_thirty_days_after_completion() {
-    let f = Fixture::new();
+    let f = Fixture::new().await;
     let outbox = f.open();
     f.pin(&outbox, "shop", "done", true, 0);
     f.drain(&outbox, 300_000).await;
@@ -555,7 +531,7 @@ async fn done_receipts_expire_only_thirty_days_after_completion() {
 
 #[tokio::test]
 async fn downgrade_falls_back_only_for_new_captures() {
-    let f = Fixture::new();
+    let f = Fixture::new().await;
     let outbox = f.open();
     f.pin(&outbox, "shop", "old", true, 0);
     f.drain(&outbox, 0).await;
@@ -584,7 +560,7 @@ async fn disable_reposts_a_failed_initial_capture_before_unreserving() {
         Reply::new(201, "{}"),
         Reply::new(200, r#"{"data":{"id":"pin","status":"todo"}}"#),
     ]);
-    let mut f = Fixture::new();
+    let mut f = Fixture::new().await;
     f.dest.queue_url = queue.url("/annotations").to_string();
     let outbox = f.open();
     f.pin(&outbox, "p", "pin", true, 0);
@@ -605,7 +581,7 @@ async fn disable_reposts_a_failed_initial_capture_before_unreserving() {
 
 #[tokio::test]
 async fn release_accepts_the_persisted_retry_before_scheduler_normalization() {
-    let f = Fixture::new();
+    let f = Fixture::new().await;
     let outbox = f.open();
     f.pin(&outbox, "p", "pin", true, 0);
     let mut retry = f.batch(&outbox, "pin");
@@ -624,7 +600,7 @@ async fn disable_retries_release_on_the_original_queue_after_a_restart() {
         Reply::new(503, "{}"),
         Reply::new(200, r#"{"data":{"id":"pin","status":"todo"}}"#),
     ]);
-    let mut f = Fixture::new();
+    let mut f = Fixture::new().await;
     let local = Destination { selection: Selection::default(), ..f.dest.clone() };
     f.dest.queue_url = queue.url("/annotations").to_string();
     let outbox = f.open();
@@ -645,7 +621,7 @@ async fn disable_retries_release_on_the_original_queue_after_a_restart() {
 
 #[tokio::test]
 async fn unknown_intake_outcome_keeps_ownership_until_reconciled() {
-    let f = Fixture::new();
+    let f = Fixture::new().await;
     let outbox = f.open();
     let local = Destination { selection: Selection::default(), ..f.dest.clone() };
     f.pin(&outbox, "p", "uncertain", true, 0);
@@ -663,7 +639,7 @@ async fn unknown_intake_outcome_keeps_ownership_until_reconciled() {
 /// The real Orbit processor against a fake Gateway, then a switch back to standalone Local + MCP.
 #[tokio::test]
 async fn direct_delivery_pending_batch_upload_across_upgrade_finishes_on_batch() {
-    let f = Fixture::new();
+    let f = Fixture::new().await;
     let gateway = serve(vec![
         Reply::new(201, r#"{"data":{"id":1}}"#),
         Reply::new(204, ""),

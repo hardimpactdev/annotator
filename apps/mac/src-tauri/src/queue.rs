@@ -171,7 +171,7 @@ impl QueueMonitor {
     }
 
     async fn listen(&self, client: &AnnotationClient, generation: u64) {
-        if let Ok(response) = self.stream.get(client.events_url()).send().await {
+        if let Ok(response) = client.send(self.stream.get(client.events_url())).await {
             if response.status().as_u16() == 200 && self.refresh(client, generation).await {
                 self.set_connection(Connection::Live, generation);
                 let mut bytes = response.bytes_stream();

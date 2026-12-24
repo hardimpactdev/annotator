@@ -11,15 +11,16 @@ ScreenCaptureKit and the desktop overlay. No Mac webviews remain.
 
 ## Host protocol (SwiftUI ↔ Rust)
 
-Inherited stdin/stdout pipes, one JSON object per line. No listening socket.
+The host and core use inherited stdin/stdout pipes, one JSON object per line.
 Requests: `{"id":"uuid","command":"get_state","args":{}}`.
 Replies: `{"id":"uuid","result":...}` or `{"id":"uuid","error":"message"}`.
 Events: `{"event":"state","payload":...}`. Events and replies can interleave;
 request IDs match replies. Commands and camelCase argument names remain stable.
 Malformed arguments and unknown commands return errors. Host requests time out
 after 135 seconds by default. Edits and microphone actions are ordered notifications
-without request IDs. Rust sets the HTTP deadlines for Operator. EOF stops the core
-and the capture helper. Logs go to stderr and the existing log file, never stdout.
+without request IDs. Rust sets the HTTP deadlines for Operator. EOF or SIGTERM stops
+the server, core and capture helper. Logs go to stderr and the existing log file,
+never stdout.
 
 UI events, in addition to the state and comment events below:
 
@@ -86,14 +87,52 @@ The host keeps the global Escape shortcut registered until selection ends.
 
 Persisted state:
 - Settings: `~/Library/Application Support/com.nckrtl.annotator/settings.json`. Fields and
-  defaults from `src-tauri/src/settings.rs` in camelCase: `serverAutoStart, serverURL,
+  defaults from `src-tauri/src/settings.rs` in camelCase: `serverURL,
   operatorEnabled, operatorAutoStart, hotkey {keyCode, modifiers (Carbon flags)}`.
-  Unknown keys, such as those of the removed Conn sessions, are ignored.
+  The core ignores the old auto-start flag and other unknown keys.
 - Projects: `~/.config/annotator/routes.json`, same format as `src-tauri/src/projects.rs`:
   `{id, name, root, instructions, bundleIds, urlPrefixes}`. A project's old `notes` key is
   read as `instructions`. Window title rules were removed; an old `titleContains` key is ignored.
 - Retry store: `~/Library/Application Support/Annotator/{pending,failed}/<id>.json` (unchanged).
 - Local server: `src-tauri/src/local_server.rs`.
+
+### Local queue and MCP
+
+The default Server URL is `http://127.0.0.1:29703/annotations`. HTTP on
+`localhost` or `127.0.0.1` with that path selects the built-in server on
+the given port. The listener binds only to `127.0.0.1`. Saving another valid
+URL stops it and switches the client to the remote queue. Local reads and
+delivery wait until the core owns the port and store. A failed start leaves
+the outbox intact. The core retries and reports the error in Settings.
+
+The core opens `~/.t3/dev/annotations` if it exists, or if a migrated
+`annotations.legacy` file sits next to it. Otherwise it uses
+`~/.annotator/annotations`. It holds `.server.pid` while serving the store.
+A blocking worker serializes reads and writes. The store keeps the numbered
+JSON records, sequence counter and deleted IDs. It recovers unfinished moves
+from `.transition.json` and keeps unreadable files for repair. The next read
+picks up manual edits. API changes also wake `GET /annotations/events`.
+
+The core writes `~/.annotator/server-<port>.json` for discovery. On upgrade
+it checks the recorded process start time, script, listening socket and
+`/health` identity before sending SIGTERM to an old `serve.mjs` server.
+It retries binding for five seconds. On quit it removes its discovery file,
+closes event streams and answers queued requests with 503. It waits up to two
+seconds for the running store operation, then releases the store lock. If a
+file write is still running at exit, the lock stays and the next start treats
+it as stale.
+
+Agent prompts and "Open in browser" use `http://127.0.0.1:<port>/annotations`
+for a local Server URL, whatever its spelling. Record reads escape the first
+letter of the IDs `events` and `skill`, as `mcp.mjs` does.
+
+Settings shows the local MCP URL, normally `http://127.0.0.1:29703/mcp`.
+POST one JSON-RPC message at a time. Notifications get HTTP 202. GET and
+DELETE get 405. Send the `Mcp-Session-Id` from `initialize` on later requests.
+The five tools are `annotations_list`, `annotations_get`, `annotations_claim`,
+`annotations_complete` and `annotations_release`. The last three require the
+session ID or an explicit `holder`. Reuse the same holder after a restart.
+The server stores the holder on each claim and keeps no session table.
 
 ### Events Rust emits (to all windows)
 
@@ -112,7 +151,7 @@ type QueueItem = { id: string; number?: number; status: string; comment: string;
 type AppState = {
   health: { tone: Tone; title: string };          // AppController.health
   serverURL: string;
-  localServer: null | { busy: boolean; running: boolean; error?: string; hasLog: boolean };
+  localServer: null | { mcpURL: string; running: boolean; error?: string; hasLog: boolean };
   queueReachable: boolean;                       // false → show "New annotations are saved locally…"
   annotating: boolean;
   hotkey: { keyCode: number; modifiers: number; display: string };
@@ -129,7 +168,7 @@ type CommentTarget = { id: string; label: string; mode: "element" | "window" | "
 
 ### Commands
 
-Menu: `get_state`, `toggle_annotating`, `server_control {action: "start"|"stop"|"restart"}`,
+Menu: `get_state`, `toggle_annotating`,
 `show_server_log`, `open_server`, `open_settings {tab?: "general"|"projects"}`, `open_onboarding`,
 `open_annotation {id}`, `clear_open` (deletes all open items; returns `{failed: number}`),
 `retry_now`, `show_failed`, `copy_prompt {scope: "inbox"|"all"|projectId}`,
@@ -173,7 +212,7 @@ Folder selection uses the host’s `NSOpenPanel`. See AGENTS.md for window decis
 The library combines list and detail. It sorts annotations by newest number,
 which preserves the queue's timeline rather than sorting comments alphabetically.
 Search, filters, screenshots, copy and confirmed deletion live here. Settings,
-Projects and the menu provide server controls, retries, failed files and agent
+Projects and the menu provide server settings, retries, failed files and agent
 prompts. Annotator starts no agent sessions: users paste a copied prompt into any agent. The editor preserves project order because routing uses the
 first match. Saved locations stay the same. Dictation setting keys migrate as described in AGENTS.md.
 

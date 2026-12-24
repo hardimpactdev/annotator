@@ -185,16 +185,59 @@ impl AnnotationClient {
         url
     }
 
+    /// `<base>/<id>`. IDs that also name routes get their first letter
+    /// escaped, as mcp.mjs does, so `events` is a record and not the stream.
+    fn record_url(&self, id: &str) -> url::Url {
+        let mut url = self.appending(id);
+        if matches!(id, "events" | "skill") {
+            let path = url.path().strip_suffix(id).unwrap_or_default().to_owned();
+            url.set_path(&format!("{path}%{:02X}{}", id.as_bytes()[0], &id[1..]));
+        }
+        url
+    }
+
     pub fn events_url(&self) -> url::Url {
         self.appending("events")
+    }
+
+    pub async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response, String> {
+        let Some(port) = crate::local_server::LocalServer::port(&self.base) else {
+            return request.send().await.map_err(|e| describe(&e));
+        };
+        let _lease = crate::local_server::lease(port).await?;
+        // Never resolve localhost to a different listener or use a proxy. Keep
+        // the saved URL unchanged because it also identifies outbox entries.
+        // A request, body included, must finish in 15 s. Only the event
+        // stream stays open; its reader checks the heartbeat.
+        const DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+        fn builder() -> reqwest::ClientBuilder {
+            reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).pool_max_idle_per_host(0)
+        }
+        static LOCAL: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+            builder().timeout(DEADLINE).build().expect("loopback client")
+        });
+        static STREAM: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+            builder().build().expect("loopback stream client")
+        });
+        let mut request = request.build().map_err(|e| describe(&e))?;
+        let url = request.url_mut();
+        url.set_host(Some("127.0.0.1")).expect("IPv4 loopback");
+        if url.path().trim_end_matches('/') == "/annotations" {
+            url.set_path("/annotations");
+        }
+        let stream = request.method() == reqwest::Method::GET && request.url().path() == "/annotations/events";
+        let client = if stream { &*STREAM } else { &*LOCAL };
+        tokio::time::timeout(DEADLINE, client.execute(request)).await
+            .map_err(|_| "The annotation server timed out.".to_owned())?
+            .map_err(|e| describe(&e))
     }
 
     /// Posts an encoded record, as the retry store keeps it.
     pub async fn post(&self, body: Vec<u8>) -> PostResult {
         let request = self.http.post(self.base.clone()).header("Content-Type", "application/json").body(body);
-        let response = match request.send().await {
+        let response = match self.send(request).await {
             Ok(response) => response,
-            Err(error) => return PostResult::Unreachable(describe(&error)),
+            Err(error) => return PostResult::Unreachable(error),
         };
         let status = response.status().as_u16();
         if status == 429 {
@@ -220,7 +263,7 @@ impl AnnotationClient {
         if !is_valid_id(id) {
             return false;
         }
-        match self.http.delete(self.appending(id)).send().await {
+        match self.send(self.http.delete(self.record_url(id))).await {
             Ok(response) => matches!(response.status().as_u16(), 200 | 404),
             Err(_) => false,
         }
@@ -231,8 +274,7 @@ impl AnnotationClient {
     pub async fn queue(&self) -> Result<(QueueSummary, Vec<Value>), QueueError> {
         let mut url = self.base.clone();
         url.query_pairs_mut().append_pair("screenshots", "0");
-        let response = self.http.get(url).send().await
-            .map_err(|error| QueueError::Unreachable(describe(&error)))?;
+        let response = self.send(self.http.get(url)).await.map_err(QueueError::Unreachable)?;
         let status = response.status().as_u16();
         if status != 200 {
             return Err(QueueError::BadStatus(status));
@@ -250,7 +292,7 @@ impl AnnotationClient {
         if !is_valid_id(id) {
             return None;
         }
-        let response = self.http.get(self.appending(id)).send().await.ok()?;
+        let response = self.send(self.http.get(self.record_url(id))).await.ok()?;
         match response.status().as_u16() {
             200 => {
                 let body: Value = serde_json::from_slice(&response.bytes().await.ok()?).ok()?;
@@ -260,7 +302,7 @@ impl AnnotationClient {
             404 => return None,
             _ => {}
         }
-        let response = self.http.get(self.base.clone()).send().await.ok()?;
+        let response = self.send(self.http.get(self.base.clone())).await.ok()?;
         if response.status().as_u16() != 200 {
             return None;
         }

@@ -86,7 +86,6 @@ pub fn key_name(code: u32) -> String {
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub processor: crate::processor::Selection,
-    pub server_auto_start: bool,
     #[serde(rename = "serverURL")]
     pub server_url: String,
     #[serde(rename = "operatorEnabled")]
@@ -100,7 +99,6 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             processor: Default::default(),
-            server_auto_start: true,
             server_url: DEFAULT_SERVER_URL.into(),
             operator_enabled: true,
             operator_auto_start: true,
@@ -124,6 +122,16 @@ impl Settings {
 
     pub fn server(&self) -> Option<url::Url> {
         service_url::parse(&self.server_url)
+    }
+
+    /// The queue URL for agent prompts and the browser. A local URL becomes the
+    /// built-in server's canonical one, so `/annotations/` still works. The saved
+    /// spelling stays as is, because it also names outbox entries.
+    pub fn handoff_url(&self) -> String {
+        match self.server().and_then(|url| crate::local_server::LocalServer::port(&url)) {
+            Some(port) => format!("http://127.0.0.1:{port}/annotations"),
+            None => self.server_url.clone(),
+        }
     }
 
     /// Only resolve the selection for new captures. Never reinterpret the
@@ -234,16 +242,16 @@ mod tests {
     fn defaults_and_partial_files() {
         let settings: Settings = serde_json::from_str(r#"{"serverURL":"http://localhost:1/annotations"}"#).unwrap();
         assert_eq!(settings.server_url, "http://localhost:1/annotations");
-        assert!(settings.server_auto_start);
         assert_eq!(settings.hotkey, Hotkey::STANDARD);
         // Keys of the removed Conn sessions are ignored.
-        let old: Settings = serde_json::from_str(r#"{"t3Enabled":true,"t3Endpoint":"http://x","t3Nudge":true}"#).unwrap();
+        let old: Settings = serde_json::from_str(r#"{"serverAutoStart":false,"t3Enabled":true,"t3Endpoint":"http://x","t3Nudge":true}"#).unwrap();
         assert_eq!(old, Settings::default());
         let json = serde_json::to_value(Settings::default()).unwrap();
-        for key in ["serverAutoStart", "serverURL", "operatorEnabled", "operatorAutoStart", "hotkey"] {
+        for key in ["serverURL", "operatorEnabled", "operatorAutoStart", "hotkey"] {
             assert!(json.get(key).is_some(), "{key}");
         }
-        assert_eq!(json.as_object().unwrap().len(), 6);
+        assert!(json.get("serverAutoStart").is_none());
+        assert_eq!(json.as_object().unwrap().len(), 5);
         assert_eq!(json["hotkey"], serde_json::json!({"keyCode": 0, "modifiers": 2304}));
     }
 
@@ -253,10 +261,8 @@ mod tests {
         let mut new = old.clone();
         new.server_url = "http://example.com/annotations".into();
         new.hotkey = Hotkey { key_code: 1, modifiers: SHIFT };
-        new.server_auto_start = false;
         let merged = old.merged(new);
         assert_eq!(merged.server_url, DEFAULT_SERVER_URL);
         assert_eq!(merged.hotkey, Hotkey::STANDARD);
-        assert!(!merged.server_auto_start);
     }
 }

@@ -2,7 +2,7 @@
 
 Browser annotations with voice input and a local task server for coding agents. Requires Node.js 22 or newer for the CLI.
 
-This package is not published to npm. Run it from a checkout of [hardimpactdev/annotator](https://github.com/hardimpactdev/annotator). The commands below assume the checkout is at `~/apps/annotator`, the path the Mac app uses, and run from its root.
+This package is not published to npm. Run it from a checkout of [hardimpactdev/annotator](https://github.com/hardimpactdev/annotator). Run the browser package commands below from the checkout root.
 
 Build the package once, and again after you pull changes:
 
@@ -11,13 +11,13 @@ bun install --frozen-lockfile
 bun run build
 ```
 
-Start the local server:
+Start the browser package server:
 
 ```sh
 node packages/annotator/bin/serve.mjs serve
 ```
 
-`bun packages/annotator/bin/serve.mjs serve` works too. The Mac app runs `node ~/apps/annotator/packages/annotator/bin/serve.mjs start` with `--state`, `--port 29703` and `--store`; see [Local annotation server](#local-annotation-server).
+`bun packages/annotator/bin/serve.mjs serve` works too.
 
 To use the toolbar in your development project, choose one:
 
@@ -70,6 +70,20 @@ window.__ANNOTATOR_HOST__ = host;
 ```
 
 The page passes only the action, never a URL. The host decides where the request goes, so a page cannot use the host to reach other local services. Dictation is on while `window.__ANNOTATOR_HOST__.dictation` is a function. `false` or a rejection shows the same error as a failed `post` request. The overlay passes an abort signal and stops waiting after 10 seconds for a start, and after 15 seconds for a stop and its paste. Clicking the next element stops dictation, waits for the paste, and saves the annotation; `stopOnNextElement: false` turns that off. `autoStart: false` waits for the microphone button. The snake_case names `auto_start` and `stop_on_next_element` also work.
+
+## Annotator for Mac
+
+Open the Mac app to serve `http://127.0.0.1:29703/annotations`. It needs no
+Node.js, Bun or checkout. Copy the [MCP URL](#use-an-mcp-client) in Settings.
+Changing the local port updates both URLs on save. A remote Server URL turns
+off the built-in server. Local agents can reach the queue while the app is open.
+
+The app reads the same store format as the browser server. It uses
+`~/.t3/dev/annotations` if present, including after a single-file migration,
+and `~/.annotator/annotations` otherwise.
+It picks up manual file edits on the next read. It never logs comment text.
+The built-in listener accepts loopback connections only. The browser CLI below
+provides the network options, file watcher and `/inject.js`.
 
 ## Local annotation server
 
@@ -125,7 +139,14 @@ When the browser runs on a different machine, its loopback address does not reac
 
 ## Use an MCP client
 
-Start the local server first. For automatic discovery, run `node packages/annotator/bin/serve.mjs serve --state "$HOME/.annotator/server-local.json"`. Configure your MCP client to launch `bin/mcp.mjs` from the checkout with Node.js over stdio. Use the absolute path. To select a specific queue, pass the printed URL:
+For the Mac app, choose Streamable HTTP in your MCP client and paste the URL
+from Settings. The default is `http://127.0.0.1:29703/mcp`. Send the
+`Mcp-Session-Id` returned by `initialize` on later requests. It acts as the
+default claim holder. Reuse it after the app restarts to finish open claims.
+Without a session ID, supply a `holder` on claim, complete and release.
+
+For the browser CLI and clients that use stdio, start the package server first.
+For automatic discovery, run `node packages/annotator/bin/serve.mjs serve --state "$HOME/.annotator/server-local.json"`. Configure your MCP client to launch `bin/mcp.mjs` from the checkout with Node.js over stdio. Use the absolute path. To select a specific queue, pass the printed URL:
 
 ```json
 {
@@ -142,13 +163,13 @@ Start the local server first. For automatic discovery, run `node packages/annota
 }
 ```
 
-The adapter uses `--url`, then `ANNOTATOR_SERVER_URL`, then the single live loopback server in `~/.annotator/server-*.json`. It only calls the server over HTTP. Run both processes from the same checkout.
+The adapter uses `--url`, then `ANNOTATOR_SERVER_URL`, then the single live loopback server in `~/.annotator/server-*.json`. It only calls the server over HTTP. It can also discover the running Mac app.
 
 - `annotations_list` filters by `status` and `project`. `annotations_get` takes an `id`. Screenshots are omitted unless you set `includeScreenshots` on list or `includeScreenshot` on get.
 - `annotations_claim` accepts an optional `id` or takes the next eligible record. Both list and claim match `project` exactly. They check `native.project` for Mac captures, then fall back to `project` and finally `metadata.project`. An empty queue returns `null`.
 - `annotations_complete` and `annotations_release` take `id` and `summary`. Release with `question: true` to pause automatic claims until you claim by ID.
 
-Each MCP process uses one holder. To resume a claim in a different process, supply the original `holder` on the claim and subsequent calls.
+Each stdio adapter process uses one holder. To resume a claim in a different process, supply the original `holder` on the claim and subsequent calls.
 
 ## Browsers on another machine
 

@@ -167,10 +167,33 @@ import AnnotatorCore
 /// The settings Rust returns by default: standalone Local + MCP.
 private let defaultSettings: JSON = .object([
     "processor": .object(["processorId": .string("local"), "destinationKey": .string("")]),
-    "serverAutoStart": .bool(true), "serverURL": .string("http://127.0.0.1:29703/annotations"),
+    "serverURL": .string("http://127.0.0.1:29703/annotations"),
     "operatorEnabled": .bool(true), "operatorAutoStart": .bool(true),
     "hotkey": .object(["keyCode": .number(0), "modifiers": .number(2304)]),
 ])
+
+@Test func serverSettingsFollowTheSavedEndpoint() {
+    #expect(defaultSettings["serverAutoStart"] == .null)
+    let remote = ServerSetting(.null)
+    #expect(remote.status == "Remote")
+    #expect(remote.mcpURL == nil)
+    #expect(!remote.hasLog)
+    let url = "http://127.0.0.1:39871/mcp"
+    var local: JSON = .object(["mcpURL": .string(url), "running": .bool(false)])
+    #expect(ServerSetting(local).status == "Starting…")
+    local["error"] = .string("Port 39871 is in use.")
+    local["hasLog"] = .bool(true)
+    let failed = ServerSetting(local)
+    #expect(failed.status == "Retrying")
+    #expect(failed.error == "Port 39871 is in use.")
+    #expect(failed.hasLog)
+    local["running"] = .bool(true)
+    local["error"] = .null
+    let running = ServerSetting(local)
+    #expect(running.status == "Running")
+    #expect(running.error == nil)
+    #expect(running.mcpURL == url)
+}
 
 @Test func processorPickerDefaultsToLocalAndShowsNoGateway() throws {
     #expect(ProcessorSetting.id(defaultSettings) == "local")
@@ -191,7 +214,7 @@ private let defaultSettings: JSON = .object([
     // Switching away and back keeps an edited URL until Local is chosen.
     ProcessorSetting.choose("orbit", in: &settings)
     #expect(ProcessorSetting.url(settings) == "https://orbit.example.test")
-    for key in ["serverAutoStart", "serverURL", "operatorEnabled", "operatorAutoStart", "hotkey"] {
+    for key in ["serverURL", "operatorEnabled", "operatorAutoStart", "hotkey"] {
         #expect(settings[key] == defaultSettings[key], "\(key)")
     }
     // The bridge payload round-trips through `save_settings` unchanged, with no token fields.

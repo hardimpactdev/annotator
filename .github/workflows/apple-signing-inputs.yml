@@ -343,12 +343,8 @@ jobs:
               "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/MacOS/annotator-native",
               "Annotator.app/Contents/Resources/annotator-core",
           }
+          # annotator-core embeds the Chrome extension. The bundle holds no .js file.
           REQUIRED_FILES = ALLOWED_EXECUTABLES | {
-              "Annotator.app/Contents/Resources/chrome-extension/manifest.json",
-              "Annotator.app/Contents/Resources/chrome-extension/background.js",
-              "Annotator.app/Contents/Resources/chrome-extension/popup.html",
-              "Annotator.app/Contents/Resources/chrome-extension/popup.js",
-              "Annotator.app/Contents/Resources/chrome-extension/popup.css",
               "Annotator.app/Contents/Info.plist",
               "Annotator.app/Contents/Resources/Annotator.icns",
               "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/Info.plist",
@@ -438,6 +434,8 @@ jobs:
                       continue
 
                   files_seen.add(name)
+                  if lower.endswith(".js"):
+                      raise SystemExit(f"{zip_name}: JavaScript file {name!r}; the signer refuses .js outside a Safari extension")
                   if name.startswith("Annotator.app/Contents/MacOS/"):
                       app_macos_entries.add(name[len("Annotator.app/Contents/MacOS/"):])
                   elif name.startswith(f"{ALLOWED_NESTED_APP}/Contents/MacOS/"):

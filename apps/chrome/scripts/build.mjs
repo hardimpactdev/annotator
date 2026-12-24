@@ -221,5 +221,5 @@ cpSync(join(rootDir, "extension/popup.css"), join(extensionDistDir, "popup.css")
 cpSync(generatedRunnerPath, join(distDir, "probe-runner.mjs"));
 rmSync(buildTmpDir, { recursive: true, force: true });
 
-// The Mac app bundles this folder as Contents/Resources/chrome-extension.
+// The Mac app's annotator-core embeds this folder at compile time (apps/mac/src-tauri/build.rs).
 console.log(`Built extension: ${extensionDistDir}`);

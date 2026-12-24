@@ -117,6 +117,11 @@ jobs:
           DESIGN_KIT_PATH: ${{ github.workspace }}/design-kit/DesignKit
         run: scripts/bundle-unsigned.sh --commit "$GITHUB_SHA" --out "$RUNNER_TEMP/unsigned"
 
+      # Orbit's signer refuses .js files. Prove the checks refuse one, and that a release
+      # build without the built extension fails.
+      - name: Test the bundle checks
+        run: scripts/test-bundle-checks.sh build/debug/Annotator.app "$RUNNER_TEMP/unsigned/Annotator.app"
+
   verdict:
     name: Checks verdict
     if: always()

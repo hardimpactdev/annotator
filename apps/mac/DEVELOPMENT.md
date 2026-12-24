@@ -8,7 +8,7 @@ surface decisions, build requirements and verification limits.
 git clone https://github.com/hardimpactdev/design-kit ~/apps/design-kit
 bun install --frozen-lockfile
 bun run --cwd ../../packages/annotator build   # web-anchor, for the extension
-bun run --cwd ../chrome build                  # the bundled Chrome extension
+bun run --cwd ../chrome build                  # the Chrome extension annotator-core embeds
 scripts/build-app.sh --debug
 open build/debug/Annotator.app
 scripts/test.sh

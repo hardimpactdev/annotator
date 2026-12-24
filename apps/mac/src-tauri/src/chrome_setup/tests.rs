@@ -1,23 +1,64 @@
-use super::{extension_id, Setup};
+use super::{extension_id, files, Files, Setup, EXTENSION, EXTENSION_SOURCE};
 use crate::testutil::temp_dir;
+
+#[path = "extension_files.rs"]
+mod extension_files;
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-/// A temporary home, a fake bundled extension and a fake helper binary.
+/// A synthetic embedded extension.
+const BUNDLED: Files = &[
+    (
+        "manifest.json",
+        br#"{"name":"Annotator Chrome Bridge","version":"0.2.0"}"#,
+    ),
+    ("background.js", b"// 0.2.0\n"),
+    ("icons/icon-16.png", &[137, 80, 78, 71]),
+    ("icons/icon-128.png", &[137, 80, 78, 71, 0, 1]),
+];
+
+/// Every file under `folder` with its bytes, sorted by path.
+fn tree(folder: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    files(folder)
+        .unwrap()
+        .into_iter()
+        .map(|rel| {
+            let bytes = std::fs::read(folder.join(&rel)).unwrap();
+            (rel, bytes)
+        })
+        .collect()
+}
+
+/// The embedded files as a sorted tree.
+fn expected(bundled: Files) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out: Vec<_> = bundled
+        .iter()
+        .map(|(name, body)| (PathBuf::from(name), body.to_vec()))
+        .collect();
+    out.sort();
+    out
+}
+
+/// What the extension folder's parent holds besides `extension`.
+fn leftovers(setup: &Setup) -> Vec<String> {
+    std::fs::read_dir(setup.folder())
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name != "extension")
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A temporary home, a synthetic embedded extension and a fake helper binary.
 fn fixture(name: &str) -> (Setup, PathBuf) {
     let root = temp_dir(name);
     std::fs::create_dir_all(&root).unwrap();
     let root = std::fs::canonicalize(root).unwrap();
-    let bundled = root.join("Annotator.app/Contents/Resources/chrome-extension");
-    std::fs::create_dir_all(bundled.join("icons")).unwrap();
-    std::fs::write(
-        bundled.join("manifest.json"),
-        r#"{"name":"Annotator Chrome Bridge","version":"0.2.0"}"#,
-    )
-    .unwrap();
-    std::fs::write(bundled.join("background.js"), "// 0.2.0\n").unwrap();
-    std::fs::write(bundled.join("icons/icon-16.png"), [137, 80, 78, 71]).unwrap();
+    std::fs::create_dir_all(root.join("Annotator.app/Contents/Resources")).unwrap();
     let helper = root.join("Annotator.app/Contents/Resources/annotator-core");
     std::fs::write(&helper, "binary").unwrap();
     let home = root.join("home");
@@ -26,7 +67,7 @@ fn fixture(name: &str) -> (Setup, PathBuf) {
         Setup {
             home,
             helper,
-            bundled,
+            bundled: BUNDLED,
         },
         root,
     )
@@ -51,10 +92,12 @@ fn extension_ids_match_chromium_for_a_known_path() {
     );
     assert_eq!(extension_id(known), "lbhplkaeoeipncdppddllemhfhhejjol");
     // A real folder uses its real path, like Chrome does.
-    let (setup, root) = fixture("chrome-id");
+    let (_, root) = fixture("chrome-id");
+    let real = root.join("real");
+    std::fs::create_dir_all(&real).unwrap();
     let linked = root.join("linked");
-    std::os::unix::fs::symlink(&setup.bundled, &linked).unwrap();
-    assert_eq!(extension_id(&linked), extension_id(&setup.bundled));
+    std::os::unix::fs::symlink(&real, &linked).unwrap();
+    assert_eq!(extension_id(&linked), extension_id(&real));
     assert!(extension_id(&linked)
         .bytes()
         .all(|b| (b'a'..=b'p').contains(&b)));
@@ -96,9 +139,21 @@ fn setup_writes_a_locked_manifest_and_copies_the_extension() {
             & 0o777,
         0o644
     );
+    assert_eq!(tree(&setup.extension()), expected(BUNDLED));
+    for rel in files(&setup.extension()).unwrap() {
+        let mode = std::fs::metadata(setup.extension().join(rel))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o644);
+    }
     assert_eq!(
-        std::fs::read(setup.extension().join("icons/icon-16.png")).unwrap(),
-        [137, 80, 78, 71]
+        std::fs::metadata(setup.extension().join("icons"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
     );
     let status = setup.status();
     assert_eq!(
@@ -173,7 +228,7 @@ fn launch_moves_a_node_setup_to_this_helper_with_the_same_extension_id() {
     let moved_setup = Setup {
         home: setup.home.clone(),
         helper: moved.clone(),
-        bundled: setup.bundled.clone(),
+        bundled: setup.bundled,
     };
     assert_eq!(moved_setup.refresh(), Ok(true));
     assert_eq!(read(&setup.manifest())["path"], json!(moved));
@@ -181,12 +236,152 @@ fn launch_moves_a_node_setup_to_this_helper_with_the_same_extension_id() {
 }
 
 #[test]
+fn an_altered_folder_is_out_of_date_and_gets_replaced() {
+    let (setup, root) = fixture("chrome-altered");
+    setup.install().unwrap();
+    let id = extension_id(&setup.extension());
+    let extension = setup.extension();
+    let alterations: [(&str, &dyn Fn()); 4] = [
+        ("a changed icon", &|| {
+            std::fs::write(extension.join("icons/icon-16.png"), [0]).unwrap()
+        }),
+        ("an extra file", &|| {
+            std::fs::write(extension.join("icons/extra.png"), [0]).unwrap()
+        }),
+        ("a missing file", &|| {
+            std::fs::remove_file(extension.join("background.js")).unwrap()
+        }),
+        ("a symlink", &|| {
+            std::fs::remove_file(extension.join("background.js")).unwrap();
+            std::os::unix::fs::symlink(
+                extension.join("manifest.json"),
+                extension.join("background.js"),
+            )
+            .unwrap();
+        }),
+    ];
+    for (what, alter) in alterations {
+        alter();
+        assert_eq!(setup.status()["current"], false, "{what}");
+        assert_eq!(setup.refresh(), Ok(true), "{what}");
+        assert_eq!(tree(&extension), expected(BUNDLED), "{what}");
+        assert_eq!(extension_id(&extension), id, "{what}: the ID stays");
+        assert_eq!(setup.status()["current"], true, "{what}");
+        assert!(
+            leftovers(&setup).is_empty(),
+            "{what}: {:?}",
+            leftovers(&setup)
+        );
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_failed_write_leaves_no_partial_folder() {
+    // `a` is a file, so `a/b` cannot be written.
+    const BROKEN: Files = &[("manifest.json", b"{}"), ("a", b"1"), ("a/b", b"2")];
+
+    // A first setup fails without a folder or a manifest.
+    let (mut setup, root) = fixture("chrome-write-fails");
+    setup.bundled = BROKEN;
+    let error = setup.install().unwrap_err();
+    assert!(error.starts_with("Could not update"), "{error}");
+    assert!(!setup.extension().exists());
+    assert!(!setup.manifest().exists());
+    assert!(leftovers(&setup).is_empty(), "{:?}", leftovers(&setup));
+
+    // A failed update keeps the old folder whole, with its ID.
+    setup.bundled = BUNDLED;
+    setup.install().unwrap();
+    let id = extension_id(&setup.extension());
+    setup.bundled = BROKEN;
+    let error = setup.refresh().unwrap_err();
+    assert!(error.starts_with("Could not update"), "{error}");
+    assert_eq!(tree(&setup.extension()), expected(BUNDLED));
+    assert_eq!(extension_id(&setup.extension()), id);
+    assert!(leftovers(&setup).is_empty(), "{:?}", leftovers(&setup));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn a_build_without_the_extension_cannot_set_up() {
     let (mut setup, root) = fixture("chrome-unavailable");
-    setup.bundled = root.join("missing");
-    assert!(setup.install().is_err());
+    setup.bundled = &[];
+    assert_eq!(
+        setup.install(),
+        Err("This build of Annotator has no Chrome extension.".into())
+    );
     assert_eq!(setup.status()["available"], false);
     assert!(!setup.manifest().exists());
+    assert!(!setup.folder().exists());
+
+    // An existing setup stays as it is.
+    setup.bundled = BUNDLED;
+    setup.install().unwrap();
+    setup.bundled = &[];
+    assert_eq!(setup.refresh(), Ok(false));
+    assert_eq!(tree(&setup.extension()), expected(BUNDLED));
+    assert_eq!(setup.status()["current"], false);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The real embedded files match `apps/chrome/dist/extension` byte for byte, icons too,
+/// and a setup writes exactly them.
+#[test]
+fn an_extension_with_a_missing_asset_is_incomplete() {
+    let root = temp_dir("chrome-incomplete");
+    let folder = root.join("extension");
+    std::fs::create_dir_all(folder.join("icons")).unwrap();
+    for name in extension_files::EXTENSION_FILES {
+        std::fs::write(folder.join(name), name).unwrap();
+    }
+    std::fs::write(folder.join("icons/extra.png"), [1]).unwrap();
+    let all = extension_files::extension_files(&folder).unwrap();
+    assert_eq!(all.len(), 10, "extra files are embedded too: {all:?}");
+
+    // The builder writes the manifest before the popup assets.
+    std::fs::remove_file(folder.join("popup.css")).unwrap();
+    let error = extension_files::extension_files(&folder).unwrap_err();
+    assert!(
+        error.contains("is incomplete") && error.contains("popup.css"),
+        "{error}"
+    );
+    std::fs::write(folder.join("popup.css"), "").unwrap();
+
+    std::fs::remove_file(folder.join("background.js")).unwrap();
+    std::os::unix::fs::symlink(folder.join("popup.js"), folder.join("background.js")).unwrap();
+    assert!(
+        extension_files::extension_files(&folder).is_err(),
+        "a symlink"
+    );
+    assert!(extension_files::extension_files(&root.join("missing")).is_err());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn the_embedded_extension_matches_the_built_folder() {
+    let source = Path::new(EXTENSION_SOURCE);
+    if EXTENSION.is_empty() {
+        #[cfg(not(debug_assertions))]
+        panic!("only a debug build may omit the extension");
+        // The same rule as `build.rs`: an incomplete folder embeds nothing.
+        assert!(
+            extension_files::extension_files(source).is_err(),
+            "{} is complete, but the build embedded nothing",
+            source.display()
+        );
+        return;
+    }
+    assert_eq!(expected(EXTENSION), tree(source));
+    for icon in [16, 32, 48, 128] {
+        let name = format!("icons/icon-{icon}.png");
+        assert!(EXTENSION.iter().any(|(n, _)| *n == name), "{name}");
+    }
+    let (mut setup, root) = fixture("chrome-embedded");
+    setup.bundled = EXTENSION;
+    setup.install().unwrap();
+    assert_eq!(tree(&setup.extension()), tree(source));
+    assert_eq!(setup.status()["current"], true);
     let _ = std::fs::remove_dir_all(root);
 }
 

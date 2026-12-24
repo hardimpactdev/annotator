@@ -16,9 +16,11 @@ The browser package keeps its own server. Keep their HTTP and store formats
 compatible. The Mac build embeds only the two Markdown skills from
 `packages/annotator/bin`. Do not import code across this boundary.
 
-The Mac app bundles the built extension (`apps/chrome/dist/extension`) as
-`Contents/Resources/chrome-extension`. Build `packages/annotator`, then
-`apps/chrome`, before the Mac app. The extension and the Rust helper share the
+The Mac app's `annotator-core` embeds the built extension
+(`apps/chrome/dist/extension`) at compile time. The bundle holds no `.js` file,
+because the signer refuses JavaScript outside a Safari extension. Build
+`packages/annotator`, then `apps/chrome`, before the Mac app. A release build
+fails without the extension. The extension and the Rust helper share the
 wire contract in `apps/chrome/src/shared/protocol.ts`.
 
 `LICENSE` is at the root, and `packages/annotator/LICENSE` is a copy for npm. Keep them identical.

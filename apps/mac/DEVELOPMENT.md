@@ -26,6 +26,25 @@ depends on Tauri. Its command handlers and events are carried by inherited JSON
 pipes. See [docs/port.md](docs/port.md). The npm package and its browser canvas
 remain independent.
 
+## Built-in annotation server
+
+Open Annotator to start the queue at `http://127.0.0.1:29703/annotations`.
+The app needs no source checkout, Node.js or Bun to run. In Settings, copy
+`http://127.0.0.1:29703/mcp` into a Streamable HTTP client. Both URLs use the
+port saved in Server URL. A remote queue turns off the local listener.
+Quitting closes event streams and frees the port. Local agents need the app open.
+
+If the server cannot start, Settings shows the reason. Open the server log
+there or read `~/.annotator/server-<port>.log`. The core retries automatically.
+It keeps unsent comments in the outbox. Leave an unfamiliar listener alone.
+See [the process guide](docs/port.md) for the store and upgrade rules.
+
+The core smoke script uses an isolated home, a fixture helper and a PATH with
+only Python. It exercises the built-in queue, remote retry, port conflicts,
+upgrade checks and immediate relaunch. It never uses the user's store.
+
+## UI fixtures
+
 Debug demo mode uses made-up data and does not start the core or capture helper:
 
 ```sh

@@ -67,7 +67,6 @@ impl Fixture {
                 last_target: None,
                 helper_error: None,
                 screen_pane_pending: false,
-                server_watch: None,
             }),
             queue: QueueMonitor::new(|| {}, || {}),
             outbox,

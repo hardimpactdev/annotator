@@ -5,10 +5,13 @@ description = "Annotate anything on screen"
 edition = "2021"
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json"] }
+libc = "0.2"
+percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots", "stream"] }
-tokio = { version = "1", features = ["time", "sync", "macros", "process", "io-util", "rt-multi-thread", "fs"] }
+tokio = { version = "1", features = ["time", "sync", "macros", "process", "io-util", "rt-multi-thread", "fs", "signal", "net"] }
 futures-util = "0.3"
 uuid = { version = "1", features = ["v4"] }
 url = "2"
@@ -26,3 +29,6 @@ tokio-tungstenite = "0.28"
 # stripped proc-macro dylibs fail to load, so a clean release build fails. They never ship.
 [profile.release.build-override]
 strip = false
+
+[build-dependencies]
+cc = "1"

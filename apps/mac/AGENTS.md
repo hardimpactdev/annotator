@@ -19,7 +19,8 @@ helper. Read this file before you change it.
   checked out at `~/apps/annotator`. The root `AGENTS.md` covers the layout
   and the release rules.
 - The web package lives in `packages/annotator`. Do not change it from here.
-  This app only talks to its server over HTTP.
+  The Rust core serves the same HTTP API. Embed only `bin/SKILL.md` and
+  `bin/QUEUE-SKILL.md` from the web package at build time.
 - The current app includes project routing. It does not start or configure
   agent sessions. "Copy prompt" is the only handoff: the user pastes it into
   any agent, which claims and completes annotations over the server's HTTP API.
@@ -122,16 +123,18 @@ When the launch pass cannot reach the server, it runs again after the next
 successful queue load. The app counts `cancelled` records as finished, but
 retention deletes only `done` ones.
 
-Default base URL: `http://127.0.0.1:29703/annotations`, configurable in
-settings. Run a server for development with:
+The Rust core runs the built-in server at `http://127.0.0.1:29703/annotations`.
+It needs no checkout, Node.js or Bun at runtime. An HTTP URL with host
+`127.0.0.1` or `localhost` and path `/annotations` selects the local port.
+Other valid URLs select a remote queue. Saving a change switches servers.
+Settings shows startup errors. Keep comments queued until the core owns
+both the listener and the store.
 
-```bash
-node ~/apps/annotator/packages/annotator/bin/serve.mjs serve --port 29703 --store ~/.annotator/annotations
-```
-
-(The user also runs one from `~/apps/conn/apps/web` for Conn (T3 Code fork) work:
-`node node_modules/@nckrtl/annotator/bin/serve.mjs serve --port 29703 --store ~/.t3/dev/annotations`.
-Do not stop a server you did not start.)
+The same listener serves Streamable HTTP MCP at `http://127.0.0.1:29703/mcp`.
+Copy the URL from Settings. Agents can list, get, claim, complete and release
+annotations while the app is open. See [the process guide](docs/port.md)
+for claim holders and storage. The server binds only to IPv4 loopback.
+It sends events for API changes. Hand edits appear on the next read.
 
 Endpoints, all JSON with `Content-Type: application/json`:
 
@@ -139,7 +142,7 @@ Endpoints, all JSON with `Content-Type: application/json`:
 | --- | --- |
 | `GET <base>` | `{data: Annotation[], meta: {service: "@nckrtl/annotator", lastNumber, ...}}`. Check `meta.service` to confirm the server. The app sends `?screenshots=0` to leave screenshots out. Older servers ignore it, so the app also drops them itself. |
 | `GET <base>/<id>` | `200 {data: Annotation}` or `404`. The app reads one screenshot this way and checks `data.id`. Older servers answer `405`; on any status but 200 or 404 the app reads the full list instead. |
-| `GET <origin>/health` | `{ok: true, service: "@nckrtl/annotator"}` (older servers: `{ok: true}`). The app asks it to see whether a server already listens before it starts one. |
+| `GET <origin>/health` | `{ok: true, service: "@nckrtl/annotator"}` (older servers: `{ok: true}`). The core checks the service before taking over a verified legacy listener. |
 | `POST <base>` | Create. Body must have `id` (client-generated, see below) and a non-empty `comment`. The server adds `number`, `status: "todo"`, `createdAt`, `revision`. Re-posting the same `id` returns the existing record (200), so retries are safe. `410` means the record was deleted; do not resend. `413` means over 10 MiB. |
 | `GET <base>/events` | Server-sent events on any change. |
 | `POST <base>/claim` | Agents claim work. Not used by this app. |
@@ -251,7 +254,7 @@ use another checkout. Do not copy its controls into this repository.
   ScreenCaptureKit capture. Its neutral outline has a contrasting halo, so it
   stays visible on arbitrary content. It is desktop content, not a web page.
 - Browser annotation canvas: stays in the independent package. The Mac app
-  only exchanges records with its HTTP server. No package imports.
+  exchanges records over HTTP. Keep the two implementations independent.
 - No Mac surface is a web page, so Tauri and React are removed from the Mac app.
 - Notices always sit inside a `KitGroup`, with primary text. Only the icon
   carries warning or error color; never use tinted notice boxes.
@@ -280,9 +283,9 @@ stdin/stdout pipes. The core directly spawns
 own `com.nckrtl.annotator.native` bundle ID and LSUIElement flag, matching its existing signing
 ID. Keep the inherited TCC responsibility; never launch the helper through LaunchServices.
 Sign its bundle before signing the host. The installer terminates only the running application
-whose executable path matches the installed host, then waits for that PID. No network
-listener is added. The helper skips itself and the core in hit testing and
-capture. It also excludes the host's transient panels from screenshots.
+whose executable path matches the installed host, then waits for that PID.
+The host protocol uses pipes. The helper skips itself and the core in hit testing
+and capture. It also excludes the host's transient panels from screenshots.
 The comment hides the library unless the annotation is of
 Annotator itself. Closing the host's pipe stops the core
 and its helper. A core failure is visible and fails all outstanding requests.
@@ -321,7 +324,8 @@ and does not persist credentials.
 - `scripts/test.sh`: capture geometry and redaction; Rust HTTP/queue/retry,
   routing, prompts and Operator; Swift pipe framing and dictation races.
 - `scripts/smoke-core.py`: real Rust core, temporary home and loopback server,
-  controlled helper fixture. Tests saved settings, permission and hotkey events,
+  controlled helper fixture. Checks port conflicts, safe takeover, immediate
+  relaunch, SIGTERM and EOF, saved settings, permission and hotkey events,
   capture-to-submit, routing, screenshots, live queue, offline retry, deletion,
   malformed commands and cleanup on EOF. No user data or server is used.
 - `scripts/snapshots.sh [absolute-output-directory]`: debug-only demo data;

@@ -3,6 +3,22 @@ import AppKit
 import DesignKit
 import AnnotatorCore
 
+struct ServerSetting {
+    let status: String
+    let error: String?
+    let mcpURL: String?
+    let hasLog: Bool
+
+    init(_ server: JSON) {
+        error = server["error"].string.nilIfEmpty
+        mcpURL = server["mcpURL"].string.nilIfEmpty
+        hasLog = server["hasLog"].bool
+        if server == .null { status = "Remote" }
+        else if error != nil { status = "Retrying" }
+        else { status = server["running"].bool ? "Running" : "Starting…" }
+    }
+}
+
 struct SettingsPage: View {
     @Bindable var model: AppModel
     @State private var saved = false
@@ -16,16 +32,21 @@ struct SettingsPage: View {
         }
         return "Orbit sends Commander captures to their thread and batches other captures by project. Orbit Gateway knows this Mac by its WireGuard identity, so no token is stored."
     }
+    private var server: ServerSetting { ServerSetting(model.state["localServer"]) }
     var body: some View {
         ScrollView {
             VStack(spacing: 22) {
                 if section == "general" {
-                    KitGroup("Annotation server", footer: "The server keeps the shared queue. An unreachable server does not discard comments; Annotator keeps them for retry.") {
+                    KitGroup("Annotation server", footer: "The built-in server runs while Annotator is open. If the server is unavailable, Annotator saves comments and retries.") {
                         KitRow("Server URL") { KitTextField("http://127.0.0.1:29703/annotations", text: text("serverURL")).frame(width: 290) }
-                        KitRow("Start the local server on launch") { KitSwitch("Start the local server", isOn: toggle("serverAutoStart")) }
-                        KitRow("Local server", detail: model.state["localServer"]["error"].string.nilIfEmpty) {
-                            if model.state["localServer"] == .null { KitValue("Remote") }
-                            else { Button(model.state["localServer"]["running"].bool ? "Stop" : "Start") { model.act("server_control", ["action": .string(model.state["localServer"]["running"].bool ? "stop" : "start")]) }.buttonStyle(.kit).disabled(model.state["localServer"]["busy"].bool) }
+                        KitRow("Server status", detail: server.error) { KitValue(server.status) }
+                        if let url = server.mcpURL {
+                            KitRow("MCP URL", detail: url) {
+                                Button("Copy") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(url, forType: .string)
+                                }.buttonStyle(.kit)
+                            }
                         }
                     }
                     KitGroup("Processor", footer: processorHelp) {
@@ -39,8 +60,10 @@ struct SettingsPage: View {
                         }
                     }
                     KitGroup("Server tools") {
-                        KitRow("Restart the local server") { Button("Restart") { model.act("server_control", ["action": .string("restart")]) }.buttonStyle(.kit).disabled(model.state["localServer"] == .null || model.state["localServer"]["busy"].bool) }
                         KitRow("Server URL") { Button("Open in browser") { model.act("open_server") }.buttonStyle(.kit) }
+                        KitRow("Server log") {
+                            Button("Open") { model.act("show_server_log") }.buttonStyle(.kit).disabled(!server.hasLog)
+                        }
                     }
                     KitGroup("Capture", footer: "Press the shortcut to select an element. Hold Option and drag to select a region. Escape cancels.") {
                         KitRow("Global shortcut", detail: model.state["hotkeyError"].string.nilIfEmpty) {
@@ -52,7 +75,6 @@ struct SettingsPage: View {
                         KitRow("Waiting to send") { KitValue("\(model.state["pending"]["count"].int)") }
                         KitRow("Retry saved comments") { Button("Retry now") { model.act("retry_now") }.buttonStyle(.kit) }
                         KitRow("Refused comments") { Button("Show \(model.state["failedCount"].int) files") { model.act("show_failed") }.buttonStyle(.kit) }
-                        KitRow("Server log") { Button("Open") { model.act("show_server_log") }.buttonStyle(.kit) }
                     }
                 } else {
                     KitGroup("Operator", footer: "Select another target to save the previous comment while you record the next one.") {

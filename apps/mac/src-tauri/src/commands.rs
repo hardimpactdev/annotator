@@ -18,10 +18,6 @@ pub fn toggle_annotating(app: AppHandle) {
     app::toggle(&app);
 }
 
-pub async fn server_control(app: AppHandle, action: String) -> Result<(), String> {
-    app::server_control(&app, &action).await
-}
-
 pub fn show_server_log(app: AppHandle) -> Result<(), String> {
     panels::hide_menu(&app);
     app::show_server_log(&app)
@@ -204,7 +200,6 @@ pub async fn dispatch(app: AppHandle, command: &str, args: Value) -> Result<Valu
 },
 "get_state" => {  serde_json::to_value(get_state(app.clone())).map_err(|e| e.to_string()) },
 "toggle_annotating" => {  serde_json::to_value(toggle_annotating(app.clone())).map_err(|e| e.to_string()) },
-"server_control" => { let action: String = serde_json::from_value(args["action"].clone()).map_err(|e| format!("action: {e}"))?; serde_json::to_value(server_control(app.clone(), action).await?).map_err(|e| e.to_string()) },
 "show_server_log" => {  serde_json::to_value(show_server_log(app.clone())?).map_err(|e| e.to_string()) },
 "open_server" => {  serde_json::to_value(open_server(app.clone())?).map_err(|e| e.to_string()) },
 "open_settings" => { let tab: Option<String> = serde_json::from_value(args["tab"].clone()).map_err(|e| format!("tab: {e}"))?; serde_json::to_value(open_settings(app.clone(), tab)).map_err(|e| e.to_string()) },

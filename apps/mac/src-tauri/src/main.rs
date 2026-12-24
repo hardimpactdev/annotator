@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod annotation_store;
 mod annotations;
 mod app;
 mod commands;
@@ -56,9 +57,11 @@ async fn main() {
     crate::runtime::initialize();
     let app = crate::runtime::AppHandle::default();
     app.manage(helper::Helper::default());
-    app::setup(&app);
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("install SIGTERM handler");
+    let server = app::setup(&app);
     let reader = app.clone();
-    tokio::task::spawn_blocking(move || {
+    let pipe = tokio::task::spawn_blocking(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
             let request: serde_json::Value = match serde_json::from_str(&line) { Ok(v) => v, Err(e) => { log(&format!("Bad request: {e}")); continue; } };
             let app = reader.clone();
@@ -83,8 +86,16 @@ async fn main() {
                 crate::runtime::spawn(dispatch);
             }
         }
-    }).await.ok();
+    });
+    tokio::select! {
+        _ = pipe => {},
+        _ = term.recv() => {},
+    }
+    app.state::<local_server::Control>().send_replace(local_server::Target::Quit);
     helper::stop(&app);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(4), server).await;
+    // SIGTERM can arrive with stdin still open. Do not join the blocking pipe reader.
+    std::process::exit(0);
 }
 
 #[cfg(test)]

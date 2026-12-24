@@ -10,7 +10,11 @@ Two parts share this repository. Each has its own guide; read it before you chan
 - `package.json`: the bun workspace root. One `bun.lock` covers both parts. Bun 1.4.2.
 - `.github/workflows`: `ci.yml` tests both parts.
 
-The Mac app talks to the package's server only over HTTP. Do not import code from one part into the other.
+The Mac core serves the annotation API and MCP while the app runs. The default
+URLs are `http://127.0.0.1:29703/annotations` and `http://127.0.0.1:29703/mcp`.
+The browser package keeps its own server. Keep their HTTP and store formats
+compatible. The Mac build embeds only the two Markdown skills from
+`packages/annotator/bin`. Do not import code across this boundary.
 
 `LICENSE` is at the root, and `packages/annotator/LICENSE` is a copy for npm. Keep them identical.
 

@@ -199,8 +199,13 @@ def older_store_and_busy_quit(temp, helper, port):
         assert time.monotonic() - start < 5
     assert not (home / state_name).exists()
     assert not (home / '.annotator/annotations/.server.pid').exists()
+    # Bind as a relaunched core does. Closed connections stay in TIME_WAIT, and
+    # tokio sets SO_REUSEADDR. Without it, macOS refuses the bind. A live
+    # listener still fails this check.
     with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(('127.0.0.1', port))
+        sock.listen()
     print('PASS quitting with a busy store frees the port and removes the lock and discovery files')
 
 

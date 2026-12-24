@@ -108,18 +108,21 @@ impl Lock {
         if gate.closed {
             return Err(io::Error::other("Annotator is quitting."));
         }
-        let lock = Self::create(path)?;
-        gate.locks.push((lock.0.clone(), lock.1.metadata()?.ino()));
-        Ok(lock)
+        // Build the Lock only after every fallible step. Its Drop takes the
+        // gate, which this function still holds.
+        let (file, ino) = Self::create(&path)?;
+        gate.locks.push((path.clone(), ino));
+        drop(gate);
+        Ok(Self(path, file))
     }
 
-    fn create(path: PathBuf) -> Result<Self> {
+    fn create(path: &Path) -> Result<(File, u64)> {
         let busy =
             || io::Error::other("This annotation store is already served by another process.");
         if path.try_exists()? {
-            let file = File::open(&path)?;
+            let file = File::open(path)?;
             file.try_lock().map_err(|_| busy())?;
-            let pid = fs::read_to_string(&path)?
+            let pid = fs::read_to_string(path)?
                 .trim()
                 .parse::<i32>()
                 .ok()
@@ -127,21 +130,43 @@ impl Lock {
                 .ok_or_else(|| io::Error::other("Invalid store lock"))?;
             let metadata = file.metadata()?;
             if crate::local_server::may_own_store(pid, metadata.modified()?)
-                || metadata.ino() != fs::metadata(&path)?.ino()
+                || metadata.ino() != fs::metadata(path)?.ino()
             {
                 return Err(busy());
             }
-            fs::remove_file(&path)?;
+            fs::remove_file(path)?;
         }
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&path)?;
-        let mut lock = Self(path, file);
-        lock.1.try_lock().map_err(|_| busy())?;
-        write!(lock.1, "{}", std::process::id())?;
-        Ok(lock)
+            .open(path)?;
+        let result = (|| {
+            let ino = file.metadata()?.ino();
+            file.try_lock().map_err(|_| busy())?;
+            #[cfg(test)]
+            if tests::FAIL_PID_WRITE.with(std::cell::Cell::get) {
+                return Err(io::Error::other("Injected PID write failure"));
+            }
+            write!(file, "{}", std::process::id())?;
+            if fs::metadata(path)?.ino() != ino {
+                return Err(busy());
+            }
+            Ok(ino)
+        })();
+        if result.is_err() {
+            // Remove our own partial file, so it cannot block the next start
+            // as an invalid lock. Never remove a file another process made.
+            let own = file
+                .metadata()
+                .ok()
+                .zip(fs::metadata(path).ok())
+                .is_some_and(|(a, b)| a.ino() == b.ino());
+            if own {
+                let _ = fs::remove_file(path);
+            }
+        }
+        result.map(|ino| (file, ino))
     }
 }
 
@@ -485,6 +510,35 @@ impl Store {
 mod tests {
     use super::*;
     use crate::testutil::temp_dir;
+
+    thread_local! {
+        pub(super) static FAIL_PID_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn failed_pid_write_returns_and_a_retry_opens() {
+        let path = temp_dir("pid-write");
+        let target = path.clone();
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            FAIL_PID_WRITE.with(|fail| fail.set(true));
+            let _ = done.send(Store::open(target).map(drop));
+        });
+        let error = result
+            .recv_timeout(Duration::from_secs(5))
+            .expect("open must not hang")
+            .unwrap_err();
+        assert!(error.to_string().contains("Injected"), "{error}");
+        assert!(!path.join(".server.pid").exists());
+        let store = Store::open(path.clone()).unwrap();
+        assert_eq!(
+            fs::read_to_string(path.join(".server.pid")).unwrap(),
+            std::process::id().to_string()
+        );
+        drop(store);
+        assert!(!path.join(".server.pid").exists());
+        fs::remove_dir_all(path).unwrap();
+    }
 
     #[test]
     fn rolls_forward_an_interrupted_release_and_preserves_numbers() {

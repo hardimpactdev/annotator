@@ -13,6 +13,7 @@
 #   └── Resources/
 #       ├── annotator-core                          thin arm64 Rust release executable (0755)
 #       ├── Annotator.icns                          macOS app icon (0644)
+#       ├── chrome-extension/                       built Chrome extension (apps/chrome/dist/extension)
 #       └── *.bundle                                SwiftPM resource bundles (e.g. DesignKit)
 #
 # Usage:
@@ -177,6 +178,11 @@ trap 'exit 143' TERM
 trap 'exit 130' INT
 trap 'exit 129' HUP
 
+# The Chrome extension must be built first (packages/annotator, then apps/chrome).
+EXTENSION_SOURCE="$MAC_DIR/../chrome/dist/extension"
+[[ -f "$EXTENSION_SOURCE/manifest.json" ]] \
+    || die "missing built Chrome extension at $EXTENSION_SOURCE; run bun run --cwd packages/annotator build && bun run --cwd apps/chrome build"
+
 # Build all three release binaries without running codesign.
 "$SWIFT_BIN" build --package-path app --scratch-path build/swift-app -c release >&2
 APP_BIN_DIR="$("$SWIFT_BIN" build --package-path app --scratch-path build/swift-app -c release --show-bin-path)"
@@ -204,6 +210,7 @@ mkdir -p \
 /usr/bin/ditto --norsrc --noextattr --noacl "$BUILT_NATIVE_BIN" "$STAGE_HELPER/Contents/MacOS/annotator-native"
 /usr/bin/ditto --norsrc --noextattr --noacl "$BUILT_CORE_BIN" "$STAGE_APP/Contents/Resources/annotator-core"
 
+/usr/bin/ditto --norsrc --noextattr --noacl "$EXTENSION_SOURCE" "$STAGE_APP/Contents/Resources/chrome-extension"
 cp "$ICON_SOURCE" "$STAGE_APP/Contents/Resources/Annotator.icns"
 cp "$ICON_SOURCE" "$STAGE_HELPER/Contents/Resources/Annotator.icns"
 
@@ -257,7 +264,14 @@ ALLOWED_EXECUTABLES = {
     "Contents/Helpers/AnnotatorNative.app/Contents/MacOS/annotator-native",
     "Contents/Resources/annotator-core",
 }
-REQUIRED_FILES = ALLOWED_EXECUTABLES | {
+EXTENSION_FILES = {
+    f"Contents/Resources/chrome-extension/{name}"
+    for name in (
+        "manifest.json", "background.js", "popup.html", "popup.js", "popup.css",
+        "icons/icon-16.png", "icons/icon-32.png", "icons/icon-48.png", "icons/icon-128.png",
+    )
+}
+REQUIRED_FILES = ALLOWED_EXECUTABLES | EXTENSION_FILES | {
     "Contents/Info.plist",
     "Contents/Resources/Annotator.icns",
     "Contents/Helpers/AnnotatorNative.app/Contents/Info.plist",
@@ -475,6 +489,11 @@ required = {
     "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/Info.plist",
     "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/MacOS/annotator-native",
     "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/Resources/Annotator.icns",
+    "Annotator.app/Contents/Resources/chrome-extension/manifest.json",
+    "Annotator.app/Contents/Resources/chrome-extension/background.js",
+    "Annotator.app/Contents/Resources/chrome-extension/popup.html",
+    "Annotator.app/Contents/Resources/chrome-extension/popup.js",
+    "Annotator.app/Contents/Resources/chrome-extension/popup.css",
 }
 with zipfile.ZipFile(zip_path, "r") as zf:
     names = set(zf.namelist())

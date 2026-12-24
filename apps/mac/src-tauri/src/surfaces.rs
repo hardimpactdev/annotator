@@ -43,7 +43,7 @@ extern "C" {
 
 const ESRCH: i32 = 3;
 
-fn process_exists(pid: i32) -> bool {
+pub(crate) fn process_exists(pid: i32) -> bool {
     // SAFETY: `kill(pid, 0)` performs only an existence/permission check and sends no signal.
     let rc = unsafe { kill(pid, 0) };
     if rc == 0 {

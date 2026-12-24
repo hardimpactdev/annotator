@@ -1,22 +1,48 @@
-# Annotator Chrome Bridge
+# Annotator Chrome extension
 
-Optional Chrome extension (MV3) and authenticated native companion bridge for ordinary `http://` and `https://` tabs on macOS.
+An optional Chrome extension (MV3) for Annotator on macOS. It works on ordinary `http://` and `https://` tabs.
 
-Without this bridge, Annotator captures Chrome with standalone macOS Accessibility. With this bridge set up once, pressing Annotator's hotkey (`⌥⌘A`) immediately inspects the active Chrome tab's DOM elements and `webAnchor` v1 coordinates without Chrome `--remote-debugging-port` flags, per-site Allow clicks, or routine popup interaction.
+Without it, Annotator captures Chrome through macOS Accessibility. With it, `⌥⌘A` selects the exact page element and records its `webAnchor` v1 position. Chrome needs no `--remote-debugging-port` flag, no per-site Allow and no popup click.
 
-## Privacy and security model
+The extension talks to a native helper. The helper is the Mac app's own `annotator-core`: Chrome starts it with the extension's origin as its first argument, and it then runs only as the helper. It needs no Node.js, Bun or checkout. Its code is `apps/mac/src-tauri/src/chrome_bridge` and `chrome_setup.rs`.
 
-- **One-time `http://` / `https://` access, controlled by Chrome.** The extension declares `host_permissions` for `http://*/*` and `https://*/*` only (no `<all_urls>`, no `tabs` permission). Chrome enforces per-site withholding/revocation in `chrome://extensions` (Site access), and blocks restricted pages (`chrome://`, `chrome-extension://`, `file://`, Chrome Web Store) and Incognito (`incognito: "not_allowed"`).
-- **Strictly on-demand on `⌥⌘A`.** Zero content scripts load on pages. Zero globals or listeners are added to the page's `MAIN` world. While Annotator is idle, the extension performs zero DOM or element inspection, stores no browsing history, and sends no page URLs to the companion. Only a minimal local control endpoint (`surfaces: []`, `control`) is advertised in `~/.annotator/surfaces/<chromePid>.json` (`0600`).
-- **Stops immediately on dismissal or cancel.** When you press `⌥⌘A`, Annotator calls `POST /capture/activate` on the companion, which measures only the matching foreground Chrome window's active tab. Element probes (`ISOLATED` world) run only during hover/click. Dismissing, cancelling (`Esc`), or finishing selection immediately calls `POST /capture/deactivate`, clearing the active surface and stopping inspection (with a short inactivity/caller-liveness lease as a backstop).
-- **Bound to foreground window, tab, and document.** Active captures carry a per-session `sessionId`, `captureId`, monotonic `generation`, `documentGeneration`, and CoreGraphics `windowId`. Tab switches, window switches, navigations, zoom/bounds changes, revocations, or pauses immediately invalidate the active surface so stale hits cannot pass.
-- **Ambiguous viewports fall back safely.** If a side panel, docked DevTools, or pinch-zoom makes viewport offsets ambiguous (at activation or at hit time), the bridge declines the surface and Annotator macOS falls back to standalone Accessibility (and cross-checks `AXWebArea` when mapped). Closing the panel or dock works on the next `⌥⌘A`.
-- **Optional pause.** Clicking the toolbar icon is never required for capture, but you can open the popup anytime to check status or pause the bridge (which disconnects the companion and removes `~/.annotator/surfaces/<chromePid>.json`).
-- **Upgrade-resilient launcher.** The installed `annotator-chrome-host` launcher resolves Node.js >= 22 from explicit trusted, upgrade-stable paths (such as `~/.vite-plus/bin/node`, `/opt/homebrew/bin/node`, `/usr/local/bin/node`, `/usr/bin/node`) rather than versioned Cellar/`js_runtime` paths or an untrusted `PATH`.
-- **Authenticated loopback endpoint.** The companion listens only on `127.0.0.1` with a random per-session 256-bit bearer token (never sent to the extension or logged). Requests with an `Origin` header, `Sec-Fetch-*` headers, wrong `Host`, wrong method/path, or invalid bearer token are rejected on `/capture/activate`, `/capture/deactivate`, and `/hit-test`.
-- **Data minimization.** No raw HTML leaves Chrome. Form inputs, textareas, selects, and `contenteditable` fields never leak values or text. Document URLs emit only `origin + pathname` (no userinfo, query parameters, or fragments). Broad screenshots are never taken by the extension; Annotator macOS crops tightly to the element and viewport bounds.
+## Set up
 
-## Build and package
+1. In Annotator, open **Settings** and find **Chrome extension**. Click **Set up**.
+
+   Annotator copies the extension to `~/Library/Application Support/com.nckrtl.annotator/chrome-bridge/extension`. It writes `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.nckrtl.annotator.chrome.json`, which points at `annotator-core` inside the app and allows only that extension's ID.
+
+2. In Chrome, open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked** and choose that folder. **Show in Finder** in Settings reveals it. You do this once.
+3. Press `⌥⌘A` on any `http://` or `https://` tab.
+
+Annotator never edits Chrome's preferences or profiles, and never turns on Developer mode.
+
+To limit sites, use **Details → Site access** for **Annotator Chrome Bridge** in `chrome://extensions`. To pause, use the switch in the extension's popup.
+
+## Updates
+
+When an updated Annotator starts and a setup exists, it points the manifest at its own `annotator-core` and refreshes the extension files. It keeps the same folder, so the extension keeps its ID and you do not load it again. Chrome uses changed extension files after you click **Reload** in `chrome://extensions` or restart Chrome.
+
+A setup made by the former Node installer moves over the same way. The updated app removes its launcher and Node files.
+
+Annotator never creates a setup by itself.
+
+## Remove
+
+Click **Remove** in Settings. Annotator deletes its manifest, the `chrome-bridge` folder and its Chrome helper's surface files in `~/.annotator/surfaces`. It knows them by their `owner` mark. Other apps' surface files and your Chrome profile stay. Then remove **Annotator Chrome Bridge** in `chrome://extensions`.
+
+## Privacy and security
+
+- **Access controlled by Chrome.** The extension asks for `http://*/*` and `https://*/*` only: no `<all_urls>`, no `tabs` permission. Chrome enforces per-site withholding in **Site access**. It blocks restricted pages (`chrome://`, `chrome-extension://`, `file://`, the Web Store) and Incognito (`incognito: "not_allowed"`).
+- **Only on `⌥⌘A`.** No content scripts load on pages, and nothing is added to the page's `MAIN` world. While Annotator is idle, the extension inspects nothing, stores no history and sends no URLs. The helper advertises only a local control endpoint (`surfaces: []`, `control`) in `~/.annotator/surfaces/<chromePid>.json`, mode `0600`.
+- **Stops on dismissal.** `⌥⌘A` calls `POST /capture/activate`. The extension then measures only the active tab of the matching front window. Element probes run in the `ISOLATED` world, only while you hover or click. `Esc`, cancel or a finished selection calls `POST /capture/deactivate`. A 30 s lease and a check on the caller's process end a forgotten capture.
+- **Bound to window, tab and document.** An active capture carries a session ID, a capture ID, a `generation`, a `documentGeneration` and the CoreGraphics `windowId`. Tab or window switches, navigation, zoom or bounds changes, revoked access and pauses end the surface, so stale hits fail.
+- **Ambiguous viewports fall back.** A side panel, docked DevTools or pinch zoom makes the viewport offset unclear. The helper then declines, and Annotator uses Accessibility. The next `⌥⌘A` works again once the panel is closed.
+- **Authenticated loopback API.** The helper listens only on `127.0.0.1`. Each session has a new random 256-bit bearer token, compared in constant time. The token is never logged or sent to the extension. The helper rejects any `Origin` or `Sec-Fetch-*` header, a wrong `Host`, method or path, a wrong token and bodies over 4096 bytes.
+- **Little data.** No raw HTML leaves Chrome. Form fields, text areas, selects and `contenteditable` content never leave the page. URLs keep only origin and path: no userinfo, query or fragment. The extension takes no screenshots.
+- **Clean exit.** When Chrome closes the pipe, the helper removes its surface file and exits. If it cannot write its idle surface file, for example on a full disk, it removes the file and exits too, so no stale surface stays. On stdout it writes only native messages. Logs go to stderr.
+
+## Build
 
 From the repository root:
 
@@ -25,55 +51,15 @@ bun run --cwd packages/annotator build
 bun run --cwd apps/chrome build
 ```
 
-This produces:
-
-- Unpacked extension: `apps/chrome/dist/extension`
-- Companion host: `apps/chrome/dist/companion/host.mjs`
-- Versioned package: `apps/chrome/dist/packages/annotator-chrome-v0.2.0/` and `.zip`
-
-## Setup (one-time)
-
-The installer sets up only the native messaging companion and Chrome's `NativeMessagingHosts` manifest. It never edits your Chrome profile, never enables Developer mode, and never replaces live apps.
-
-1. Run the installer from the repo (or from an extracted versioned package):
-
-   ```sh
-   apps/chrome/scripts/install.sh
-   ```
-
-   It installs the companion and unpacked extension under `~/Library/Application Support/com.nckrtl.annotator/chrome-bridge/` and writes `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.nckrtl.annotator.chrome.json` locked to the exact extension ID.
-
-2. In Chrome, open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked**, and select the printed extension path (`~/Library/Application Support/com.nckrtl.annotator/chrome-bridge/extension`).
-3. Press `⌥⌘A` in Annotator on any `http://` or `https://` tab. No per-site Allow or toolbar click is required.
-4. To limit or revoke specific sites, use Chrome's **Details → Site access** settings for **Annotator Chrome Bridge**. To pause globally, toggle the switch in the optional popup.
-
-## Upgrading from 0.1.0
-
-Upgrading preserves the exact install directory (`~/Library/Application Support/com.nckrtl.annotator/chrome-bridge/extension`) and unpacked Extension ID, and drops the old `0.1.0` per-site allowlist automatically.
-
-1. Run `apps/chrome/scripts/install.sh` (and install the updated Annotator macOS build that supports on-demand capture activation).
-2. Open `chrome://extensions` in Chrome and click **Reload** on **Annotator Chrome Bridge** (version updates to `0.2.0`).
-3. Confirm the extension stays enabled with Site access set to **On all sites** (re-enable once if Chrome pauses it for the added `http://*/*` and `https://*/*` host permissions).
-4. Press `⌥⌘A` on any ordinary website.
-
-To check status without printing secrets:
-
-```sh
-node apps/chrome/dist/companion/cli.mjs status
-```
-
-## Uninstall
-
-```sh
-apps/chrome/scripts/uninstall.sh
-```
-
-Then remove **Annotator Chrome Bridge** in `chrome://extensions`. Uninstall removes the native messaging manifest, the installed `chrome-bridge` directory, and any Chrome surface manifests while leaving non-Chrome surfaces and your Chrome profile untouched.
+This builds the unpacked extension in `apps/chrome/dist/extension`. The Mac app's build scripts copy it into `Annotator.app/Contents/Resources/chrome-extension`, so build it before the app.
 
 ## Verification
 
 ```sh
-apps/chrome/scripts/test.sh
+apps/chrome/scripts/test.sh   # type checks, build and extension unit tests
+apps/chrome/scripts/e2e.sh    # macOS: real Chrome for Testing with the Rust helper
 ```
 
-Runs TypeScript checks, build, unit/security suites, and an isolated headless Chrome for Testing end-to-end test using the shipped manifest unchanged (separate `--user-data-dir`, real Native Messaging, two fresh unrelated sites without allowlist or popup clicks, zero probes before activation or after dismissal, zero idle URLs, reflow verification, navigation invalidation, per-site withholding and restricted-page fallback, 0.1.0 -> 0.2.0 upgrade verification, and unauthorized caller denial).
+The end-to-end test needs `apps/mac/build/rust/debug/annotator` (`apps/mac/scripts/test.sh` builds it) or `ANNOTATOR_CORE_BIN`, and `bunx playwright install chromium`. It uses a separate profile and the shipped manifest unchanged. It covers real native messaging, two unrelated sites without clicks, no probes before activation or after dismissal, no idle URLs, reflow, zoom, navigation invalidation, per-site withholding, restricted pages, pause and resume, an unauthorized caller, and an unpacked 0.1.0 extension upgraded in place with the same ID and permissions.
+
+The helper's own cases are Rust tests: `cargo test -- chrome_bridge chrome_setup` in `apps/mac/src-tauri`.

@@ -7,6 +7,8 @@ import AnnotatorCore
     /// Annotate mode leaves Annotator's own windows as they are, so they can be annotated too.
     var state: JSON = .object([:])
     var settings: JSON = .object([:])
+    /// The Chrome extension setup, from `chrome_extension`. Null until loaded.
+    var chrome: JSON = .null
     var projects: [JSON] = []
     var projectsError = ""
     var projectsSaving = false
@@ -137,6 +139,33 @@ import AnnotatorCore
         if let id { selected = id }
         if page.hasPrefix("project:") { selectedProjectID = String(page.dropFirst("project:".count)) }
         panels?.menu?.orderOut(nil); showWindow?(); window?.makeKeyAndOrderFront(nil); NSApp.activate()
+    }
+    /// The Chrome extension setup: `setup`, `remove` or `reveal`. Errors show in the window.
+    func chromeExtension(_ action: String) async {
+        guard canCallCore else { return }
+        do { chrome = try await call("chrome_extension", ["action": .string(action)]) } catch { self.error = error.localizedDescription }
+    }
+    /// Reads the Chrome status. A failed read keeps the last status and shows the error in
+    /// the group, without raising the window.
+    func refreshChrome() async {
+        guard canCallCore else { return }
+        do { chrome = try await call("chrome_extension", ["action": .string("status")]) }
+        catch { chrome["error"] = .string(error.localizedDescription) }
+    }
+    /// Keeps the Chrome status current while Settings is open, so it follows the user
+    /// loading, pausing or closing Chrome. Ends when the task is cancelled.
+    func watchChrome(every interval: Duration = .seconds(2)) async {
+        while !Task.isCancelled {
+            await refreshChrome()
+            try? await Task.sleep(for: interval)
+        }
+    }
+    private var canCallCore: Bool {
+        #if DEBUG
+        return !demo || demoRequest != nil
+        #else
+        return !demo
+        #endif
     }
     func saveSettings() async {
         do { settings = try await call("save_settings", ["settings": settings]) } catch { self.error = error.localizedDescription }

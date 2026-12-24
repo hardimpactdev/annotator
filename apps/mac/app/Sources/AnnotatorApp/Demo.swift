@@ -25,6 +25,9 @@ import ScreenCaptureKit
         var project = newProject(); project["name"] = .string("Website"); project["root"] = .string("~/Projects/website"); project["bundleIds"] = .array([.string("com.apple.Safari")]); project["urlPrefixes"] = .array([.string("http://localhost:3000")]); project["id"] = .string("website"); project["instructions"] = .string("Run the local website with bun dev before checking annotations.")
         var native = newProject(); native["id"] = .string("desktop"); native["name"] = .string("Desktop app"); native["root"] = .string("~/Projects/desktop"); native["bundleIds"] = .array([.string("com.example.desktop")])
         var docs = newProject(); docs["id"] = .string("docs"); docs["name"] = .string("Documentation"); docs["urlPrefixes"] = .array([.string("https://docs.example.com")])
+        model.chrome = .object(["installed": .bool(true), "available": .bool(true), "current": .bool(true), "connected": .bool(true),
+            "extensionPath": .string("~/Library/Application Support/com.nckrtl.annotator/chrome-bridge/extension"),
+            "extensionId": .string("lbhplkaeoeipncdppddllemhfhhejjol")])
         model.projects = [project, native, docs]; model.selectedProjectID = ""
         model.items = [
             item(215, "Make the button label easier to read", "Safari", "todo"),

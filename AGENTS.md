@@ -5,7 +5,7 @@ Two parts share this repository. Each has its own guide; read it before you chan
 ## Layout
 
 - `packages/annotator`: the package `@nckrtl/annotator` (TypeScript, Vite+). The workspace uses it directly; it is no longer published to npm. Guide: its `README.md`.
-- `apps/chrome`: optional Chrome MV3 extension and authenticated native companion bridge (`annotator-chrome`, private). Uses `@nckrtl/annotator/web-anchor` and publishes per-PID Chrome surfaces under `~/.annotator/surfaces/<pid>.json`. Guide: `apps/chrome/README.md`.
+- `apps/chrome`: the optional Chrome MV3 extension (`annotator-chrome`, private, TypeScript). Uses `@nckrtl/annotator/web-anchor`. Its native helper is the Mac app's `annotator-core`, which publishes per-PID Chrome surfaces under `~/.annotator/surfaces/<pid>.json`. Users set it up in the Mac app's Settings. Guide: `apps/chrome/README.md`.
 - `apps/mac`: Annotator for macOS (SwiftUI on DesignKit, a Rust core and a Swift capture helper). Guide: `apps/mac/AGENTS.md` and `apps/mac/DEVELOPMENT.md`. Its `package.json` name is `annotator` and stays private.
 - `package.json`: the bun workspace root. One `bun.lock` covers both parts. Bun 1.4.2.
 - `.github/workflows`: `ci.yml` tests both parts.
@@ -15,6 +15,11 @@ URLs are `http://127.0.0.1:29703/annotations` and `http://127.0.0.1:29703/mcp`.
 The browser package keeps its own server. Keep their HTTP and store formats
 compatible. The Mac build embeds only the two Markdown skills from
 `packages/annotator/bin`. Do not import code across this boundary.
+
+The Mac app bundles the built extension (`apps/chrome/dist/extension`) as
+`Contents/Resources/chrome-extension`. Build `packages/annotator`, then
+`apps/chrome`, before the Mac app. The extension and the Rust helper share the
+wire contract in `apps/chrome/src/shared/protocol.ts`.
 
 `LICENSE` is at the root, and `packages/annotator/LICENSE` is a copy for npm. Keep them identical.
 
@@ -30,12 +35,19 @@ bunx playwright install chromium   # once
 bun run test
 ```
 
+The Chrome extension, from `apps/chrome`:
+
+```sh
+scripts/test.sh   # type checks, build and unit tests (Linux CI)
+scripts/e2e.sh    # macOS only: real Chrome for Testing with the Rust helper (Mac CI)
+```
+
 The Mac app, from `apps/mac`:
 
 ```sh
 bun run build                 # SwiftUI app; needs ~/apps/design-kit (see Mac guide)
 scripts/test.sh               # Swift helper, Rust core, Swift bridge and dictation
-scripts/build-app.sh --debug  # ad-hoc native bundle, no install
+scripts/build-app.sh --debug  # ad-hoc native bundle, no install; needs the built extension
 scripts/snapshots.sh          # light and dark UI captures with made-up data
 ```
 

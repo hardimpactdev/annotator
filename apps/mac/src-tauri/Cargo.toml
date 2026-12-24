@@ -11,7 +11,7 @@ percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots", "stream"] }
-tokio = { version = "1", features = ["time", "sync", "macros", "process", "io-util", "rt-multi-thread", "fs", "signal", "net"] }
+tokio = { version = "1", features = ["time", "sync", "macros", "process", "io-util", "io-std", "rt-multi-thread", "fs", "signal", "net"] }
 futures-util = "0.3"
 uuid = { version = "1", features = ["v4"] }
 url = "2"
@@ -21,6 +21,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 async-nats = { git = "https://github.com/nats-io/nats.rs", rev = "5e7011dcf1afc1062b19fa4e0495506a00eb3eea", default-features = false, features = ["ring", "websockets", "nuid"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
+# Already in the tree through rustls. SHA-256 and system randomness for the Chrome helper.
+ring = "0.17"
 
 [dev-dependencies]
 tokio-tungstenite = "0.28"

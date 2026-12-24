@@ -195,6 +195,72 @@ private let defaultSettings: JSON = .object([
     #expect(running.mcpURL == url)
 }
 
+@Test func chromeSettingsFollowTheSetup() {
+    #expect(ChromeSetting(.null).status == "Checking…")
+    #expect(!ChromeSetting(.null).canSetUp)
+    var value: JSON = .object(["installed": .bool(false), "available": .bool(true), "current": .bool(false), "connected": .bool(false),
+        "extensionPath": .string("/tmp/home/chrome-bridge/extension"), "extensionId": .string("lbhplkaeoeipncdppddllemhfhhejjol")])
+    let off = ChromeSetting(value)
+    #expect(off.status == "Not set up")
+    #expect(off.canSetUp && !off.installed)
+    #expect(off.detail == nil)
+    value["installed"] = .bool(true)
+    let outdated = ChromeSetting(value)
+    #expect(outdated.status == "Needs update")
+    #expect(outdated.canSetUp && outdated.installed)
+    value["current"] = .bool(true)
+    let ready = ChromeSetting(value)
+    #expect(ready.status == "Set up")
+    #expect(!ready.canSetUp)
+    #expect(ready.detail == "Extension ID lbhplkaeoeipncdppddllemhfhhejjol")
+    #expect(ready.folder == "/tmp/home/chrome-bridge/extension")
+    value["connected"] = .bool(true)
+    #expect(ChromeSetting(value).status == "Connected")
+    value["error"] = .string("Could not write the manifest.")
+    #expect(ChromeSetting(value).detail == "Could not write the manifest.")
+    let unavailable = ChromeSetting(.object(["installed": .bool(false), "available": .bool(false)]))
+    #expect(unavailable.status == "Not in this build")
+    #expect(!unavailable.canSetUp)
+    #expect(unavailable.detail == "This build has no Chrome extension.")
+}
+
+/// Settings stays open while the user pauses Chrome, then loads the extension again.
+@MainActor @Test func chromeStatusFollowsChromeWhileSettingsStaysOpen() async throws {
+    let model = AppModel()
+    model.demo = true
+    var connected = true
+    var reads = 0
+    model.demoRequest = { command, args in
+        #expect(command == "chrome_extension")
+        #expect(args == ["action": .string("status")])
+        reads += 1
+        return .object(["installed": .bool(true), "available": .bool(true), "current": .bool(true),
+                        "connected": .bool(connected), "extensionId": .string("lbhplkaeoeipncdppddllemhfhhejjol")])
+    }
+    let watch = Task { await model.watchChrome(every: .milliseconds(10)) }
+    func waitFor(_ status: String) async {
+        for _ in 0..<300 where ChromeSetting(model.chrome).status != status { try? await Task.sleep(for: .milliseconds(10)) }
+        #expect(ChromeSetting(model.chrome).status == status)
+    }
+    await waitFor("Connected")
+    connected = false
+    await waitFor("Set up")
+    connected = true
+    await waitFor("Connected")
+    watch.cancel()
+    await watch.value
+    let after = reads
+    try await Task.sleep(for: .milliseconds(50))
+    #expect(reads == after, "Leaving Settings stops the reads")
+
+    // A failed read keeps the status, says why and does not raise the window.
+    model.demoRequest = { _, _ in throw CocoaError(.fileReadNoPermission) }
+    await model.refreshChrome()
+    #expect(ChromeSetting(model.chrome).status == "Connected")
+    #expect(ChromeSetting(model.chrome).detail != nil)
+    #expect(model.error == nil)
+}
+
 @Test func processorPickerDefaultsToLocalAndShowsNoGateway() throws {
     #expect(ProcessorSetting.id(defaultSettings) == "local")
     #expect(ProcessorSetting.url(defaultSettings) == "")

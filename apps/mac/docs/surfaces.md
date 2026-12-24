@@ -2,7 +2,7 @@
 
 Offscreen-rendered webviews (such as CEF painting to a Metal or GPU canvas) do not expose an `AXWebArea` to macOS Accessibility. Any desktop app with offscreen webviews can advertise its active webview rects so Annotator highlights exact DOM elements and submits full DOM + desktop app context.
 
-Annotator stays app-agnostic: it reads only per-PID manifests and calls loopback HTTP endpoints. For ordinary Chrome tabs without DevTools launch flags, the optional Chrome extension and native companion bridge in [apps/chrome/README.md](../../chrome/README.md) advertises an idle local control endpoint and activates the current Chrome tab only while Annotator captures (`⌥⌘A`).
+Annotator stays app-agnostic: it reads only per-PID manifests and calls loopback HTTP endpoints. For ordinary Chrome tabs without DevTools launch flags, the optional Chrome extension in [apps/chrome/README.md](../../chrome/README.md) and its native helper (`annotator-core` in Chrome helper mode) advertise an idle local control endpoint. They activate the current Chrome tab only while Annotator captures (`⌥⌘A`).
 
 ## 1. Per-PID Manifest
 
@@ -79,6 +79,8 @@ A bridge that avoids background DOM inspection and idle page URL signaling (such
 ```
 
 - `activateUrl` and `deactivateUrl` must be loopback-only HTTP(S) URLs without userinfo, query, or fragment.
+- Annotator's Chrome helper adds `"owner": "com.nckrtl.annotator.chrome"`. Annotator reads other publishers' controls the same way, but its Chrome setup counts and removes only files with this mark. Other publishers must not set it.
+- A Chrome helper writes the idle file before each activation and after each dismissal. If that write fails, it removes its own file and exits, so no stale active surface stays. Chrome then starts a new helper.
 - When Annotator starts capture (`⌥⌘A`) and the PID's frontmost visible window on screen is focused, Annotator sends `POST <activateUrl>` with `Authorization: Bearer <token>` and `{ "captureId", "callerPid", "windows": [{ "windowId", "frame", "focused": true }] }` (single front-to-back window hint, 400 ms timeout, no redirects, no proxies). The bridge verifies Chrome focus and bounds match before querying the tab or measuring (`mode: "measure"`), declining cleanly to Accessibility whenever window identity cannot be proved (including unfocused Chrome, Incognito in front, popup/DevTools focus, or mismatched bounds).
 - When Annotator dismisses, cancels, or completes selection, it sends `POST <deactivateUrl>` with `{ "captureId" }` after re-verifying the manifest still owns that `control` session. The bridge clears active surfaces back to `"surfaces": []` and stops probing immediately.
 

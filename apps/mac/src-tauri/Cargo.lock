@@ -33,6 +33,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "reqwest",
+ "ring",
  "rustls",
  "rustls-platform-verifier",
  "serde",

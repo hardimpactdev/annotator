@@ -12,6 +12,7 @@ use axum::{
 };
 use futures_util::stream;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{convert::Infallible, sync::Arc, time::Duration};
 use tokio::sync::{watch, Mutex};
 
@@ -22,6 +23,7 @@ const QUEUE: &str = include_str!("../../../../../packages/annotator/bin/QUEUE-SK
 #[derive(Clone)]
 pub struct Server {
     store: Arc<Mutex<Option<Store>>>,
+    closing: Arc<AtomicBool>,
     events: watch::Sender<bool>,
     base: String,
     root: String,
@@ -31,6 +33,7 @@ impl Server {
     pub fn new(store: Store, base: String, root: String) -> Self {
         Self {
             store: Arc::new(Mutex::new(Some(store))),
+            closing: Arc::new(AtomicBool::new(false)),
             events: watch::channel(true).0,
             base,
             root,
@@ -41,10 +44,23 @@ impl Server {
         Router::new().fallback(handle).with_state(self.clone())
     }
 
-    pub async fn close(&self) {
+    /// Ends streams and closes the store. Requests still waiting for the store
+    /// get 503 without doing work, so only the running one can delay this.
+    /// After `budget`, the store stays open; exit cleanup removes the lock.
+    pub async fn close(&self, budget: Duration) {
+        self.closing.store(true, Ordering::SeqCst);
         self.events.send_replace(false);
-        let mut guard = self.store.clone().lock_owned().await;
-        let _ = tokio::task::spawn_blocking(move || drop(guard.take())).await;
+        let store = self.store.clone();
+        let _ = tokio::time::timeout(budget, async move {
+            let mut guard = store.lock_owned().await;
+            let _ = tokio::task::spawn_blocking(move || drop(guard.take())).await;
+        })
+        .await;
+    }
+
+    #[cfg(test)]
+    pub async fn hold(&self) -> tokio::sync::OwnedMutexGuard<Option<Store>> {
+        self.store.clone().lock_owned().await
     }
 
     fn stream(&self) -> Response {
@@ -239,9 +255,15 @@ async fn route(
     );
     // Wait asynchronously for our turn. The blocking task holds the lock through commit
     // even if the caller disconnects while a write is in flight.
-    let mut guard = server.store.lock_owned().await;
+    if server.closing.load(Ordering::SeqCst) {
+        return error(503, "Server stopped");
+    }
+    let mut guard = server.store.clone().lock_owned().await;
     tokio::task::spawn_blocking(move || {
-        let Some(store) = guard.as_mut() else {
+        let Some(store) = guard
+            .as_mut()
+            .filter(|_| !server.closing.load(Ordering::SeqCst))
+        else {
             return error(503, "Server stopped");
         };
         let before = store.changes;

@@ -84,7 +84,7 @@ async fn claims_are_serial_and_deletions_are_permanent() {
         .unwrap();
     assert_eq!(removed["data"]["removedIds"], json!(["a"]));
     post(&client, &base, pin, 410).await;
-    server.shutdown().await;
+    server.shutdown(QUIT_BUDGET).await;
     while stream.chunk().await.unwrap().is_some() {}
     std::fs::remove_dir_all(home).unwrap();
 }
@@ -145,7 +145,7 @@ async fn browser_checks_size_and_skills() {
             .unwrap();
         assert!(skill.contains(&base) && !skill.contains("{{PROJECT_ROOT}}"));
     }
-    server.shutdown().await;
+    server.shutdown(QUIT_BUDGET).await;
     std::fs::remove_dir_all(home).unwrap();
 }
 
@@ -195,7 +195,7 @@ async fn reservations_questions_and_page_deletion() {
         .await
         .unwrap();
     assert_eq!(deleted["data"]["removedIds"], json!(["web"]));
-    server.shutdown().await;
+    server.shutdown(QUIT_BUDGET).await;
     std::fs::remove_dir_all(home).unwrap();
 }
 
@@ -293,11 +293,151 @@ async fn mcp_claim_survives_restart() {
             .contains("409"));
     }
     let local = server.local.clone();
-    server.shutdown().await;
+    server.shutdown(QUIT_BUDGET).await;
     let listener = local.bind().await.unwrap();
     let server = Running::start(local, listener).await.unwrap();
     let result = data(tool(&url, "complete", finish, Some(&session)).await);
     assert_eq!(result["status"], "done");
-    server.shutdown().await;
+    server.shutdown(QUIT_BUDGET).await;
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
+async fn migrated_t3_store_reopens_after_restart() {
+    let home = temp_dir("t3-store");
+    let t3 = home.join(".t3/dev");
+    std::fs::create_dir_all(&t3).unwrap();
+    let records = json!([{"id":"kept","number":4,"comment":"Fixture","status":"in_progress","claimedBy":"agent"}]);
+    std::fs::write(t3.join("annotations"), records.to_string()).unwrap();
+    let client = Client::new();
+    for _ in 0..2 {
+        let (server, base) = Running::fixture(home.clone()).await;
+        assert_eq!(server.local.store(), t3.join("annotations"));
+        let list: Value = client
+            .get(&base)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list["data"][0]["id"], "kept");
+        assert_eq!(list["data"][0]["claimedBy"], "agent");
+        assert!(t3.join("annotations.d/.server.pid").exists());
+        server.shutdown(QUIT_BUDGET).await;
+    }
+    assert!(t3.join("annotations.legacy").exists());
+    assert!(!home.join(".annotator/annotations").exists());
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
+async fn trailing_slash_handoff_lists_and_claims() {
+    let home = temp_dir("handoff");
+    let (server, base) = Running::fixture(home.clone()).await;
+    let settings = crate::settings::Settings {
+        server_url: format!("{}/", base.replace("127.0.0.1", "localhost")),
+        ..Default::default()
+    };
+    let url = settings.handoff_url();
+    assert_eq!(url, base);
+    let prompt = crate::projects::agent_prompt(&url, &crate::projects::Scope::All);
+    assert!(prompt.contains(&base) && !prompt.contains(&format!("{base}/")));
+    let client = Client::new();
+    post(&client, &base, json!({"id":"a","comment":"Fixture"}), 201).await;
+    let list: Value = client.get(&url).send().await.unwrap().json().await.unwrap();
+    assert_eq!(list["data"][0]["id"], "a");
+    let claimed = post(
+        &client,
+        &format!("{url}/claim"),
+        json!({"id":"a","claimHolder":"agent"}),
+        200,
+    )
+    .await;
+    assert_eq!(claimed["data"]["status"], "in_progress");
+    server.shutdown(QUIT_BUDGET).await;
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
+async fn route_named_ids_are_records() {
+    let home = temp_dir("route-ids");
+    let (server, base) = Running::fixture(home.clone()).await;
+    let client = Client::new();
+    for id in ["events", "skill"] {
+        post(
+            &client,
+            &base,
+            json!({"id":id,"comment":"Fixture","screenshot":format!("image-{id}")}),
+            201,
+        )
+        .await;
+    }
+    let app =
+        crate::annotations::AnnotationClient::new(url::Url::parse(&format!("{base}/")).unwrap());
+    for id in ["events", "skill"] {
+        let shot = tokio::time::timeout(Duration::from_secs(5), app.screenshot(id))
+            .await
+            .unwrap();
+        assert_eq!(shot, Some(format!("image-{id}")));
+    }
+    for id in ["events", "skill"] {
+        assert!(app.delete(id).await);
+    }
+    let list: Value = client
+        .get(&base)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list["data"], json!([]));
+    server.shutdown(QUIT_BUDGET).await;
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
+async fn quit_skips_queued_work() {
+    let home = temp_dir("quit");
+    let (server, base) = Running::fixture(home.clone()).await;
+    let state = server.local.state();
+    let lock = server.local.store().join(".server.pid");
+    assert!(state.exists() && lock.exists());
+    // Hold the store as a slow operation would, with requests queued behind it.
+    let busy = server.server.hold().await;
+    let client = Client::new();
+    let queued: Vec<_> = (0..4)
+        .map(|_| {
+            let request = client.get(&base).send();
+            tokio::spawn(async move { request.await.map(|r| r.status().as_u16()) })
+        })
+        .collect();
+    sleep(Duration::from_millis(200)).await;
+    tokio::spawn(async move {
+        sleep(Duration::from_secs(1)).await;
+        drop(busy);
+    });
+    let start = Instant::now();
+    server.shutdown(QUIT_BUDGET).await;
+    assert!(
+        start.elapsed() < Duration::from_millis(1800),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(!state.exists() && !lock.exists());
+    for request in queued {
+        assert_eq!(request.await.unwrap().unwrap(), 503);
+    }
+
+    // A store that stays busy past the budget does not hold up quitting.
+    let (server, _) = Running::fixture(home.clone()).await;
+    let state = server.local.state();
+    let busy = server.server.hold().await;
+    let start = Instant::now();
+    server.shutdown(QUIT_BUDGET).await;
+    assert!(start.elapsed() < QUIT_BUDGET + Duration::from_secs(1));
+    assert!(!state.exists());
+    drop(busy);
     std::fs::remove_dir_all(home).unwrap();
 }

@@ -7,6 +7,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Result, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, TryLockError};
+use std::time::{Duration, Instant};
 
 const MAX: i64 = 9_007_199_254_740_991;
 const FOLDERS: [&str; 3] = ["todo", "in-progress", "done"];
@@ -42,14 +44,76 @@ fn read(file: &Path) -> Result<Value> {
         .map_err(|_| io::Error::other(format!("Invalid JSON in {}", file.display())))
 }
 
+// Every file change and every held lock goes through this gate. At exit,
+// `abandon` closes it, so no change can start after the lock file is gone.
+struct Gate {
+    closed: bool,
+    locks: Vec<(PathBuf, u64)>,
+}
+
+static GATE: Mutex<Gate> = Mutex::new(Gate {
+    closed: false,
+    locks: Vec::new(),
+});
+
+fn gate() -> std::sync::MutexGuard<'static, Gate> {
+    GATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn mutate<T>(change: impl FnOnce() -> Result<T>) -> Result<T> {
+    let gate = gate();
+    if gate.closed {
+        return Err(io::Error::other("Annotator is quitting."));
+    }
+    let result = change();
+    drop(gate);
+    result
+}
+
+/// Removes the lock files this process owns, unless a file change is still
+/// running after `wait`. A lock left behind is stale after exit and recovers.
+pub fn abandon(wait: Duration) {
+    let deadline = Instant::now() + wait;
+    let mut gate = loop {
+        match GATE.try_lock() {
+            Ok(gate) => break gate,
+            Err(TryLockError::Poisoned(e)) => break e.into_inner(),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            Err(TryLockError::WouldBlock) => return,
+        }
+    };
+    gate.closed = true;
+    for (path, ino) in gate.locks.drain(..) {
+        if fs::metadata(&path).is_ok_and(|m| m.ino() == ino) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 fn save(file: &Path, data: &[u8]) -> Result<()> {
-    durable_write(file, data).map_err(io::Error::other)
+    mutate(|| durable_write(file, data).map_err(io::Error::other))
+}
+
+fn remove(file: &Path) -> Result<()> {
+    mutate(|| fs::remove_file(file))
 }
 
 struct Lock(PathBuf, File);
 
 impl Lock {
     fn acquire(path: PathBuf) -> Result<Self> {
+        let mut gate = gate();
+        if gate.closed {
+            return Err(io::Error::other("Annotator is quitting."));
+        }
+        let lock = Self::create(path)?;
+        gate.locks.push((lock.0.clone(), lock.1.metadata()?.ino()));
+        Ok(lock)
+    }
+
+    fn create(path: PathBuf) -> Result<Self> {
         let busy =
             || io::Error::other("This annotation store is already served by another process.");
         if path.try_exists()? {
@@ -83,6 +147,8 @@ impl Lock {
 
 impl Drop for Lock {
     fn drop(&mut self) {
+        let mut gate = gate();
+        gate.locks.retain(|(path, _)| *path != self.0);
         if let (Ok(a), Ok(b)) = (self.1.metadata(), fs::metadata(&self.0)) {
             if a.ino() == b.ino() {
                 let _ = fs::remove_file(&self.0);
@@ -181,7 +247,7 @@ impl Store {
                     "A legacy annotation backup already exists.",
                 ));
             }
-            fs::rename(legacy, backup)?;
+            mutate(|| fs::rename(legacy, backup))?;
         }
         store.list()?;
         Ok(store)
@@ -232,9 +298,9 @@ impl Store {
         }
         self.write(a)?;
         if source != target && source.try_exists()? {
-            fs::remove_file(source)?;
+            remove(&source)?;
         }
-        fs::remove_file(journal)
+        remove(&journal)
     }
 
     pub fn list(&mut self) -> Result<Vec<Value>> {
@@ -268,7 +334,7 @@ impl Store {
                     continue;
                 };
                 if deleted.contains(&id) {
-                    fs::remove_file(path)?;
+                    remove(&path)?;
                     continue;
                 }
                 seen.insert(id);
@@ -368,7 +434,7 @@ impl Store {
         }
         self.remember(&ids)?;
         for (a, id) in records.iter().zip(&ids) {
-            fs::remove_file(self.file(a["status"].as_str().unwrap(), id))?;
+            remove(&self.file(a["status"].as_str().unwrap(), id))?;
             self.known.remove(id);
         }
         self.changes += 1;
@@ -515,6 +581,44 @@ mod tests {
         assert!(Store::open(path.clone()).is_err());
         drop(store);
         assert!(!lock.exists());
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    // `abandon` closes a process-wide gate, so it runs in a child test process.
+    #[test]
+    fn exit_cleanup_waits_for_a_write_then_removes_the_lock() {
+        if let Ok(path) = std::env::var("ANNOTATOR_ABANDON_STORE") {
+            let store = Store::open(PathBuf::from(path)).unwrap();
+            let lock = store.path.join(".server.pid");
+            let writer = std::thread::spawn(|| {
+                mutate(|| {
+                    std::thread::sleep(Duration::from_millis(300));
+                    Ok(())
+                })
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            abandon(Duration::from_secs(2));
+            assert!(writer.join().unwrap().is_ok());
+            assert!(!lock.exists());
+            assert!(save(&store.path.join(".sequence"), b"9").is_err());
+            std::mem::forget(store);
+            std::process::exit(0);
+        }
+        let path = temp_dir("abandon");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "annotation_store::tests::exit_cleanup_waits_for_a_write_then_removes_the_lock",
+                "--nocapture",
+            ])
+            .env("ANNOTATOR_ABANDON_STORE", &path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(!path.join(".server.pid").exists());
+        assert!(!path.join(".sequence").exists());
+        let store = Store::open(path.clone()).unwrap();
+        drop(store);
         fs::remove_dir_all(path).unwrap();
     }
 }

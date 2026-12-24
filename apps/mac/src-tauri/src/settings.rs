@@ -124,6 +124,16 @@ impl Settings {
         service_url::parse(&self.server_url)
     }
 
+    /// The queue URL for agent prompts and the browser. A local URL becomes the
+    /// built-in server's canonical one, so `/annotations/` still works. The saved
+    /// spelling stays as is, because it also names outbox entries.
+    pub fn handoff_url(&self) -> String {
+        match self.server().and_then(|url| crate::local_server::LocalServer::port(&url)) {
+            Some(port) => format!("http://127.0.0.1:{port}/annotations"),
+            None => self.server_url.clone(),
+        }
+    }
+
     /// Only resolve the selection for new captures. Never reinterpret the
     /// processor recorded in a journal entry after a downgrade.
     pub fn use_available_processor(&mut self, registry: &crate::processor::Registry) {

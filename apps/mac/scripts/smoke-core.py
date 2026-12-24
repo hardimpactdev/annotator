@@ -134,6 +134,76 @@ server.serve_forever()
             process.wait(timeout=5)
 
 
+def fresh_home(temp, name, port):
+    home = temp / name
+    settings_dir = home / 'Library/Application Support/com.nckrtl.annotator'
+    settings_dir.mkdir(parents=True)
+    (settings_dir / 'settings.json').write_text(json.dumps({
+        'serverURL': f'http://localhost:{port}/annotations/', 'operatorEnabled': False}))
+    (home / 'bin').mkdir()
+    (home / 'bin/python3').symlink_to(sys.executable)
+    return home
+
+
+def older_store_and_busy_quit(temp, helper, port):
+    base = f'http://127.0.0.1:{port}/annotations'
+    state_name = f'.annotator/server-{port}.json'
+
+    # A single-file store in the older T3 location migrates once and stays in use.
+    home = fresh_home(temp, 't3-home', port)
+    t3 = home / '.t3/dev'
+    t3.mkdir(parents=True)
+    (t3 / 'annotations').write_text(json.dumps([
+        {'id': 'events', 'number': 3, 'comment': 'Fixture', 'status': 'in_progress',
+         'claimedBy': 'agent', 'screenshot': 'data:image/png;base64,aGVsbG8='}]))
+    for _ in range(2):
+        with core(home, helper) as (process, call, _):
+            wait_for(lambda: call('get_state')['localServer']['running'])
+            items = wait_for(lambda: call('get_queue'))
+            assert [(i['id'], i['claimedBy']) for i in items] == [('events', 'agent')]
+            assert call('get_screenshot', id='events').startswith('data:image/png;')
+            assert (t3 / 'annotations.d/.server.pid').read_text() == str(process.pid)
+            process.stdin.close()
+            assert process.wait(timeout=5) == 0
+    assert (t3 / 'annotations.legacy').exists()
+    assert not (home / '.annotator/annotations').exists()
+    print('PASS a migrated T3 store survives a restart, and the events id reads as a record')
+
+    # Quit while a large queue keeps the store busy and requests wait for it.
+    home = fresh_home(temp, 'busy-home', port)
+    todo = home / '.annotator/annotations/todo'
+    todo.mkdir(parents=True)
+    picture = 'data:image/png;base64,' + 'A' * 400_000
+    for n in range(1, 151):
+        (todo / f'busy-{n}.json').write_text(json.dumps({
+            'id': f'busy-{n}', 'number': n, 'comment': 'Fixture', 'status': 'todo',
+            'revision': n, 'createdAt': n, 'screenshot': picture}))
+    with core(home, helper) as (process, call, _):
+        wait_for(lambda: call('get_state')['localServer']['running'], timeout=30)
+
+        def fetch():
+            try:
+                with urllib.request.urlopen(base, timeout=20) as reply:
+                    reply.read()
+            except Exception:
+                pass
+
+        workers = [threading.Thread(target=fetch, daemon=True) for _ in range(12)]
+        for worker in workers:
+            worker.start()
+        time.sleep(0.3)
+        start = time.monotonic()
+        process.stdin.close()
+        process.terminate()
+        assert process.wait(timeout=5) == 0
+        assert time.monotonic() - start < 5
+    assert not (home / state_name).exists()
+    assert not (home / '.annotator/annotations/.server.pid').exists()
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', port))
+    print('PASS quitting with a busy store frees the port and removes the lock and discovery files')
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix='annotator-smoke-') as directory:
         temp = Path(directory)
@@ -337,6 +407,7 @@ for line in sys.stdin:
         assert not state.exists() and not lock.exists()
         for log in temp.rglob('*.log'):
             assert 'Keep this until the port is free' not in log.read_text()
+        older_store_and_busy_quit(temp, helper, port)
         print('Core smoke passed. Checked capture, routing, remote retry, port conflicts, takeover and shutdown.')
 
 

@@ -79,7 +79,8 @@ Changing the local port updates both URLs on save. A remote Server URL turns
 off the built-in server. Local agents can reach the queue while the app is open.
 
 The app reads the same store format as the browser server. It uses
-`~/.t3/dev/annotations` if present and `~/.annotator/annotations` otherwise.
+`~/.t3/dev/annotations` if present, including after a single-file migration,
+and `~/.annotator/annotations` otherwise.
 It picks up manual file edits on the next read. It never logs comment text.
 The built-in listener accepts loopback connections only. The browser CLI below
 provides the network options, file watcher and `/inject.js`.

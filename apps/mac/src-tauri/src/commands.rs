@@ -25,8 +25,9 @@ pub fn show_server_log(app: AppHandle) -> Result<(), String> {
 
 pub fn open_server(app: AppHandle) -> Result<(), String> {
     panels::hide_menu(&app);
-    let url = app::settings(&app).server().ok_or("The server URL in Settings is not valid")?;
-    app::open(url.as_str())
+    let settings = app::settings(&app);
+    settings.server().ok_or("The server URL in Settings is not valid")?;
+    app::open(&settings.handoff_url())
 }
 
 pub fn open_settings(app: AppHandle, tab: Option<String>) {
@@ -63,7 +64,7 @@ fn project(app: &AppHandle, id: &str) -> Result<crate::projects::Project, String
 
 /// `scope`: `inbox`, `all` or a project id.
 pub fn copy_prompt(app: AppHandle, scope: String) -> Result<(), String> {
-    let server = app::settings(&app).server_url;
+    let server = app::settings(&app).handoff_url();
     let text = match scope.as_str() {
         "inbox" => agent_prompt(&server, &Scope::Inbox),
         "all" => agent_prompt(&server, &Scope::All),

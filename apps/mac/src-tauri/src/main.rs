@@ -94,6 +94,8 @@ async fn main() {
     app.state::<local_server::Control>().send_replace(local_server::Target::Quit);
     helper::stop(&app);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(4), server).await;
+    // process::exit skips destructors. Remove owned server files here.
+    local_server::abandon();
     // SIGTERM can arrive with stdin still open. Do not join the blocking pipe reader.
     std::process::exit(0);
 }

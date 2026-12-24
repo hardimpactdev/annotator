@@ -105,7 +105,8 @@ URL stops it and switches the client to the remote queue. Local reads and
 delivery wait until the core owns the port and store. A failed start leaves
 the outbox intact. The core retries and reports the error in Settings.
 
-The core opens `~/.t3/dev/annotations` if it exists. Otherwise it uses
+The core opens `~/.t3/dev/annotations` if it exists, or if a migrated
+`annotations.legacy` file sits next to it. Otherwise it uses
 `~/.annotator/annotations`. It holds `.server.pid` while serving the store.
 A blocking worker serializes reads and writes. The store keeps the numbered
 JSON records, sequence counter and deleted IDs. It recovers unfinished moves
@@ -115,8 +116,15 @@ picks up manual edits. API changes also wake `GET /annotations/events`.
 The core writes `~/.annotator/server-<port>.json` for discovery. On upgrade
 it checks the recorded process start time, script, listening socket and
 `/health` identity before sending SIGTERM to an old `serve.mjs` server.
-It retries binding for five seconds. On quit it closes event streams,
-releases the store lock and removes its discovery file.
+It retries binding for five seconds. On quit it removes its discovery file,
+closes event streams and answers queued requests with 503. It waits up to two
+seconds for the running store operation, then releases the store lock. If a
+file write is still running at exit, the lock stays and the next start treats
+it as stale.
+
+Agent prompts and "Open in browser" use `http://127.0.0.1:<port>/annotations`
+for a local Server URL, whatever its spelling. Record reads escape the first
+letter of the IDs `events` and `skill`, as `mcp.mjs` does.
 
 Settings shows the local MCP URL, normally `http://127.0.0.1:29703/mcp`.
 POST one JSON-RPC message at a time. Notifications get HTTP 202. GET and

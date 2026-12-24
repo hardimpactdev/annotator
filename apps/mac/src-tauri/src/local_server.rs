@@ -25,6 +25,8 @@ pub struct LocalServer {
 // The core installs this gate before any queue or outbox task starts. Hold a
 // read lease through the HTTP request so a port change cannot redirect it.
 static OWNER: OnceLock<RwLock<Option<u16>>> = OnceLock::new();
+// The server whose discovery file this process wrote, for exit cleanup.
+static ACTIVE: std::sync::Mutex<Option<LocalServer>> = std::sync::Mutex::new(None);
 
 pub fn enable() {
     OWNER.get_or_init(|| RwLock::new(None));
@@ -72,7 +74,10 @@ impl LocalServer {
     }
     pub fn store(&self) -> PathBuf {
         let existing = self.home.join(".t3/dev/annotations");
-        if existing.exists() {
+        // A migrated single-file store leaves only `annotations.legacy` and
+        // `annotations.d`. Store::open finds the records from that marker.
+        let migrated = self.home.join(".t3/dev/annotations.legacy");
+        if existing.exists() || migrated.exists() {
             existing
         } else {
             self.home.join(".annotator/annotations")
@@ -81,6 +86,27 @@ impl LocalServer {
 
     pub fn origin(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// The canonical queue URL. Agents and browsers get this, not the saved spelling.
+    pub fn base(&self) -> String {
+        format!("{}/annotations", self.origin())
+    }
+
+    /// Removes this process's discovery file. Safe to call more than once.
+    fn forget(&self) {
+        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if active.as_ref() == Some(self) {
+            *active = None;
+        }
+        let path = self.state();
+        if std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .is_some_and(|state| state["pid"] == std::process::id())
+        {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     fn record(&self, message: &str) {
@@ -123,24 +149,18 @@ impl LocalServer {
             .unwrap_or_else(|_| self.home.clone())
             .to_string_lossy()
             .into_owned();
-        let base = format!("{}/annotations", self.origin());
+        let base = self.base();
         let state = json!({"pid":std::process::id(),"port":self.port,"url":base,
             "skillUrl":format!("{}/skill",self.origin()),"store":store.path,"cwd":root,
             "startedAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)});
         crate::pending::durable_write(&self.state(), &serde_json::to_vec_pretty(&state).unwrap())?;
+        *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.clone());
         self.record("Started the annotation server.");
         Ok(http::Server::new(store, base, root))
     }
 
     fn clear(&self) {
-        let path = self.state();
-        if std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .is_some_and(|state| state["pid"] == std::process::id())
-        {
-            let _ = std::fs::remove_file(path);
-        }
+        self.forget();
         self.record("Stopped the annotation server.");
     }
 }
@@ -175,9 +195,14 @@ impl Running {
         })
     }
 
-    pub async fn shutdown(self) {
+    /// Clears discovery first, so agents stop finding this server. Then it ends
+    /// streams and waits up to `budget` for queued store work before it closes
+    /// the store. Queued requests that have not started get 503.
+    pub async fn shutdown(self, budget: Duration) {
         let _ = self.stop.send(());
-        self.server.close().await;
+        let local = self.local.clone();
+        let _ = tokio::task::spawn_blocking(move || local.forget()).await;
+        self.server.close(budget).await;
         let _ = tokio::task::spawn_blocking(move || self.local.clear()).await;
         let _ = tokio::time::timeout(Duration::from_millis(300), self.task).await;
     }
@@ -189,7 +214,7 @@ impl Running {
             port: listener.local_addr().unwrap().port(),
             home,
         };
-        let url = format!("{}/annotations", local.origin());
+        let url = local.base();
         (Self::start(local, listener).await.unwrap(), url)
     }
 }
@@ -200,6 +225,19 @@ pub enum Target {
     Quit,
 }
 pub type Control = tokio::sync::watch::Sender<Target>;
+
+/// How long quitting waits for store work that already started.
+const QUIT_BUDGET: Duration = Duration::from_secs(2);
+
+/// The last step before exit. Removes the discovery file and lock files this
+/// process still owns, unless a file change is still in progress.
+pub fn abandon() {
+    let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(local) = active {
+        local.forget();
+    }
+    crate::annotation_store::abandon(Duration::from_millis(500));
+}
 
 pub async fn supervise(
     mut changes: tokio::sync::watch::Receiver<Target>,
@@ -231,11 +269,20 @@ pub async fn supervise(
                 *owner.write().await = Some(local.port);
                 update(&local, None);
                 let closed = changes.changed().await.is_err();
-                *owner.write().await = None;
-                running.shutdown().await;
-                if closed {
+                let quit = closed || matches!(*changes.borrow(), Target::Quit);
+                // A port change waits for in-flight app requests. Quitting does
+                // not: the exit budget is short and the server ends anyway.
+                if quit {
+                    if let Ok(mut gate) =
+                        tokio::time::timeout(Duration::from_millis(200), owner.write()).await
+                    {
+                        *gate = None;
+                    }
+                    running.shutdown(QUIT_BUDGET).await;
                     break;
                 }
+                *owner.write().await = None;
+                running.shutdown(Duration::from_secs(15)).await;
             }
             Err(error) => {
                 let target = local.clone();

@@ -11,6 +11,23 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+/// The built extension's files, embedded at compile time by `build.rs`. Empty in a debug
+/// build made without `apps/chrome/dist/extension`.
+#[allow(dead_code)] // `SOURCE` is for tests.
+mod embedded {
+    include!(concat!(env!("OUT_DIR"), "/chrome_extension.rs"));
+}
+
+/// Relative paths with `/` separators and the bytes of each file, sorted by path.
+pub type Files = &'static [(&'static str, &'static [u8])];
+
+/// The extension this build of `annotator-core` carries.
+pub const EXTENSION: Files = embedded::FILES;
+
+/// The folder `build.rs` embedded the extension from.
+#[cfg(test)]
+const EXTENSION_SOURCE: &str = embedded::SOURCE;
+
 /// Files the former Node setup left in the folder.
 const NODE_LEFTOVERS: [&str; 2] = ["bin", "companion"];
 
@@ -21,23 +38,18 @@ pub struct Setup {
     pub home: PathBuf,
     /// The running `annotator-core`.
     pub helper: PathBuf,
-    /// The built extension in the app bundle: `Contents/Resources/chrome-extension`.
-    pub bundled: PathBuf,
+    /// The built extension's files.
+    pub bundled: Files,
 }
 
 impl Setup {
     pub fn current() -> Self {
-        let helper = std::env::current_exe()
-            .and_then(std::fs::canonicalize)
-            .unwrap_or_default();
-        let bundled = helper
-            .parent()
-            .map(|dir| dir.join("chrome-extension"))
-            .unwrap_or_default();
         Self {
             home: crate::settings::home(),
-            helper,
-            bundled,
+            helper: std::env::current_exe()
+                .and_then(std::fs::canonicalize)
+                .unwrap_or_default(),
+            bundled: EXTENSION,
         }
     }
 
@@ -57,7 +69,9 @@ impl Setup {
     }
 
     fn available(&self) -> bool {
-        self.bundled.join("manifest.json").is_file()
+        self.bundled
+            .iter()
+            .any(|(name, _)| *name == "manifest.json")
     }
 
     pub fn installed(&self) -> bool {
@@ -74,14 +88,14 @@ impl Setup {
         })
     }
 
-    /// The manifest points at this helper and this extension, and the folder holds the
-    /// bundled files.
+    /// The manifest points at this helper and this extension, and the folder holds exactly
+    /// the embedded files.
     fn current_setup(&self) -> bool {
         let manifest = std::fs::read(self.manifest())
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
         manifest.as_ref() == Some(&self.expected_manifest())
-            && same_tree(&self.bundled, &self.extension())
+            && same_tree(self.bundled, &self.extension())
             && NODE_LEFTOVERS
                 .iter()
                 .all(|name| !self.folder().join(name).exists())
@@ -100,7 +114,7 @@ impl Setup {
         })
     }
 
-    /// Copies the bundled extension into the folder and writes Chrome's manifest.
+    /// Writes the embedded extension into the folder and writes Chrome's manifest.
     pub fn install(&self) -> Result<(), String> {
         if !self.available() {
             return Err("This build of Annotator has no Chrome extension.".into());
@@ -111,8 +125,8 @@ impl Setup {
         let folder = self.folder();
         std::fs::create_dir_all(&folder)
             .map_err(|e| format!("Could not create {}: {e}", folder.display()))?;
-        if !same_tree(&self.bundled, &self.extension()) {
-            replace_tree(&self.bundled, &self.extension())?;
+        if !same_tree(self.bundled, &self.extension()) {
+            replace_tree(self.bundled, &self.extension())?;
         }
         for name in NODE_LEFTOVERS {
             let _ = std::fs::remove_dir_all(folder.join(name));
@@ -265,17 +279,21 @@ fn remove_chrome_surfaces(dir: &Path) -> usize {
         .count()
 }
 
-/// Same relative file names and contents in both folders. Symlinks never match.
-fn same_tree(a: &Path, b: &Path) -> bool {
-    match (files(a), files(b)) {
-        (Some(left), Some(right)) => {
-            left == right
-                && left
-                    .iter()
-                    .all(|rel| std::fs::read(a.join(rel)).ok() == std::fs::read(b.join(rel)).ok())
-        }
-        _ => false,
-    }
+/// The folder holds exactly these files, byte for byte, and nothing else. Symlinks never
+/// match.
+fn same_tree(expected: Files, folder: &Path) -> bool {
+    let Some(found) = files(folder) else {
+        return false;
+    };
+    let mut expected: Vec<_> = expected
+        .iter()
+        .map(|(name, body)| (Path::new(name), body))
+        .collect();
+    expected.sort();
+    found.len() == expected.len()
+        && found.iter().zip(expected).all(|(rel, (name, body))| {
+            rel == name && std::fs::read(folder.join(rel)).is_ok_and(|bytes| bytes == *body)
+        })
 }
 
 /// Relative paths of the regular files under `root`, sorted. `None` for a missing folder
@@ -304,30 +322,46 @@ fn files(root: &Path) -> Option<Vec<PathBuf>> {
     Some(out)
 }
 
-fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o755))?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_tree(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), &target)?;
-            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644))?;
+/// Writes the files into a new folder `to`: folders 0755, files 0644.
+fn write_tree(files: Files, to: &Path) -> std::io::Result<()> {
+    let folder = |path: &Path| -> std::io::Result<()> {
+        std::fs::create_dir_all(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+    };
+    folder(to)?;
+    for (name, body) in files {
+        let rel = Path::new(name);
+        if !rel
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err(std::io::Error::other(format!("unsafe file name {name}")));
         }
+        let parents: Vec<_> = rel.ancestors().skip(1).collect();
+        for dir in parents.into_iter().rev().skip(1) {
+            folder(&to.join(dir))?;
+        }
+        let target = to.join(rel);
+        let mut handle = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&target)?;
+        handle.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        std::io::Write::write_all(&mut handle, body)?;
     }
     Ok(())
 }
 
-/// Copies `from` beside `to`, then swaps it in. The path stays the same, so the ID does too.
-fn replace_tree(from: &Path, to: &Path) -> Result<(), String> {
+/// Writes the files beside `to`, then swaps them in. The path stays the same, so the ID does
+/// too. On failure `to` keeps its old files, or stays absent.
+fn replace_tree(from: Files, to: &Path) -> Result<(), String> {
     let parent = to.parent().ok_or("Missing extension folder")?;
     let id = uuid::Uuid::new_v4().simple().to_string();
     let fresh = parent.join(format!(".extension-new-{id}"));
     let old = parent.join(format!(".extension-old-{id}"));
     let fail = |e: std::io::Error| format!("Could not update {}: {e}", to.display());
-    if let Err(error) = copy_tree(from, &fresh) {
+    if let Err(error) = write_tree(from, &fresh) {
         let _ = std::fs::remove_dir_all(&fresh);
         return Err(fail(error));
     }

@@ -51,7 +51,7 @@ bun run --cwd packages/annotator build
 bun run --cwd apps/chrome build
 ```
 
-This builds the unpacked extension in `apps/chrome/dist/extension`. The Mac app's build scripts copy it into `Annotator.app/Contents/Resources/chrome-extension`, so build it before the app.
+This builds the unpacked extension in `apps/chrome/dist/extension`. The Mac app's `annotator-core` embeds this folder at compile time, so build it before the app. A release build of the Mac app fails without it.
 
 ## Verification
 

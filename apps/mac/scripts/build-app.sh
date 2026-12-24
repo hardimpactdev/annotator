@@ -12,12 +12,8 @@ source scripts/vm-build-cleanup.sh
 trap 'vm_build_cleanup "$?" "$PWD/build/swift-app" "$PWD/build/rust" "$PWD/build/swift-native"' EXIT
 configuration=release
 if [[ ${1:-} == --debug ]]; then configuration=debug; fi
-# The optional Chrome extension ships inside the app. Build it first.
-extension=../chrome/dist/extension
-if [[ ! -f $extension/manifest.json ]]; then
-  echo "Missing $extension. Run: bun run --cwd packages/annotator build && bun run --cwd apps/chrome build" >&2
-  exit 1
-fi
+# annotator-core embeds the optional Chrome extension (../chrome/dist/extension). Build it
+# first: a release build fails without it, and a debug build then has no extension.
 if [[ $configuration == release ]]; then
   source scripts/signing.sh
   require_signing_identity
@@ -34,8 +30,8 @@ mkdir -p "$built/Contents/MacOS" "$built/Contents/Resources"
 bin=$(swift build --package-path app --scratch-path build/swift-app -c "$configuration" --show-bin-path)
 cp "$bin/Annotator" "$built/Contents/MacOS/Annotator"
 cp build/rust/"$configuration"/annotator "$built/Contents/Resources/annotator-core"
+# Older builds copied the extension here. The bundle holds no .js file.
 rm -rf "$built/Contents/Resources/chrome-extension"
-ditto "$extension" "$built/Contents/Resources/chrome-extension"
 helper="$built/Contents/Helpers/AnnotatorNative.app"
 mkdir -p "$helper/Contents/MacOS" "$helper/Contents/Resources"
 cp native/Helper-Info.plist "$helper/Contents/Info.plist"

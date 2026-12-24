@@ -23,15 +23,29 @@ for bundle in "$app" "$helper"; do
   fi
 done
 [[ -x $helper/Contents/MacOS/annotator-native && ! -e $app/Contents/Resources/annotator-native ]]
-# The Chrome extension that Settings copies for Chrome. Same list as bundle-unsigned.sh.
-extension=$app/Contents/Resources/chrome-extension
-for file in manifest.json background.js popup.html popup.js popup.css icons/icon-16.png icons/icon-32.png icons/icon-48.png icons/icon-128.png; do
-  [[ -f $extension/$file && ! -L $extension/$file ]] || { echo "Missing Chrome extension file: $file" >&2; exit 1; }
-done
-[[ $(/usr/bin/python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["name"])' "$extension/manifest.json") == 'Annotator Chrome Bridge' ]]
+# Orbit's signer refuses .js files outside a Safari extension. annotator-core embeds the
+# Chrome extension instead.
+javascript=$(find "$app" -iname '*.js' ! -type d)
+if [[ -n $javascript ]]; then
+  echo "JavaScript files in the bundle; the signer refuses them:" >&2
+  echo "$javascript" >&2
+  exit 1
+fi
+[[ ! -e $app/Contents/Resources/chrome-extension ]] || { echo 'Contents/Resources/chrome-extension must not exist.' >&2; exit 1; }
 source_extension="$(dirname "$0")/../../chrome/dist/extension"
-if [[ -d $source_extension ]]; then
-  diff -r "$source_extension" "$extension" >/dev/null || { echo 'The bundled Chrome extension differs from apps/chrome/dist/extension.' >&2; exit 1; }
+if [[ -f $source_extension/manifest.json ]]; then
+  /usr/bin/python3 -I - "$source_extension" "$app/Contents/Resources/annotator-core" <<'PY'
+import os, sys
+source, core_path = sys.argv[1:3]
+with open(core_path, "rb") as f:
+    core = f.read()
+for folder, _, names in os.walk(source):
+    for name in names:
+        path = os.path.join(folder, name)
+        with open(path, "rb") as f:
+            if f.read() not in core:
+                sys.exit(f"annotator-core does not embed {os.path.relpath(path, source)} from apps/chrome/dist/extension.")
+PY
 fi
 for pair in "$app:com.nckrtl.annotator" "$helper:com.nckrtl.annotator.native" "$app/Contents/Resources/annotator-core:com.nckrtl.annotator.core"; do
   signature=$(codesign -dvv "${pair%:*}" 2>&1)

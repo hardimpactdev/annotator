@@ -32,21 +32,43 @@ if [[ -n $javascript ]]; then
   exit 1
 fi
 [[ ! -e $app/Contents/Resources/chrome-extension ]] || { echo 'Contents/Resources/chrome-extension must not exist.' >&2; exit 1; }
-source_extension="$(dirname "$0")/../../chrome/dist/extension"
-if [[ -f $source_extension/manifest.json ]]; then
-  /usr/bin/python3 -I - "$source_extension" "$app/Contents/Resources/annotator-core" <<'PY'
-import os, sys
+# annotator-core embeds a complete built extension. The rule matches
+# src-tauri/src/chrome_setup/extension_files.rs: every required file is present, and no
+# entry is a symlink or special file. A debug core embeds nothing from an incomplete one.
+source_extension=${ANNOTATOR_CHROME_EXTENSION_DIR:-"$(dirname "$0")/../../chrome/dist/extension"}
+/usr/bin/python3 -I - "$source_extension" "$app/Contents/Resources/annotator-core" <<'PY'
+import os, stat, sys
 source, core_path = sys.argv[1:3]
+REQUIRED = (
+    "manifest.json", "background.js", "popup.html", "popup.js", "popup.css",
+    "icons/icon-16.png", "icons/icon-32.png", "icons/icon-48.png", "icons/icon-128.png",
+)
+
+def built_files():
+    if not os.path.isdir(source):
+        return None
+    found = []
+    for folder, dirs, names in os.walk(source):
+        for name in dirs + names:
+            path = os.path.join(folder, name)
+            mode = os.lstat(path).st_mode
+            if stat.S_ISREG(mode):
+                found.append(os.path.relpath(path, source))
+            elif not stat.S_ISDIR(mode):
+                return None
+    return found if all(name in found for name in REQUIRED) else None
+
+found = built_files()
+if found is None:
+    print(f"No complete Chrome extension at {source}; this build has none.")
+    sys.exit(0)
 with open(core_path, "rb") as f:
     core = f.read()
-for folder, _, names in os.walk(source):
-    for name in names:
-        path = os.path.join(folder, name)
-        with open(path, "rb") as f:
-            if f.read() not in core:
-                sys.exit(f"annotator-core does not embed {os.path.relpath(path, source)} from apps/chrome/dist/extension.")
+for name in found:
+    with open(os.path.join(source, name), "rb") as f:
+        if f.read() not in core:
+            sys.exit(f"annotator-core does not embed {name} from {source}.")
 PY
-fi
 for pair in "$app:com.nckrtl.annotator" "$helper:com.nckrtl.annotator.native" "$app/Contents/Resources/annotator-core:com.nckrtl.annotator.core"; do
   signature=$(codesign -dvv "${pair%:*}" 2>&1)
   grep -qx "Identifier=${pair##*:}" <<<"$signature"

@@ -1,5 +1,8 @@
 use super::{extension_id, files, Files, Setup, EXTENSION, EXTENSION_SOURCE};
 use crate::testutil::temp_dir;
+
+#[path = "extension_files.rs"]
+mod extension_files;
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -325,14 +328,46 @@ fn a_build_without_the_extension_cannot_set_up() {
 /// The real embedded files match `apps/chrome/dist/extension` byte for byte, icons too,
 /// and a setup writes exactly them.
 #[test]
+fn an_extension_with_a_missing_asset_is_incomplete() {
+    let root = temp_dir("chrome-incomplete");
+    let folder = root.join("extension");
+    std::fs::create_dir_all(folder.join("icons")).unwrap();
+    for name in extension_files::EXTENSION_FILES {
+        std::fs::write(folder.join(name), name).unwrap();
+    }
+    std::fs::write(folder.join("icons/extra.png"), [1]).unwrap();
+    let all = extension_files::extension_files(&folder).unwrap();
+    assert_eq!(all.len(), 10, "extra files are embedded too: {all:?}");
+
+    // The builder writes the manifest before the popup assets.
+    std::fs::remove_file(folder.join("popup.css")).unwrap();
+    let error = extension_files::extension_files(&folder).unwrap_err();
+    assert!(
+        error.contains("is incomplete") && error.contains("popup.css"),
+        "{error}"
+    );
+    std::fs::write(folder.join("popup.css"), "").unwrap();
+
+    std::fs::remove_file(folder.join("background.js")).unwrap();
+    std::os::unix::fs::symlink(folder.join("popup.js"), folder.join("background.js")).unwrap();
+    assert!(
+        extension_files::extension_files(&folder).is_err(),
+        "a symlink"
+    );
+    assert!(extension_files::extension_files(&root.join("missing")).is_err());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn the_embedded_extension_matches_the_built_folder() {
     let source = Path::new(EXTENSION_SOURCE);
     if EXTENSION.is_empty() {
         #[cfg(not(debug_assertions))]
         panic!("only a debug build may omit the extension");
+        // The same rule as `build.rs`: an incomplete folder embeds nothing.
         assert!(
-            !source.join("manifest.json").is_file(),
-            "{} is incomplete or changed after the build",
+            extension_files::extension_files(source).is_err(),
+            "{} is complete, but the build embedded nothing",
             source.display()
         );
         return;

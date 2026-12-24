@@ -211,6 +211,9 @@ it up, shows its status, reveals the extension folder and removes it.
 `annotator-core` with `include_bytes!`, so the bundle has no loose extension files
 and no `.js` file. Cargo rebuilds when a file there changes. A release build fails
 without the complete extension; a debug build then has none, and Settings says so.
+`src-tauri/src/chrome_setup/extension_files.rs` decides what is complete, and
+`scripts/check-bundle.sh` uses the same rule. `ANNOTATOR_CHROME_EXTENSION_DIR`
+points both at another folder.
 Setup writes the embedded files to
 `~/Library/Application Support/com.nckrtl.annotator/chrome-bridge/extension` and
 writes Chrome's `NativeMessagingHosts/com.nckrtl.annotator.chrome.json`. The
@@ -362,8 +365,9 @@ and does not persist credentials.
   and dictation races. It builds the debug core first: two Swift contract tests
   run it as Chrome's helper.
 - `scripts/test-bundle-checks.sh <debug app> <unsigned app>`: the bundle checks
-  refuse a `.js` file, a release core build fails without the built extension, and
-  a debug one compiles. CI runs it after the unsigned release bundle.
+  refuse a `.js` file, and a release core build fails without the complete
+  extension. A debug build from an extension without `popup.css` compiles and
+  passes the debug app check. CI runs it after the unsigned release bundle.
 - `../chrome/scripts/e2e.sh`: real Chrome for Testing with the built extension
   and the debug core as its helper.
 - `scripts/smoke-core.py`: real Rust core, temporary home and loopback server,

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Proves that the bundle checks refuse a .js file, and that annotator-core embeds the Chrome
-# extension only when it is built: a release build without it fails, a debug build compiles.
+# extension only when it is complete: a release build without it fails, a debug build
+# compiles, and the debug app check accepts that build.
 #
 #   scripts/test-bundle-checks.sh <debug Annotator.app> <unsigned release Annotator.app>
 #
@@ -51,18 +52,37 @@ mkdir -p "$work/unsigned/Annotator.app/Contents/Resources/chrome-extension"
 echo '// synthetic' >"$work/unsigned/Annotator.app/Contents/Resources/chrome-extension/popup.JS"
 refuses 'JavaScript file in the bundle' unsigned_check "$work/unsigned/Annotator.app"
 
-# A release build fails without a complete extension. A debug build still compiles.
+# A release build fails without a complete extension. A debug build still compiles. The
+# builder writes the manifest before the popup assets, so test that half-built state too.
 core() {
   CARGO_TARGET_DIR="$PWD/build/rust" ANNOTATOR_CHROME_EXTENSION_DIR="$1" \
     cargo build --manifest-path src-tauri/Cargo.toml "${@:2}"
 }
-mkdir -p "$work/incomplete"
-echo '{}' >"$work/incomplete/manifest.json"
+built_extension=$(cd ../chrome/dist/extension && pwd)
+ditto "$built_extension" "$work/incomplete"
+rm "$work/incomplete/popup.css"
 refuses 'The release build embeds the Chrome extension' core "$work/missing" --release
 refuses 'is incomplete' core "$work/incomplete" --release
 core "$work/missing" 2>&1 | grep -F 'This debug build has no Chrome extension' >/dev/null \
   || fail 'a debug build without the extension did not compile with a warning'
-echo 'a debug build without the extension compiles'
+core "$work/incomplete" 2>&1 | grep -F 'is incomplete' >/dev/null \
+  || fail 'a debug build with an incomplete extension did not compile with a warning'
+echo 'a debug build without a complete extension compiles'
+
+# The debug app check accepts that core with the same incomplete extension, and still
+# refuses it against the complete one.
+ditto "$debug_app" "$work/no-extension/Annotator.app"
+bare="$work/no-extension/Annotator.app"
+cp build/rust/debug/annotator "$bare/Contents/Resources/annotator-core"
+codesign --force --sign - --identifier com.nckrtl.annotator.core "$bare/Contents/Resources/annotator-core"
+codesign --force --sign - "$bare"
+ANNOTATOR_CHROME_EXTENSION_DIR="$work/incomplete" bash scripts/check-bundle.sh "$bare" >/dev/null \
+  || fail 'check-bundle.sh refused a debug app built from an incomplete extension'
+echo 'the debug app check accepts a build from an incomplete extension'
+refuses 'annotator-core does not embed' \
+  env ANNOTATOR_CHROME_EXTENSION_DIR="$built_extension" bash scripts/check-bundle.sh "$bare"
+
 # Put the debug core with the extension back for later steps.
 CARGO_TARGET_DIR="$PWD/build/rust" cargo build --manifest-path src-tauri/Cargo.toml
+bash scripts/check-bundle.sh "$debug_app" >/dev/null
 echo 'Bundle checks verified.'

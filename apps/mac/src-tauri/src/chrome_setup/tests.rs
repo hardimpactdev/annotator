@@ -204,45 +204,87 @@ fn removal_deletes_only_annotators_files() {
 
     let surfaces = crate::surfaces::directory(&setup.home);
     std::fs::create_dir_all(&surfaces).unwrap();
-    let control = json!({"sessionId": "s", "activateUrl": "http://127.0.0.1:40000/capture/activate",
-        "deactivateUrl": "http://127.0.0.1:40000/capture/deactivate", "token": "synthetic", "surfaceKind": "browser"});
-    // The live test process stands in for a running Chrome.
+    let write = |pid: u32, file: Value| {
+        std::fs::write(surfaces.join(format!("{pid}.json")), file.to_string()).unwrap()
+    };
+    // What the former Node helper wrote, for `pid`, on port 40000.
+    let node_file = |pid: u32| {
+        json!({"pid": pid, "surfaces": [], "control": {"sessionId": "s",
+            "activateUrl": "http://127.0.0.1:40000/capture/activate",
+            "deactivateUrl": "http://127.0.0.1:40000/capture/deactivate",
+            "token": "synthetic", "surfaceKind": "browser"}})
+    };
+    let mut unrelated = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let mut other = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let mut exited = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+    exited.wait().unwrap();
+
+    // Another live app publishes an idle browser control under the shared contract. Even the
+    // Node helper's exact shape does not make it Chrome's: its process is not a browser.
+    write(unrelated.id(), node_file(unrelated.id()));
+    write(
+        other.id(),
+        json!({"pid": other.id(), "surfaces": [], "control": {"sessionId": "x",
+        "activateUrl": "http://127.0.0.1:41000/panel/activate", "deactivateUrl": "http://127.0.0.1:41000/panel/deactivate",
+        "token": "synthetic", "surfaceKind": "browser"}}),
+    );
+    assert_eq!(
+        setup.status()["connected"],
+        false,
+        "another app's control is no Chrome connection"
+    );
+
+    // A running helper marks its file. The live test process stands in for Chrome.
     let live = std::process::id();
-    std::fs::write(
-        surfaces.join(format!("{live}.json")),
-        json!({"pid": live, "surfaces": [], "control": control}).to_string(),
-    )
-    .unwrap();
+    let mut marked = node_file(live);
+    marked["control"]["owner"] = json!("com.nckrtl.annotator.chrome");
+    write(live, marked);
     assert_eq!(setup.status()["connected"], true);
-    std::fs::write(
-        surfaces.join("11111.json"),
-        json!({"pid": 11111, "surfaces": [{"id": "chrome-win-1-tab-1"}], "control": control})
-            .to_string(),
-    )
-    .unwrap();
-    std::fs::write(
-        surfaces.join("22222.json"),
-        json!({"pid": 22222, "surfaces": [{"id": "electron-panel-1"}]}).to_string(),
-    )
-    .unwrap();
-    std::fs::write(
-        surfaces.join("33333.json"),
-        json!({"pid": 33333, "surfaces": []}).to_string(),
-    )
-    .unwrap();
+    // A Node helper's file left by a Chrome that has exited.
+    write(exited.id(), node_file(exited.id()));
+    write(
+        22222,
+        json!({"pid": 22222, "surfaces": [{"id": "electron-panel-1"}]}),
+    );
+    // Chrome-like surface ids alone are not ownership.
+    write(
+        33333,
+        json!({"pid": 33333, "surfaces": [{"id": "chrome-win-1-tab-1"}],
+        "control": {"surfaceKind": "browser", "activateUrl": "http://127.0.0.1:1/capture/activate"}}),
+    );
     std::fs::write(
         surfaces.join("notes.json"),
         json!({"surfaces": []}).to_string(),
     )
     .unwrap();
+    // A marked file whose name does not match its PID.
+    let mut misnamed = node_file(44444);
+    misnamed["control"]["owner"] = json!("com.nckrtl.annotator.chrome");
+    write(55555, misnamed);
 
     assert_eq!(setup.remove(), Ok(2));
+    assert!(!surfaces.join(format!("{live}.json")).exists());
+    assert!(!surfaces.join(format!("{}.json", exited.id())).exists());
     assert!(!setup.manifest().exists());
     assert!(!setup.folder().exists());
     assert!(hosts.join("com.example.other.json").exists());
     assert!(profile.join("Preferences").exists());
-    for kept in ["22222.json", "33333.json", "notes.json"] {
-        assert!(surfaces.join(kept).exists(), "{kept}");
+    let kept = [
+        format!("{}.json", unrelated.id()),
+        format!("{}.json", other.id()),
+        "22222.json".into(),
+        "33333.json".into(),
+        "notes.json".into(),
+        "55555.json".into(),
+    ];
+    for kept in kept {
+        assert!(surfaces.join(&kept).exists(), "{kept}");
     }
     let status = setup.status();
     assert_eq!(
@@ -250,5 +292,9 @@ fn removal_deletes_only_annotators_files() {
         (json!(false), json!(false))
     );
     assert_eq!(setup.remove(), Ok(0), "removing twice is fine");
+    let _ = unrelated.kill();
+    let _ = other.kill();
+    let _ = unrelated.wait();
+    let _ = other.wait();
     let _ = std::fs::remove_dir_all(root);
 }

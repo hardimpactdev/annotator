@@ -135,7 +135,10 @@ struct SettingsPage: View {
                 }
             }
         }
-        .task { await model.chromeExtension("status") }
+        .task { await model.watchChrome() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { await model.refreshChrome() }
+        }
         .onDisappear { recorder.stop() }
         .onChange(of: section) { recorder.stop() }
         .onReceive(NotificationCenter.default.publisher(for: .demoSettingsSection)) { section = $0.object as? String ?? "general" }

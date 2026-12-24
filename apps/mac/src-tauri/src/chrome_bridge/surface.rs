@@ -15,6 +15,11 @@ pub fn directory() -> PathBuf {
 
 pub struct SurfaceFile {
     pub path: PathBuf,
+    /// Test faults: fail idle or active writes like a full disk.
+    #[cfg(test)]
+    pub fail_idle: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub fail_active: std::sync::atomic::AtomicBool,
     directory: PathBuf,
     chrome_pid: u32,
     session_id: String,
@@ -24,6 +29,10 @@ impl SurfaceFile {
     pub fn new(directory: &Path, chrome_pid: u32, session_id: &str) -> Self {
         Self {
             path: directory.join(format!("{chrome_pid}.json")),
+            #[cfg(test)]
+            fail_idle: Default::default(),
+            #[cfg(test)]
+            fail_active: Default::default(),
             directory: directory.to_owned(),
             chrome_pid,
             session_id: session_id.to_owned(),
@@ -32,10 +41,18 @@ impl SurfaceFile {
 
     /// The idle file: no surfaces, only the local capture control.
     pub fn write_idle(&self, control: &Value) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.fail_idle.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("No space left on device (test)"));
+        }
         self.write(json!({"pid": self.chrome_pid, "surfaces": [], "control": control}))
     }
 
     pub fn write_active(&self, surface: Value, control: &Value) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.fail_active.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("No space left on device (test)"));
+        }
         self.write(json!({"pid": self.chrome_pid, "surfaces": [surface], "control": control}))
     }
 

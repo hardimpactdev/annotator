@@ -214,8 +214,11 @@ manifest points at `annotator-core` in the running bundle, and `allowed_origins`
 lists only that folder's extension ID. The ID comes from the folder's real path,
 so the folder never moves. At launch, the core updates an existing setup whose
 path or files are out of date, including one from the former Node installer.
-It never creates one. Removal deletes only Annotator's manifest, folder and
-Chrome surface files. Never edit Chrome preferences, profiles or Developer mode.
+It never creates one. Removal deletes only Annotator's manifest, folder and the
+helper's surface files, which carry `control.owner` = `com.nckrtl.annotator.chrome`.
+A file of the former Node helper counts only with its exact shape, while its PID
+is a browser or gone. Settings rereads the status every 2 s while it is open.
+Never edit Chrome preferences, profiles or Developer mode.
 
 ## Dictation
 

@@ -29,7 +29,7 @@ Annotator never creates a setup by itself.
 
 ## Remove
 
-Click **Remove** in Settings. Annotator deletes its manifest, the `chrome-bridge` folder and Chrome surface files in `~/.annotator/surfaces`. Other surface files and your Chrome profile stay. Then remove **Annotator Chrome Bridge** in `chrome://extensions`.
+Click **Remove** in Settings. Annotator deletes its manifest, the `chrome-bridge` folder and its Chrome helper's surface files in `~/.annotator/surfaces`. It knows them by their `owner` mark. Other apps' surface files and your Chrome profile stay. Then remove **Annotator Chrome Bridge** in `chrome://extensions`.
 
 ## Privacy and security
 
@@ -40,7 +40,7 @@ Click **Remove** in Settings. Annotator deletes its manifest, the `chrome-bridge
 - **Ambiguous viewports fall back.** A side panel, docked DevTools or pinch zoom makes the viewport offset unclear. The helper then declines, and Annotator uses Accessibility. The next `⌥⌘A` works again once the panel is closed.
 - **Authenticated loopback API.** The helper listens only on `127.0.0.1`. Each session has a new random 256-bit bearer token, compared in constant time. The token is never logged or sent to the extension. The helper rejects any `Origin` or `Sec-Fetch-*` header, a wrong `Host`, method or path, a wrong token and bodies over 4096 bytes.
 - **Little data.** No raw HTML leaves Chrome. Form fields, text areas, selects and `contenteditable` content never leave the page. URLs keep only origin and path: no userinfo, query or fragment. The extension takes no screenshots.
-- **Clean exit.** When Chrome closes the pipe, the helper removes its surface file and exits. On stdout it writes only native messages. Logs go to stderr.
+- **Clean exit.** When Chrome closes the pipe, the helper removes its surface file and exits. If it cannot write its idle surface file, for example on a full disk, it removes the file and exits too, so no stale surface stays. On stdout it writes only native messages. Logs go to stderr.
 
 ## Build
 

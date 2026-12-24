@@ -1022,3 +1022,134 @@ async fn a_newer_activation_supersedes_an_older_one() {
     assert_eq!(s.hit().await.0, 200);
     s.host.stop();
 }
+
+// MARK: Surface write failures
+
+/// Whether the loopback API still accepts connections.
+async fn api_open(s: &Session) -> bool {
+    let port = url::Url::parse(&s.host.url("/")).unwrap().port().unwrap();
+    tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .is_ok()
+}
+
+#[tokio::test]
+async fn the_surface_file_is_marked_as_this_helpers() {
+    let s = session(Box::new(|_| vec![])).await;
+    assert_eq!(
+        s.manifest()["control"]["owner"],
+        "com.nckrtl.annotator.chrome"
+    );
+    s.finish().await;
+}
+
+#[tokio::test]
+async fn a_failed_idle_write_never_leaves_the_active_surface() {
+    // Dismissal, Chrome's invalidation and a fresh activation all write the idle file.
+    for end in ["deactivate", "surface_update", "activate"] {
+        let s = session(activating(normal_surface())).await;
+        assert_eq!(
+            s.post("/capture/activate", json!({"captureId": "cap-1"}))
+                .await
+                .1["active"],
+            true
+        );
+        assert_eq!(s.manifest()["surfaces"].as_array().unwrap().len(), 1);
+        s.host.fail_surface_writes(true, true);
+        match end {
+            "deactivate" => {
+                let (status, body) = s.post("/capture/deactivate", json!({"captureId": "cap-1"})).await;
+                assert_eq!((status, body["active"].clone()), (200, json!(false)));
+            }
+            "surface_update" => s.host.receive(json!({"type": "surface_update", "active": false, "captureId": "cap-1", "reason": "navigated"})),
+            _ => {
+                let (_, body) = s.post("/capture/activate", json!({"captureId": "cap-2"})).await;
+                assert_eq!((body["active"].clone(), body["reason"].clone()), (json!(false), json!("surface_write_failed")));
+            }
+        }
+        // The session's file is gone, so Swift sees no stale surface, and the session ends.
+        assert!(!s.host.manifest_path().exists(), "{end}");
+        assert!(s.host.is_stopped(), "{end}");
+        assert!(
+            wait_for_async(|| async { !api_open(&s).await }).await,
+            "{end}: the API closes"
+        );
+        s.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_cannot_even_remove_its_file_closes_its_api() {
+    let s = session(activating(normal_surface())).await;
+    assert_eq!(
+        s.post("/capture/activate", json!({"captureId": "cap-1"}))
+            .await
+            .1["active"],
+        true
+    );
+    // An immutable folder: no write, no removal and no permission change.
+    let flags = |flag: &str| {
+        assert!(std::process::Command::new("/usr/bin/chflags")
+            .args([flag])
+            .arg(&s.dir)
+            .status()
+            .unwrap()
+            .success())
+    };
+    flags("uchg");
+    let (status, _) = s
+        .post("/capture/deactivate", json!({"captureId": "cap-1"}))
+        .await;
+    flags("nouchg");
+    assert!(
+        s.host.manifest_path().exists(),
+        "the entry could not be removed"
+    );
+    assert_eq!(status, 200);
+    assert!(s.host.is_stopped());
+    // The entry left on disk points at a closed port, so hit tests fail fast.
+    assert!(wait_for_async(|| async { !api_open(&s).await }).await);
+    s.finish().await;
+}
+
+#[tokio::test]
+async fn a_failed_active_write_is_reported_and_the_session_recovers() {
+    let s = session(activating(normal_surface())).await;
+    s.host.fail_surface_writes(false, true);
+    let (status, body) = s
+        .post("/capture/activate", json!({"captureId": "cap-1"}))
+        .await;
+    assert_eq!(
+        (status, body["active"].clone(), body["reason"].clone()),
+        (200, json!(false), json!("surface_write_failed"))
+    );
+    assert_eq!(s.manifest()["surfaces"], json!([]), "the idle file stays");
+    let ended = s.sent("capture_deactivate");
+    assert_eq!(
+        (ended[0]["captureId"].clone(), ended[0]["reason"].clone()),
+        (json!("cap-1"), json!("surface_write_failed"))
+    );
+    assert_eq!(s.hit().await.0, 409, "an unpublished surface is not active");
+    assert!(!s.host.is_stopped());
+    s.host.fail_surface_writes(false, false);
+    assert_eq!(
+        s.post("/capture/activate", json!({"captureId": "cap-2"}))
+            .await
+            .1["active"],
+        true
+    );
+    assert_eq!(s.hit().await.0, 200);
+    s.finish().await;
+}
+
+async fn wait_for_async<F: std::future::Future<Output = bool>>(
+    mut check: impl FnMut() -> F,
+) -> bool {
+    for _ in 0..100 {
+        if check().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}

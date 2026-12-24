@@ -159,6 +159,11 @@ pub fn browser_ancestor(start: u32, info: impl Fn(u32) -> Option<(u32, String)>)
     candidate
 }
 
+/// The executable path of `pid`.
+pub fn process_path(pid: u32) -> Option<String> {
+    process_info(pid).map(|(_, path)| path)
+}
+
 /// The parent PID and executable path of `pid`.
 fn process_info(pid: u32) -> Option<(u32, String)> {
     // SAFETY: both calls write at most the given buffer size into owned buffers.

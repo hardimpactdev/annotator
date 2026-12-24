@@ -224,6 +224,43 @@ private let defaultSettings: JSON = .object([
     #expect(unavailable.detail == "This build has no Chrome extension.")
 }
 
+/// Settings stays open while the user pauses Chrome, then loads the extension again.
+@MainActor @Test func chromeStatusFollowsChromeWhileSettingsStaysOpen() async throws {
+    let model = AppModel()
+    model.demo = true
+    var connected = true
+    var reads = 0
+    model.demoRequest = { command, args in
+        #expect(command == "chrome_extension")
+        #expect(args == ["action": .string("status")])
+        reads += 1
+        return .object(["installed": .bool(true), "available": .bool(true), "current": .bool(true),
+                        "connected": .bool(connected), "extensionId": .string("lbhplkaeoeipncdppddllemhfhhejjol")])
+    }
+    let watch = Task { await model.watchChrome(every: .milliseconds(10)) }
+    func waitFor(_ status: String) async {
+        for _ in 0..<300 where ChromeSetting(model.chrome).status != status { try? await Task.sleep(for: .milliseconds(10)) }
+        #expect(ChromeSetting(model.chrome).status == status)
+    }
+    await waitFor("Connected")
+    connected = false
+    await waitFor("Set up")
+    connected = true
+    await waitFor("Connected")
+    watch.cancel()
+    await watch.value
+    let after = reads
+    try await Task.sleep(for: .milliseconds(50))
+    #expect(reads == after, "Leaving Settings stops the reads")
+
+    // A failed read keeps the status, says why and does not raise the window.
+    model.demoRequest = { _, _ in throw CocoaError(.fileReadNoPermission) }
+    await model.refreshChrome()
+    #expect(ChromeSetting(model.chrome).status == "Connected")
+    #expect(ChromeSetting(model.chrome).detail != nil)
+    #expect(model.error == nil)
+}
+
 @Test func processorPickerDefaultsToLocalAndShowsNoGateway() throws {
     #expect(ProcessorSetting.id(defaultSettings) == "local")
     #expect(ProcessorSetting.url(defaultSettings) == "")

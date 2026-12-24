@@ -167,20 +167,64 @@ pub fn extension_id(folder: &Path) -> String {
         .collect()
 }
 
-/// A surface file this helper writes: Chrome surfaces, or an idle browser control.
-fn chrome_surface(file: &Value) -> bool {
-    let Some(surfaces) = file["surfaces"].as_array() else {
+/// Whether this app's Chrome helper wrote the file. Current helpers mark `control.owner`.
+/// A file of the former Node helper has no mark. It counts only with that helper's exact
+/// shape, and only while its PID is a browser or no longer runs. Files of other apps that
+/// use the same surface contract never count.
+fn helper_file(path: &Path, file: &Value) -> bool {
+    let Some(pid) = file["pid"]
+        .as_u64()
+        .filter(|p| (1..=i32::MAX as u64).contains(p))
+    else {
         return false;
     };
-    if surfaces.is_empty() {
-        return file["control"]["surfaceKind"] == "browser"
-            && file["control"]["activateUrl"].is_string();
+    if path.file_stem().and_then(|s| s.to_str()) != Some(pid.to_string().as_str()) {
+        return false;
     }
-    surfaces.iter().all(|s| {
-        s["id"]
-            .as_str()
-            .is_some_and(|id| id.starts_with(crate::chrome_bridge::SURFACE_ID_PREFIX))
-    })
+    if file["control"]["owner"] == NATIVE_HOST_NAME {
+        return true;
+    }
+    node_helper_shape(file)
+        && (!crate::surfaces::process_exists(pid as i32)
+            || crate::chrome_bridge::process_path(pid as u32)
+                .is_some_and(|path| crate::chrome_bridge::is_browser(&path)))
+}
+
+/// Exactly what the former Node helper wrote: a control with its five fields on one
+/// loopback port, and only that session's `chrome-` surfaces on the same port.
+fn node_helper_shape(file: &Value) -> bool {
+    let control = &file["control"];
+    let fields = [
+        "sessionId",
+        "activateUrl",
+        "deactivateUrl",
+        "token",
+        "surfaceKind",
+    ];
+    let exact = control
+        .as_object()
+        .is_some_and(|c| c.len() == fields.len() && fields.iter().all(|f| c.contains_key(*f)));
+    let session = control["sessionId"].as_str().filter(|s| !s.is_empty());
+    let port = control["activateUrl"]
+        .as_str()
+        .and_then(|url| url.strip_prefix("http://127.0.0.1:"))
+        .and_then(|rest| rest.strip_suffix("/capture/activate"))
+        .filter(|port| port.parse::<u16>().is_ok());
+    let (true, Some(session), Some(port), Some(surfaces)) =
+        (exact, session, port, file["surfaces"].as_array())
+    else {
+        return false;
+    };
+    control["surfaceKind"] == "browser"
+        && control["deactivateUrl"] == format!("http://127.0.0.1:{port}/capture/deactivate")
+        && surfaces.iter().all(|surface| {
+            surface["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with(crate::chrome_bridge::SURFACE_ID_PREFIX))
+                && surface["hitTestUrl"] == format!("http://127.0.0.1:{port}/hit-test")
+                && surface["sessionId"] == session
+                && surface["surfaceKind"] == "browser"
+        })
 }
 
 fn surface_files(dir: &Path) -> Vec<(PathBuf, Value)> {
@@ -204,20 +248,20 @@ fn surface_files(dir: &Path) -> Vec<(PathBuf, Value)> {
         .collect()
 }
 
-/// A running helper has published its control endpoint.
+/// A running Chrome helper has published its surface file.
 fn connected(dir: &Path) -> bool {
-    surface_files(dir).iter().any(|(_, file)| {
-        file["control"]["surfaceKind"] == "browser"
+    surface_files(dir).iter().any(|(path, file)| {
+        helper_file(path, file)
             && file["pid"]
                 .as_i64()
-                .is_some_and(|pid| pid > 0 && crate::surfaces::process_exists(pid as i32))
+                .is_some_and(|pid| crate::surfaces::process_exists(pid as i32))
     })
 }
 
 fn remove_chrome_surfaces(dir: &Path) -> usize {
     surface_files(dir)
         .into_iter()
-        .filter(|(path, file)| chrome_surface(file) && std::fs::remove_file(path).is_ok())
+        .filter(|(path, file)| helper_file(path, file) && std::fs::remove_file(path).is_ok())
         .count()
 }
 

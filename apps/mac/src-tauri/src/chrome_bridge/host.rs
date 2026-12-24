@@ -98,7 +98,10 @@ impl Host {
                 })
                 .await;
         });
-        host.write_idle();
+        if let Err(error) = host.file.write_idle(&host.control()) {
+            host.stop();
+            return Err(error);
+        }
         host.send(host.ready());
         Ok(host)
     }
@@ -152,15 +155,19 @@ impl Host {
 
     /// Ends the session: fails waiting requests, removes the surface file and closes the API.
     pub fn stop(&self) {
+        let mut state = self.lock();
+        self.stop_locked(&mut state);
+    }
+
+    fn stop_locked(&self, state: &mut State) {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
-        let mut state = self.lock();
-        clear_lease(&mut state);
+        clear_lease(state);
         for (_, (_, pending)) in state.pending_activations.drain() {
             let _ = pending.send(Activation::Declined("stopped".into()));
         }
-        cancel_hits(&mut state, "stale");
+        cancel_hits(state, "stale");
         state.capture = None;
         state.caller = None;
         state.surface = None;
@@ -168,7 +175,6 @@ impl Host {
         if let Some(shutdown) = state.shutdown.take() {
             let _ = shutdown.send(());
         }
-        drop(state);
         self.done.send_replace(true);
     }
 
@@ -187,16 +193,32 @@ impl Host {
             "deactivateUrl": self.url("/capture/deactivate"),
             "token": self.token,
             "surfaceKind": "browser",
+            // Marks the file as this helper's, so Settings removes and counts only its own.
+            "owner": super::NATIVE_HOST_NAME,
         })
     }
 
-    fn write_idle(&self) {
+    /// Writes the idle surface file. If that fails, an older active entry may still be on
+    /// disk, so this removes the session's file and ends the session. Chrome then starts a
+    /// new helper. Returns whether the session goes on.
+    fn publish_idle(&self, state: &mut State) -> bool {
         if self.is_stopped() {
-            return;
+            return false;
         }
-        if let Err(error) = self.file.write_idle(&self.control()) {
-            eprintln!("annotator-core: could not write the Chrome surface file: {error}");
+        match self.file.write_idle(&self.control()) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("annotator-core: could not write the Chrome surface file ({error}); ending the session");
+                self.stop_locked(state);
+                false
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub fn fail_surface_writes(&self, idle: bool, active: bool) {
+        self.file.fail_idle.store(idle, Ordering::SeqCst);
+        self.file.fail_active.store(active, Ordering::SeqCst);
     }
 
     fn send(&self, message: Value) {
@@ -229,10 +251,9 @@ impl Host {
         state.caller = None;
         state.surface = None;
         cancel_hits(state, "stale");
-        if self.is_stopped() {
+        if !self.publish_idle(state) {
             return;
         }
-        self.write_idle();
         if notify {
             let id = if capture.is_empty() {
                 previous.unwrap_or_default()
@@ -289,7 +310,9 @@ impl Host {
             state.caller = None;
             state.surface = None;
             cancel_hits(&mut state, "stale");
-            self.write_idle();
+            if !self.publish_idle(&mut state) {
+                return inactive("surface_write_failed");
+            }
             // Only the front window counts. Never fall through to lower windows.
             let front = windows.into_iter().next();
             if front.as_ref().is_some_and(|f| f["focused"] == json!(false)) {
@@ -319,7 +342,7 @@ impl Host {
             }
         };
         let (surface, matched_window) = {
-            let state = self.lock();
+            let mut state = self.lock();
             if self.is_stopped() || state.sequence != sequence {
                 if matches!(reply, Activation::Active { .. }) {
                     self.send(json!({"type": "capture_deactivate", "captureId": capture, "reason": "superseded"}));
@@ -335,7 +358,7 @@ impl Host {
                     if reason == "timeout" {
                         self.send(json!({"type": "capture_deactivate", "captureId": capture, "reason": "timeout"}));
                     }
-                    self.write_idle();
+                    self.publish_idle(&mut state);
                     return inactive(&reason);
                 }
             }
@@ -345,7 +368,7 @@ impl Host {
             .apply(sequence, &capture, caller, &hints, &surface, matched_window)
             .await
         {
-            Some((surface_id, generation, window)) => {
+            Ok((surface_id, generation, window)) => {
                 let mut result = json!({"active": true, "sessionId": self.session_id, "captureId": capture,
                     "surfaceId": surface_id, "generation": generation});
                 if let Some(window) = window {
@@ -353,15 +376,18 @@ impl Host {
                 }
                 result
             }
-            None => {
-                self.send(json!({"type": "capture_deactivate", "captureId": capture, "reason": "invalid_surface"}));
-                self.write_idle();
-                inactive("invalid_surface")
+            Err(reason) => {
+                self.send(
+                    json!({"type": "capture_deactivate", "captureId": capture, "reason": reason}),
+                );
+                self.publish_idle(&mut self.lock());
+                inactive(reason)
             }
         }
     }
 
-    /// Checks the surface the extension measured, then publishes it.
+    /// Checks the surface the extension measured, then publishes it. Fails with
+    /// `invalid_surface`, or `surface_write_failed` when the file could not be written.
     async fn apply(
         self: &Arc<Self>,
         sequence: u64,
@@ -370,15 +396,21 @@ impl Host {
         hints: &[Value],
         descriptor: &Value,
         matched_window: Option<f64>,
-    ) -> Option<(String, Value, Option<u64>)> {
-        let clean = sanitize::document_url(&descriptor["documentUrl"])?;
-        let frame = usable_rect(&descriptor["frame"])?;
-        let bounds = usable_rect(&descriptor["windowBounds"])?;
+    ) -> Result<(String, Value, Option<u64>), &'static str> {
+        const INVALID: &str = "invalid_surface";
+        let clean = sanitize::document_url(&descriptor["documentUrl"]).ok_or(INVALID)?;
+        let frame = usable_rect(&descriptor["frame"]).ok_or(INVALID)?;
+        let bounds = usable_rect(&descriptor["windowBounds"]).ok_or(INVALID)?;
         let surface_id = descriptor["surfaceId"]
             .as_str()
-            .filter(|id| id.starts_with(SURFACE_ID_PREFIX))?;
-        integer(&descriptor["generation"]).filter(|g| *g >= 0.0)?;
-        integer(&descriptor["documentGeneration"]).filter(|g| *g >= 0.0)?;
+            .filter(|id| id.starts_with(SURFACE_ID_PREFIX))
+            .ok_or(INVALID)?;
+        integer(&descriptor["generation"])
+            .filter(|g| *g >= 0.0)
+            .ok_or(INVALID)?;
+        integer(&descriptor["documentGeneration"])
+            .filter(|g| *g >= 0.0)
+            .ok_or(INVALID)?;
         let zoom = descriptor["zoom"]
             .as_f64()
             .filter(|z| *z != 0.0)
@@ -392,21 +424,21 @@ impl Host {
             || vertical < -tolerance
             || vertical > MAX_NORMAL_TOP_CHROME_PT
         {
-            return None;
+            return Err(INVALID);
         }
         let mut window = match hints.first() {
             None => None,
             Some(front) => {
-                let frame = usable_rect(&front["frame"])?;
+                let frame = usable_rect(&front["frame"]).ok_or(INVALID)?;
                 if front["focused"] == json!(false)
                     || !frame.matches(&bounds, WINDOW_BOUNDS_TOLERANCE_PT)
                 {
-                    return None;
+                    return Err(INVALID);
                 }
                 let hinted = front["windowId"].as_f64();
                 if let (Some(matched), Some(hinted)) = (matched_window, hinted) {
                     if matched != hinted {
-                        return None;
+                        return Err(INVALID);
                     }
                 }
                 front["windowId"].as_u64()
@@ -418,7 +450,7 @@ impl Host {
 
         let mut state = self.lock();
         if self.is_stopped() || state.sequence != sequence {
-            return None;
+            return Err(INVALID);
         }
         cancel_hits(&mut state, "stale");
         state.capture = Some(capture.to_owned());
@@ -452,10 +484,15 @@ impl Host {
             .file
             .write_active(Value::Object(entry), &self.control())
         {
-            eprintln!("annotator-core: could not write the Chrome surface file: {error}");
+            // Swift cannot see an unpublished surface. Do not report it as active.
+            eprintln!("annotator-core: could not publish the Chrome surface: {error}");
+            state.capture = None;
+            state.caller = None;
+            state.surface = None;
+            return Err("surface_write_failed");
         }
         self.reset_lease(&mut state);
-        Some((
+        Ok((
             surface_id.to_owned(),
             descriptor["generation"].clone(),
             window,
@@ -563,8 +600,9 @@ impl Host {
         let truthy = |key: &str| truthy(&message[key]);
         match message["type"].as_str().unwrap_or_default() {
             "hello" => {
-                self.write_idle();
-                self.send(self.ready());
+                if self.publish_idle(&mut self.lock()) {
+                    self.send(self.ready());
+                }
             }
             "capture_activated" => {
                 let Some((_, pending)) = self.lock().pending_activations.remove(&text("requestId"))

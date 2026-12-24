@@ -7,6 +7,8 @@ surface decisions, build requirements and verification limits.
 # Clone the public shared kit beside this repository, if missing.
 git clone https://github.com/hardimpactdev/design-kit ~/apps/design-kit
 bun install --frozen-lockfile
+bun run --cwd ../../packages/annotator build   # web-anchor, for the extension
+bun run --cwd ../chrome build                  # the bundled Chrome extension
 scripts/build-app.sh --debug
 open build/debug/Annotator.app
 scripts/test.sh
@@ -42,6 +44,16 @@ See [the process guide](docs/port.md) for the store and upgrade rules.
 The core smoke script uses an isolated home, a fixture helper and a PATH with
 only Python. It exercises the built-in queue, remote retry, port conflicts,
 upgrade checks and immediate relaunch. It never uses the user's store.
+
+## Chrome extension
+
+The app bundles the optional Chrome extension and is its native helper. Set it
+up in Settings > Chrome extension, then load the folder once at
+`chrome://extensions`. See [the Chrome README](../chrome/README.md).
+
+Test the helper with `cargo test -- chrome_bridge chrome_setup` (in `src-tauri`),
+the two live `ChromeBridgeContractTests`, and `../chrome/scripts/e2e.sh`. All use
+temporary folders and never touch a real Chrome profile.
 
 ## UI fixtures
 

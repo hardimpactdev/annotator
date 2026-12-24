@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Runs typecheck, build, unit/security tests, and isolated real-Chrome E2E verification.
+# Type checks, builds and unit-tests the extension. The end-to-end test needs the Mac
+# app's Rust helper; run it with scripts/e2e.sh on macOS.
 set -euo pipefail
 dir="$(cd "$(dirname "$0")/.." && pwd)"
 repo_root="$(cd "$dir/../.." && pwd)"
@@ -12,4 +13,3 @@ cd "$dir"
 bun run typecheck
 bun run build
 bun test tests/unit/*.test.mjs
-node tests/e2e/chrome-bridge.mjs

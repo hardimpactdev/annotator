@@ -7,6 +7,8 @@ import AnnotatorCore
     /// Annotate mode leaves Annotator's own windows as they are, so they can be annotated too.
     var state: JSON = .object([:])
     var settings: JSON = .object([:])
+    /// The Chrome extension setup, from `chrome_extension`. Null until loaded.
+    var chrome: JSON = .null
     var projects: [JSON] = []
     var projectsError = ""
     var projectsSaving = false
@@ -137,6 +139,11 @@ import AnnotatorCore
         if let id { selected = id }
         if page.hasPrefix("project:") { selectedProjectID = String(page.dropFirst("project:".count)) }
         panels?.menu?.orderOut(nil); showWindow?(); window?.makeKeyAndOrderFront(nil); NSApp.activate()
+    }
+    /// The Chrome extension setup: `status`, `setup`, `remove` or `reveal`.
+    func chromeExtension(_ action: String) async {
+        guard !demo else { return }
+        do { chrome = try await call("chrome_extension", ["action": .string(action)]) } catch { self.error = error.localizedDescription }
     }
     func saveSettings() async {
         do { settings = try await call("save_settings", ["settings": settings]) } catch { self.error = error.localizedDescription }

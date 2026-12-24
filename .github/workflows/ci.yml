@@ -45,7 +45,7 @@ jobs:
       - name: Run tests
         run: bun run test
 
-      - name: Build and test Chrome bridge
+      - name: Check, build and unit-test the Chrome extension
         working-directory: apps/chrome
         run: bash scripts/test.sh
 
@@ -87,11 +87,15 @@ jobs:
           persist-credentials: false
           path: design-kit
 
-      - name: Build shared web-anchor and Chrome companion
+      - name: Build shared web-anchor and Chrome extension
         working-directory: .
         run: |
           bun run --cwd packages/annotator build
           bun run --cwd apps/chrome build
+
+      - name: Install the test browser
+        working-directory: packages/annotator
+        run: bunx playwright install chromium
 
       - name: Build and test native app
         env:
@@ -102,6 +106,16 @@ jobs:
           scripts/test.sh
           scripts/build-app.sh --debug
           scripts/smoke-core.py
+
+      # Real Chrome for Testing with the built extension and the Rust helper that test.sh built.
+      - name: Chrome extension end-to-end test
+        run: bash ../chrome/scripts/e2e.sh
+
+      # The signing-input workflow runs only after merge. Check the same bundle here.
+      - name: Build the unsigned release bundle
+        env:
+          DESIGN_KIT_PATH: ${{ github.workspace }}/design-kit/DesignKit
+        run: scripts/bundle-unsigned.sh --commit "$GITHUB_SHA" --out "$RUNNER_TEMP/unsigned"
 
   verdict:
     name: Checks verdict

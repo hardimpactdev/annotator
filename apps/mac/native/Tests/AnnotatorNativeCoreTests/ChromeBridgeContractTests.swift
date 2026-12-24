@@ -1430,28 +1430,9 @@ final class ChromeBridgeContractTests: XCTestCase {
     }
 
     /// Runs a live on-demand capture round-trip from Swift `SurfaceClient` (`beginCapture` -> 2 live hits ->
-    /// `endCapture`, using production timeouts) to the real built Node `apps/chrome/dist/companion/host.mjs`.
+    /// `endCapture`, using production timeouts) to the real Rust helper (`annotator-core` in Chrome helper mode).
     func testLiveCompanionProcessRoundTripWithSwiftSurfaceClient() async throws {
-        let required = ProcessInfo.processInfo.environment["ANNOTATOR_REQUIRE_CHROME_COMPANION_TEST"] == "1"
-        let repoRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("../../../../..")
-            .standardizedFileURL
-        let hostScript = repoRoot.appendingPathComponent("apps/chrome/dist/companion/host.mjs")
-        if !FileManager.default.fileExists(atPath: hostScript.path) {
-            if required {
-                XCTFail("ANNOTATOR_REQUIRE_CHROME_COMPANION_TEST=1 but missing \(hostScript.path)")
-                return
-            }
-            throw XCTSkip("apps/chrome/dist/companion/host.mjs not built in this standalone Mac test job")
-        }
-        guard let nodeURL = Self.findNodeExecutable() else {
-            if required {
-                XCTFail("ANNOTATOR_REQUIRE_CHROME_COMPANION_TEST=1 but Node.js not found on PATH")
-                return
-            }
-            throw XCTSkip("Node.js not found on PATH")
-        }
+        let helperURL = try Self.chromeHelper()
 
         let surfacesDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("annotator-live-chrome-bridge-\(UUID().uuidString)", isDirectory: true)
@@ -1462,8 +1443,8 @@ final class ChromeBridgeContractTests: XCTestCase {
         let stdinPipe = Pipe()
         let stdoutPipe = Pipe()
         let proc = Process()
-        proc.executableURL = nodeURL
-        proc.arguments = [hostScript.path]
+        proc.executableURL = helperURL
+        proc.arguments = ["chrome-extension://abcdefghijklmnopabcdefghijklmnop/"]
         var env = ProcessInfo.processInfo.environment
         env["ANNOTATOR_SURFACES_DIR"] = surfacesDir.path
         env["ANNOTATOR_CHROME_PID"] = String(fakeChromePid)
@@ -1567,30 +1548,11 @@ final class ChromeBridgeContractTests: XCTestCase {
 
     /// Regression test for the live defect: when AX returns no usable focused window/frame
     /// (or AX-to-CG frame match fails) while Chrome is frontmost, `beginCapture(for: FrozenElements)`
-    /// reaches the real Node companion with the single frontmost usable CG window (`focused == nil`),
+    /// reaches the real Rust helper with the single frontmost usable CG window (`focused == nil`),
     /// skips small overlapping transient bubbles, resolves an individual element via `resolveTarget`
     /// (not the whole page), and preserves all focus/privacy guards.
     func testFrontmostChromeWithoutAXFocusActivatesCompanionAndResolvesIndividualElement() async throws {
-        let required = ProcessInfo.processInfo.environment["ANNOTATOR_REQUIRE_CHROME_COMPANION_TEST"] == "1"
-        let repoRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("../../../../..")
-            .standardizedFileURL
-        let hostScript = repoRoot.appendingPathComponent("apps/chrome/dist/companion/host.mjs")
-        if !FileManager.default.fileExists(atPath: hostScript.path) {
-            if required {
-                XCTFail("ANNOTATOR_REQUIRE_CHROME_COMPANION_TEST=1 but missing \(hostScript.path)")
-                return
-            }
-            throw XCTSkip("apps/chrome/dist/companion/host.mjs not built in this standalone Mac test job")
-        }
-        guard let nodeURL = Self.findNodeExecutable() else {
-            if required {
-                XCTFail("ANNOTATOR_REQUIRE_CHROME_COMPANION_TEST=1 but Node.js not found on PATH")
-                return
-            }
-            throw XCTSkip("Node.js not found on PATH")
-        }
+        let helperURL = try Self.chromeHelper()
 
         let surfacesDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("annotator-frontmost-fallback-\(UUID().uuidString)", isDirectory: true)
@@ -1601,8 +1563,8 @@ final class ChromeBridgeContractTests: XCTestCase {
         let stdinPipe = Pipe()
         let stdoutPipe = Pipe()
         let proc = Process()
-        proc.executableURL = nodeURL
-        proc.arguments = [hostScript.path]
+        proc.executableURL = helperURL
+        proc.arguments = ["chrome-extension://abcdefghijklmnopabcdefghijklmnop/"]
         var env = ProcessInfo.processInfo.environment
         env["ANNOTATOR_SURFACES_DIR"] = surfacesDir.path
         env["ANNOTATOR_CHROME_PID"] = String(fakeChromePid)
@@ -1732,27 +1694,20 @@ final class ChromeBridgeContractTests: XCTestCase {
         try await responder.value
     }
 
-    private static func findNodeExecutable() -> URL? {
-        let candidates = [
-            ProcessInfo.processInfo.environment["NODE_BIN"],
-            "/opt/homebrew/bin/node",
-            "/usr/local/bin/node",
-        ].compactMap { $0 }
-        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
-            return URL(fileURLWithPath: path)
+    /// The debug `annotator` binary that `scripts/test.sh` builds first, or `ANNOTATOR_CORE_BIN`.
+    /// `ANNOTATOR_REQUIRE_CHROME_COMPANION_TEST=1` turns a missing binary into a failure.
+    private static func chromeHelper() throws -> URL {
+        let macRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../..")
+            .standardizedFileURL
+        let environment = ProcessInfo.processInfo.environment
+        let path = environment["ANNOTATOR_CORE_BIN"] ?? macRoot.appendingPathComponent("build/rust/debug/annotator").path
+        if FileManager.default.isExecutableFile(atPath: path) { return URL(fileURLWithPath: path) }
+        if environment["ANNOTATOR_REQUIRE_CHROME_COMPANION_TEST"] == "1" {
+            XCTFail("ANNOTATOR_REQUIRE_CHROME_COMPANION_TEST=1 but \(path) is missing. Build the Rust core first.")
+            throw XCTSkip("missing \(path)")
         }
-        let which = Process()
-        let out = Pipe()
-        which.executableURL = URL(fileURLWithPath: "/usr/bin/which")
-        which.arguments = ["node"]
-        which.standardOutput = out
-        try? which.run()
-        which.waitUntilExit()
-        guard which.terminationStatus == 0,
-              let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-              !text.isEmpty
-        else { return nil }
-        return URL(fileURLWithPath: text)
+        throw XCTSkip("\(path) is not built. scripts/test.sh builds it.")
     }
 }

@@ -1,14 +1,17 @@
+// Real Chrome for Testing with the built extension and the Rust native helper
+// (`annotator-core` in Chrome helper mode). macOS only.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
+    cpSync,
     existsSync,
     mkdirSync,
     mkdtempSync,
     readdirSync,
     readFileSync,
+    realpathSync,
     rmSync,
     statSync,
-    symlinkSync,
-    unlinkSync,
     writeFileSync,
 } from "node:fs";
 import http from "node:http";
@@ -17,11 +20,6 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { chromium } from "../../../../packages/annotator/node_modules/playwright/index.mjs";
-import {
-    computeExtensionIdFromPath,
-    installBridge,
-    uninstallBridge,
-} from "../../dist/companion/cli.mjs";
 
 function resolveChromiumExecutable() {
     if (process.env.CHROME_EXECUTABLE_PATH && existsSync(process.env.CHROME_EXECUTABLE_PATH)) {
@@ -32,7 +30,6 @@ function resolveChromiumExecutable() {
 
     const cacheDirs = [
         join(homedir(), "Library", "Caches", "ms-playwright"),
-        join(homedir(), ".cache", "ms-playwright"),
     ];
     for (const cacheDir of cacheDirs) {
         if (!existsSync(cacheDir)) continue;
@@ -60,8 +57,6 @@ function resolveChromiumExecutable() {
                     "MacOS",
                     "Chromium",
                 ),
-                join(cacheDir, dir, "chrome-linux", "chrome"),
-                join(cacheDir, dir, "chrome-linux64", "chrome"),
             ];
             for (const candidate of candidates) {
                 if (existsSync(candidate)) return candidate;
@@ -75,6 +70,18 @@ function resolveChromiumExecutable() {
 
 const chromeAppDir = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const repoRoot = resolve(chromeAppDir, "..", "..");
+const builtExtension = join(chromeAppDir, "dist", "extension");
+const coreBinary = resolve(
+    process.env.ANNOTATOR_CORE_BIN ?? join(repoRoot, "apps", "mac", "build", "rust", "debug", "annotator"),
+);
+if (process.platform !== "darwin") {
+    throw new Error("The Chrome helper end-to-end test runs on macOS only.");
+}
+for (const required of [join(builtExtension, "manifest.json"), coreBinary]) {
+    if (!existsSync(required)) {
+        throw new Error(`Missing ${required}. Build the extension and the Rust core first.`);
+    }
+}
 const webAnchorBundle = readFileSync(
     join(repoRoot, "packages", "annotator", "dist", "web-anchor.js"),
     "utf8",
@@ -218,62 +225,51 @@ const dashboardHtml = `<!doctype html>
 </body>
 </html>`;
 
-async function installManifestsForPlatform({
-    sourceDir,
-    installDir,
-    manifestDir,
-    linuxManifestDirs,
-    extensionPath,
-    surfacesDir,
-    nodePath,
-}) {
-    const installed = installBridge({
-        sourceDir,
-        installDir,
-        manifestDir,
-        ...(extensionPath ? { extensionPath } : {}),
-        surfacesDir,
-        nodePath,
-    });
-    if (process.platform === "linux") {
-        for (const dir of linuxManifestDirs) {
-            installBridge({
-                sourceDir,
-                installDir,
-                manifestDir: dir,
-                extensionPath: installed.extensionPath,
-                surfacesDir,
-                nodePath,
-            });
-        }
+/** Chromium's ID for an unpacked extension: SHA-256 of the real path, nibbles mapped to a-p. */
+function computeExtensionIdFromPath(dirPath) {
+    const digest = createHash("sha256").update(realpathSync(dirPath), "utf8").digest();
+    let id = "";
+    for (let i = 0; i < 16; i += 1) {
+        id += String.fromCharCode(97 + (digest[i] >> 4), 97 + (digest[i] & 0x0f));
     }
-    return installed;
+    return id;
+}
+
+/**
+ * Writes the same files as Settings > Chrome extension > Set up (`chrome_setup.rs`): the built
+ * extension in a fixed folder, and a native messaging manifest that points straight at
+ * annotator-core and allows only that folder's extension ID.
+ */
+function setUpHelper({ extensionPath, manifestDir }) {
+    rmSync(extensionPath, { recursive: true, force: true });
+    cpSync(builtExtension, extensionPath, { recursive: true });
+    const extensionId = computeExtensionIdFromPath(extensionPath);
+    const manifestPath = join(manifestDir, "com.nckrtl.annotator.chrome.json");
+    mkdirSync(manifestDir, { recursive: true });
+    writeFileSync(
+        manifestPath,
+        `${JSON.stringify(
+            {
+                name: "com.nckrtl.annotator.chrome",
+                description: "Annotator Chrome helper",
+                path: coreBinary,
+                type: "stdio",
+                allowed_origins: [`chrome-extension://${extensionId}/`],
+            },
+            null,
+            2,
+        )}\n`,
+    );
+    return { extensionPath: realpathSync(extensionPath), extensionId, manifestPath };
 }
 
 async function run() {
-    const tempRoot = mkdtempSync(join(tmpdir(), "annotator-chrome-e2e-"));
-    const tempHome = join(tempRoot, "home");
+    const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "annotator-chrome-e2e-")));
     const userDataDir = join(tempRoot, "chrome-profile");
     const installDir = join(tempRoot, "chrome-bridge");
+    // Chrome for Testing reads user-level native messaging hosts from its profile folder.
     const manifestDir = join(userDataDir, "NativeMessagingHosts");
-    const linuxManifestDirs = [
-        join(tempHome, ".config", "chromium", "NativeMessagingHosts"),
-        join(tempHome, ".config", "google-chrome", "NativeMessagingHosts"),
-        join(tempHome, ".config", "google-chrome-for-testing", "NativeMessagingHosts"),
-    ];
     const surfacesDir = join(tempRoot, "surfaces");
-
-    // Simulate a Homebrew Cellar Node layout (24.1.0 -> upgraded to 24.2.0 and 24.1.0 deleted)
-    // to prove Chrome Native Messaging survives routine Node runtime upgrades.
-    const fakeCellarV1 = join(tempRoot, "runtime", "Cellar", "node", "24.1.0", "bin");
-    const fakeCellarV2 = join(tempRoot, "runtime", "Cellar", "node", "24.2.0", "bin");
-    const fakeStableBin = join(tempRoot, "runtime", "bin");
-    mkdirSync(fakeCellarV1, { recursive: true });
-    mkdirSync(fakeCellarV2, { recursive: true });
-    mkdirSync(fakeStableBin, { recursive: true });
-    symlinkSync(process.execPath, join(fakeCellarV1, "node"));
-    symlinkSync(process.execPath, join(fakeCellarV2, "node"));
-    symlinkSync(join(fakeCellarV1, "node"), join(fakeStableBin, "node"));
 
     const siteAServer = await startSyntheticServer({
         "/pricing": pricingHtml,
@@ -291,40 +287,15 @@ async function run() {
     let context = null;
     let upgradeContext = null;
     try {
-        // Install the SHIPPED manifest unchanged into an isolated install directory.
-        const installed = await installManifestsForPlatform({
-            sourceDir: join(chromeAppDir, "dist"),
-            installDir,
-            manifestDir,
-            linuxManifestDirs,
-            surfacesDir,
-            nodePath: join(fakeCellarV1, "node"),
-        });
-        assert.equal(
-            readFileSync(installed.launcherPath, "utf8").includes("24.1.0"),
-            false,
-            "Launcher must record stable bin/node rather than Cellar/node/24.1.0",
-        );
+        // Set up the shipped extension unchanged in an isolated folder.
+        const installed = setUpHelper({ extensionPath: join(installDir, "extension"), manifestDir });
 
-        // Simulate routine Node upgrade BEFORE launching Chrome: repoint stable bin/node to 24.2.0 and DELETE 24.1.0.
-        unlinkSync(join(fakeStableBin, "node"));
-        symlinkSync(join(fakeCellarV2, "node"), join(fakeStableBin, "node"));
-        rmSync(join(tempRoot, "runtime", "Cellar", "node", "24.1.0"), {
-            recursive: true,
-            force: true,
-        });
-        assert.equal(existsSync(join(fakeCellarV1, "node")), false);
-
-        const linuxSandboxArgs = process.platform === "linux" ? ["--no-sandbox"] : [];
-        const launchEnv =
-            process.platform === "linux"
-                ? { ...process.env, HOME: tempHome, XDG_CONFIG_HOME: join(tempHome, ".config") }
-                : process.env;
+        // Chrome passes its environment to the helper. Keep surface files out of the real home.
+        const launchEnv = { ...process.env, ANNOTATOR_SURFACES_DIR: surfacesDir };
         const executablePath = resolveChromiumExecutable();
 
         const launchArgs = [
             "--headless=new",
-            ...linuxSandboxArgs,
             "--window-size=1000,700",
             `--disable-extensions-except=${installed.extensionPath}`,
             `--load-extension=${installed.extensionPath}`,
@@ -1298,16 +1269,16 @@ async function run() {
             label: "manifest cleaned up on Chrome exit",
         });
 
-        // Verify clean uninstall removes manifest & install dir.
-        const uninstalled = uninstallBridge({ installDir, manifestDir, surfacesDir });
-        assert.equal(uninstalled.removedManifest, true);
-        assert.equal(uninstalled.removedInstallDir, true);
+        // Remove, like Settings: the manifest and the folder go.
+        rmSync(installed.manifestPath);
+        rmSync(installDir, { recursive: true, force: true });
 
-        // Phase 11: Explicit 0.1.0 -> 0.2.0 LIVE in-place reload upgrade verification at the SAME stable folder & extension ID!
+        // Phase 11: an existing unpacked 0.1.0 extension upgrades in place, in the same folder, with the same ID.
         const upgradeUserDataDir = join(tempRoot, "upgrade-profile");
         const upgradeInstallDir = join(tempRoot, "upgrade-bridge");
         const upgradeManifestDir = join(upgradeUserDataDir, "NativeMessagingHosts");
         const upgradeSurfacesDir = join(tempRoot, "upgrade-surfaces");
+        const upgradeEnv = { ...process.env, ANNOTATOR_SURFACES_DIR: upgradeSurfacesDir };
         const stableExtDir = join(upgradeInstallDir, "extension");
         mkdirSync(stableExtDir, { recursive: true });
 
@@ -1339,11 +1310,10 @@ async function run() {
             executablePath,
             headless: false,
             viewport: null,
-            env: launchEnv,
+            env: upgradeEnv,
             args: [
                 "--headless=new",
-                ...linuxSandboxArgs,
-                "--window-size=1000,700",
+                    "--window-size=1000,700",
                 `--disable-extensions-except=${stableExtDir}`,
                 `--load-extension=${stableExtDir}`,
                 "--no-first-run",
@@ -1362,15 +1332,8 @@ async function run() {
             { label: "0.1.0 legacy storage seeded" },
         );
 
-        // Upgrade in-place while Chrome is ALREADY running via installBridge into the SAME stable installDir!
-        const upgraded = await installManifestsForPlatform({
-            sourceDir: join(chromeAppDir, "dist"),
-            installDir: upgradeInstallDir,
-            manifestDir: upgradeManifestDir,
-            linuxManifestDirs,
-            surfacesDir: upgradeSurfacesDir,
-            nodePath: join(fakeStableBin, "node"),
-        });
+        // The app updates the setup while Chrome is running: same folder, new files.
+        const upgraded = setUpHelper({ extensionPath: stableExtDir, manifestDir: upgradeManifestDir });
         assert.equal(
             upgraded.extensionId,
             expectedUpgradeExtId,

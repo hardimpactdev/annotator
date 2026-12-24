@@ -2,6 +2,8 @@
 mod annotation_store;
 mod annotations;
 mod app;
+mod chrome_bridge;
+mod chrome_setup;
 mod commands;
 mod geometry;
 mod helper;
@@ -51,8 +53,17 @@ fn append_bounded(dir: &Path, name: &str, line: &str, limit: u64) {
     }
 }
 
+fn main() {
+    // Chrome starts this binary as the extension's native helper. Decide before any app setup:
+    // helper mode starts no annotation server, hotkey, capture helper or command loop.
+    if chrome_bridge::is_helper_launch(std::env::args_os().nth(1).as_deref().and_then(|a| a.to_str())) {
+        chrome_bridge::main();
+    }
+    app_main();
+}
+
 #[tokio::main]
-async fn main() {
+async fn app_main() {
     use std::io::BufRead;
     crate::runtime::initialize();
     let app = crate::runtime::AppHandle::default();

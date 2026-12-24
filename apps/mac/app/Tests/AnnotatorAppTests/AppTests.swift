@@ -195,6 +195,35 @@ private let defaultSettings: JSON = .object([
     #expect(running.mcpURL == url)
 }
 
+@Test func chromeSettingsFollowTheSetup() {
+    #expect(ChromeSetting(.null).status == "Checking…")
+    #expect(!ChromeSetting(.null).canSetUp)
+    var value: JSON = .object(["installed": .bool(false), "available": .bool(true), "current": .bool(false), "connected": .bool(false),
+        "extensionPath": .string("/tmp/home/chrome-bridge/extension"), "extensionId": .string("lbhplkaeoeipncdppddllemhfhhejjol")])
+    let off = ChromeSetting(value)
+    #expect(off.status == "Not set up")
+    #expect(off.canSetUp && !off.installed)
+    #expect(off.detail == nil)
+    value["installed"] = .bool(true)
+    let outdated = ChromeSetting(value)
+    #expect(outdated.status == "Needs update")
+    #expect(outdated.canSetUp && outdated.installed)
+    value["current"] = .bool(true)
+    let ready = ChromeSetting(value)
+    #expect(ready.status == "Set up")
+    #expect(!ready.canSetUp)
+    #expect(ready.detail == "Extension ID lbhplkaeoeipncdppddllemhfhhejjol")
+    #expect(ready.folder == "/tmp/home/chrome-bridge/extension")
+    value["connected"] = .bool(true)
+    #expect(ChromeSetting(value).status == "Connected")
+    value["error"] = .string("Could not write the manifest.")
+    #expect(ChromeSetting(value).detail == "Could not write the manifest.")
+    let unavailable = ChromeSetting(.object(["installed": .bool(false), "available": .bool(false)]))
+    #expect(unavailable.status == "Not in this build")
+    #expect(!unavailable.canSetUp)
+    #expect(unavailable.detail == "This build has no Chrome extension.")
+}
+
 @Test func processorPickerDefaultsToLocalAndShowsNoGateway() throws {
     #expect(ProcessorSetting.id(defaultSettings) == "local")
     #expect(ProcessorSetting.url(defaultSettings) == "")

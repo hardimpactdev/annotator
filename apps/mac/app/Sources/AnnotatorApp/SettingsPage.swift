@@ -19,6 +19,33 @@ struct ServerSetting {
     }
 }
 
+/// The Chrome extension group: what the setup looks like and what the user can do.
+struct ChromeSetting {
+    let status: String
+    let detail: String?
+    let installed: Bool
+    /// Set up writes or rewrites the setup. Shown while it is missing or out of date.
+    let canSetUp: Bool
+    let folder: String
+
+    init(_ value: JSON) {
+        installed = value["installed"].bool
+        let available = value["available"].bool
+        let current = value["current"].bool
+        folder = value["extensionPath"].string
+        canSetUp = available && !(installed && current)
+        if value == .null { status = "Checking…" }
+        else if !installed { status = available ? "Not set up" : "Not in this build" }
+        else if !available || !current { status = "Needs update" }
+        else if value["connected"].bool { status = "Connected" }
+        else { status = "Set up" }
+        if let error = value["error"].string.nilIfEmpty { detail = error }
+        else if value != .null && !available { detail = "This build has no Chrome extension." }
+        else if installed { detail = "Extension ID " + value["extensionId"].string }
+        else { detail = nil }
+    }
+}
+
 struct SettingsPage: View {
     @Bindable var model: AppModel
     @State private var saved = false
@@ -33,6 +60,7 @@ struct SettingsPage: View {
         return "Orbit sends Commander captures to their thread and batches other captures by project. Orbit Gateway knows this Mac by its WireGuard identity, so no token is stored."
     }
     private var server: ServerSetting { ServerSetting(model.state["localServer"]) }
+    private var chrome: ChromeSetting { ChromeSetting(model.chrome) }
     var body: some View {
         ScrollView {
             VStack(spacing: 22) {
@@ -71,6 +99,22 @@ struct SettingsPage: View {
                         }
                         KitRow("Permissions", detail: "Accessibility and Screen Recording") { Button("Review…") { model.panels?.permissions() }.buttonStyle(.kit) }
                     }
+                    KitGroup("Chrome extension", footer: "Optional. With it, Annotator selects exact page elements in Chrome. After setup, open chrome://extensions, turn on Developer mode, click Load unpacked and choose the extension folder. You do this once. Without it, Annotator uses Accessibility.") {
+                        KitRow("Status", detail: chrome.detail) { KitValue(chrome.status) }
+                        KitRow("Native helper") {
+                            HStack(spacing: 8) {
+                                if chrome.canSetUp {
+                                    Button(chrome.installed ? "Update" : "Set up") { Task { await model.chromeExtension("setup") } }.buttonStyle(.kit)
+                                }
+                                if chrome.installed {
+                                    Button("Remove") { Task { await model.chromeExtension("remove") } }.buttonStyle(.kit)
+                                }
+                            }
+                        }
+                        KitRow("Extension folder", detail: chrome.installed ? chrome.folder : nil) {
+                            Button("Show in Finder") { Task { await model.chromeExtension("reveal") } }.buttonStyle(.kit).disabled(!chrome.installed)
+                        }
+                    }
                     KitGroup("Delivery") {
                         KitRow("Waiting to send") { KitValue("\(model.state["pending"]["count"].int)") }
                         KitRow("Retry saved comments") { Button("Retry now") { model.act("retry_now") }.buttonStyle(.kit) }
@@ -91,6 +135,7 @@ struct SettingsPage: View {
                 }
             }
         }
+        .task { await model.chromeExtension("status") }
         .onDisappear { recorder.stop() }
         .onChange(of: section) { recorder.stop() }
         .onReceive(NotificationCenter.default.publisher(for: .demoSettingsSection)) { section = $0.object as? String ?? "general" }

@@ -1,0 +1,333 @@
+//! Sets up, refreshes and removes the optional Chrome extension's native helper.
+//!
+//! A setup is Chrome's native messaging manifest for `com.nckrtl.annotator.chrome`. It points
+//! straight at this `annotator-core` and allows only the extension in
+//! `~/Library/Application Support/com.nckrtl.annotator/chrome-bridge/extension`. Chrome derives
+//! an unpacked extension's ID from its folder, so the folder never moves.
+use crate::chrome_bridge::NATIVE_HOST_NAME;
+use serde_json::{json, Value};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// Files the former Node setup left in the folder.
+const NODE_LEFTOVERS: [&str; 2] = ["bin", "companion"];
+
+/// Why the last automatic update failed, until a setup or removal succeeds.
+static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+pub struct Setup {
+    pub home: PathBuf,
+    /// The running `annotator-core`.
+    pub helper: PathBuf,
+    /// The built extension in the app bundle: `Contents/Resources/chrome-extension`.
+    pub bundled: PathBuf,
+}
+
+impl Setup {
+    pub fn current() -> Self {
+        let helper = std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .unwrap_or_default();
+        let bundled = helper
+            .parent()
+            .map(|dir| dir.join("chrome-extension"))
+            .unwrap_or_default();
+        Self {
+            home: crate::settings::home(),
+            helper,
+            bundled,
+        }
+    }
+
+    pub fn folder(&self) -> PathBuf {
+        self.home
+            .join("Library/Application Support/com.nckrtl.annotator/chrome-bridge")
+    }
+
+    pub fn extension(&self) -> PathBuf {
+        self.folder().join("extension")
+    }
+
+    pub fn manifest(&self) -> PathBuf {
+        self.home
+            .join("Library/Application Support/Google/Chrome/NativeMessagingHosts")
+            .join(format!("{NATIVE_HOST_NAME}.json"))
+    }
+
+    fn available(&self) -> bool {
+        self.bundled.join("manifest.json").is_file()
+    }
+
+    pub fn installed(&self) -> bool {
+        self.manifest().exists()
+    }
+
+    fn expected_manifest(&self) -> Value {
+        json!({
+            "name": NATIVE_HOST_NAME,
+            "description": "Annotator Chrome helper",
+            "path": self.helper,
+            "type": "stdio",
+            "allowed_origins": [format!("chrome-extension://{}/", extension_id(&self.extension()))],
+        })
+    }
+
+    /// The manifest points at this helper and this extension, and the folder holds the
+    /// bundled files.
+    fn current_setup(&self) -> bool {
+        let manifest = std::fs::read(self.manifest())
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        manifest.as_ref() == Some(&self.expected_manifest())
+            && same_tree(&self.bundled, &self.extension())
+            && NODE_LEFTOVERS
+                .iter()
+                .all(|name| !self.folder().join(name).exists())
+    }
+
+    pub fn status(&self) -> Value {
+        let installed = self.installed();
+        json!({
+            "installed": installed,
+            "available": self.available(),
+            "current": installed && self.available() && self.current_setup(),
+            "connected": installed && connected(&crate::surfaces::directory(&self.home)),
+            "extensionPath": self.extension(),
+            "extensionId": extension_id(&self.extension()),
+            "error": LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        })
+    }
+
+    /// Copies the bundled extension into the folder and writes Chrome's manifest.
+    pub fn install(&self) -> Result<(), String> {
+        if !self.available() {
+            return Err("This build of Annotator has no Chrome extension.".into());
+        }
+        if !self.helper.is_absolute() || !self.helper.is_file() {
+            return Err("Could not find annotator-core in the app.".into());
+        }
+        let folder = self.folder();
+        std::fs::create_dir_all(&folder)
+            .map_err(|e| format!("Could not create {}: {e}", folder.display()))?;
+        if !same_tree(&self.bundled, &self.extension()) {
+            replace_tree(&self.bundled, &self.extension())?;
+        }
+        for name in NODE_LEFTOVERS {
+            let _ = std::fs::remove_dir_all(folder.join(name));
+        }
+        let mut body = serde_json::to_vec_pretty(&self.expected_manifest()).unwrap();
+        body.push(b'\n');
+        write_atomic(&self.manifest(), &body, 0o644)?;
+        *LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        Ok(())
+    }
+
+    /// At launch: brings an existing setup up to date with this app. Never creates one.
+    /// Returns whether it changed anything.
+    pub fn refresh(&self) -> Result<bool, String> {
+        if !self.installed() || !self.available() || self.current_setup() {
+            return Ok(false);
+        }
+        self.install().map(|_| true).inspect_err(|error| {
+            *LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.clone());
+        })
+    }
+
+    /// Deletes Annotator's manifest, its folder and Chrome surface files. Leaves Chrome's
+    /// profile and every other file alone. Returns the number of surface files removed.
+    pub fn remove(&self) -> Result<usize, String> {
+        let manifest = self.manifest();
+        if manifest.exists() {
+            std::fs::remove_file(&manifest)
+                .map_err(|e| format!("Could not remove {}: {e}", manifest.display()))?;
+        }
+        let folder = self.folder();
+        if folder.exists() {
+            std::fs::remove_dir_all(&folder)
+                .map_err(|e| format!("Could not remove {}: {e}", folder.display()))?;
+        }
+        *LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        Ok(remove_chrome_surfaces(&crate::surfaces::directory(
+            &self.home,
+        )))
+    }
+}
+
+/// Chromium's ID for an unpacked extension: SHA-256 of the folder's real path, first 16
+/// bytes, each nibble mapped to `a`–`p`.
+pub fn extension_id(folder: &Path) -> String {
+    let path = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_owned());
+    let digest = ring::digest::digest(&ring::digest::SHA256, path.as_os_str().as_bytes());
+    digest.as_ref()[..16]
+        .iter()
+        .flat_map(|byte| [byte >> 4, byte & 0x0f])
+        .map(|nibble| (b'a' + nibble) as char)
+        .collect()
+}
+
+/// A surface file this helper writes: Chrome surfaces, or an idle browser control.
+fn chrome_surface(file: &Value) -> bool {
+    let Some(surfaces) = file["surfaces"].as_array() else {
+        return false;
+    };
+    if surfaces.is_empty() {
+        return file["control"]["surfaceKind"] == "browser"
+            && file["control"]["activateUrl"].is_string();
+    }
+    surfaces.iter().all(|s| {
+        s["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with(crate::chrome_bridge::SURFACE_ID_PREFIX))
+    })
+}
+
+fn surface_files(dir: &Path) -> Vec<(PathBuf, Value)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().is_some_and(|e| e == "json")
+                && path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .filter_map(|path| {
+            let file = serde_json::from_slice::<Value>(&std::fs::read(&path).ok()?).ok()?;
+            Some((path, file))
+        })
+        .collect()
+}
+
+/// A running helper has published its control endpoint.
+fn connected(dir: &Path) -> bool {
+    surface_files(dir).iter().any(|(_, file)| {
+        file["control"]["surfaceKind"] == "browser"
+            && file["pid"]
+                .as_i64()
+                .is_some_and(|pid| pid > 0 && crate::surfaces::process_exists(pid as i32))
+    })
+}
+
+fn remove_chrome_surfaces(dir: &Path) -> usize {
+    surface_files(dir)
+        .into_iter()
+        .filter(|(path, file)| chrome_surface(file) && std::fs::remove_file(path).is_ok())
+        .count()
+}
+
+/// Same relative file names and contents in both folders. Symlinks never match.
+fn same_tree(a: &Path, b: &Path) -> bool {
+    match (files(a), files(b)) {
+        (Some(left), Some(right)) => {
+            left == right
+                && left
+                    .iter()
+                    .all(|rel| std::fs::read(a.join(rel)).ok() == std::fs::read(b.join(rel)).ok())
+        }
+        _ => false,
+    }
+}
+
+/// Relative paths of the regular files under `root`, sorted. `None` for a missing folder
+/// or any entry that is neither a folder nor a regular file.
+fn files(root: &Path) -> Option<Vec<PathBuf>> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Option<()> {
+        for entry in std::fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let kind = entry.file_type().ok()?;
+            if kind.is_dir() {
+                walk(root, &entry.path(), out)?;
+            } else if kind.is_file() {
+                out.push(entry.path().strip_prefix(root).ok()?.to_owned());
+            } else {
+                return None;
+            }
+        }
+        Some(())
+    }
+    if !std::fs::symlink_metadata(root).ok()?.is_dir() {
+        return None;
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out)?;
+    out.sort();
+    Some(out)
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o755))?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)?;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644))?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies `from` beside `to`, then swaps it in. The path stays the same, so the ID does too.
+fn replace_tree(from: &Path, to: &Path) -> Result<(), String> {
+    let parent = to.parent().ok_or("Missing extension folder")?;
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let fresh = parent.join(format!(".extension-new-{id}"));
+    let old = parent.join(format!(".extension-old-{id}"));
+    let fail = |e: std::io::Error| format!("Could not update {}: {e}", to.display());
+    if let Err(error) = copy_tree(from, &fresh) {
+        let _ = std::fs::remove_dir_all(&fresh);
+        return Err(fail(error));
+    }
+    let had_old = std::fs::symlink_metadata(to).is_ok();
+    if had_old {
+        if let Err(error) = std::fs::rename(to, &old) {
+            let _ = std::fs::remove_dir_all(&fresh);
+            return Err(fail(error));
+        }
+    }
+    if let Err(error) = std::fs::rename(&fresh, to) {
+        if had_old {
+            let _ = std::fs::rename(&old, to);
+        }
+        let _ = std::fs::remove_dir_all(&fresh);
+        return Err(fail(error));
+    }
+    if had_old {
+        let _ = std::fs::remove_dir_all(&old).or_else(|_| std::fs::remove_file(&old));
+    }
+    Ok(())
+}
+
+fn write_atomic(file: &Path, body: &[u8], mode: u32) -> Result<(), String> {
+    let folder = file.parent().ok_or("Missing manifest folder")?;
+    let fail = |e: std::io::Error| format!("Could not write {}: {e}", file.display());
+    std::fs::create_dir_all(folder).map_err(fail)?;
+    let temporary = folder.join(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
+    let write = || -> std::io::Result<()> {
+        let mut handle = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&temporary)?;
+        handle.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        std::io::Write::write_all(&mut handle, body)?;
+        handle.sync_all()?;
+        std::fs::rename(&temporary, file)
+    };
+    write().map_err(|e| {
+        let _ = std::fs::remove_file(&temporary);
+        fail(e)
+    })
+}
+
+#[cfg(test)]
+mod tests;

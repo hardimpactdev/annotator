@@ -71,6 +71,9 @@ helper. Read this file before you change it.
      Electron, Safari, Chrome), also read `AXDOMIdentifier`, `AXDOMClassList`,
      `AXURL` and `AXDocument` (in both live hit tests and frozen-tree mapping),
      preserving the parent desktop app context and full AX `elementPath`.
+   - With the optional Chrome extension set up, Chrome tabs publish an idle
+     capture control in `~/.annotator/surfaces/<chromePid>.json`. See
+     "Chrome extension" below.
    - Offscreen-rendered webviews (such as CEF painting to a GPU canvas) expose
      no `AXWebArea`. Any desktop app can advertise active webview rects in
      `~/.annotator/surfaces/<pid>.json` with a loopback-only `hitTestUrl` and
@@ -191,6 +194,29 @@ existing agents already read; keep their meaning. The `native` object is new.
 - `mode`: `element`, `window` (fallback) or `region`.
 - `project`: the name of the first matching route, or Inbox when none matches.
 
+## Chrome extension
+
+The optional extension lives in `apps/chrome` (TypeScript). Its native helper is
+this app's `annotator-core`. Chrome starts it with `chrome-extension://<id>/` as
+the first argument. `main` checks that before any setup: helper mode
+(`src-tauri/src/chrome_bridge`) starts no annotation server, hotkey, capture
+helper or command loop. It speaks native messages on stdin and stdout and serves
+`/capture/activate`, `/capture/deactivate` and `/hit-test` on `127.0.0.1` with a
+new 256-bit bearer token per session. Stdout carries only native messages; logs go
+to stderr. When Chrome closes stdin, it removes its surface file and exits.
+
+`src-tauri/src/chrome_setup.rs` owns the setup. Settings > Chrome extension sets
+it up, shows its status, reveals the extension folder and removes it. Setup copies
+`Contents/Resources/chrome-extension` to
+`~/Library/Application Support/com.nckrtl.annotator/chrome-bridge/extension` and
+writes Chrome's `NativeMessagingHosts/com.nckrtl.annotator.chrome.json`. The
+manifest points at `annotator-core` in the running bundle, and `allowed_origins`
+lists only that folder's extension ID. The ID comes from the folder's real path,
+so the folder never moves. At launch, the core updates an existing setup whose
+path or files are out of date, including one from the former Node installer.
+It never creates one. Removal deletes only Annotator's manifest, folder and
+Chrome surface files. Never edit Chrome preferences, profiles or Developer mode.
+
 ## Dictation
 
 Operator is the only dictation app. Its bundle ID is `com.nckrtl.operator`, its
@@ -304,8 +330,9 @@ scripts/build-app.sh           # build/release/Annotator.app; Nick's identity
 scripts/install.sh             # Nick's Mac only, only when explicitly asked
 ```
 
-Builds copy DesignKit’s Heroicons resource bundle, the Rust core and the capture
-helper into the app. `sign-app.sh` signs the two child executables before signing
+Builds copy DesignKit’s Heroicons resource bundle, the Rust core, the capture
+helper and the built Chrome extension into the app. Build the extension first:
+`bun run --cwd packages/annotator build && bun run --cwd apps/chrome build`. `sign-app.sh` signs the two child executables before signing
 the app with the hardened runtime. The identity remains
 `Apple Development: Nick Retel (G9Y9TT23QF)`, or `SIGNING_IDENTITY`.
 An unsigned/ad-hoc VM build does not inherit Nick's permission grants.
@@ -322,7 +349,11 @@ and does not persist credentials.
 ## Verification
 
 - `scripts/test.sh`: capture geometry and redaction; Rust HTTP/queue/retry,
-  routing, prompts and Operator; Swift pipe framing and dictation races.
+  routing, prompts, Operator and the Chrome helper and setup; Swift pipe framing
+  and dictation races. It builds the debug core first: two Swift contract tests
+  run it as Chrome's helper.
+- `../chrome/scripts/e2e.sh`: real Chrome for Testing with the built extension
+  and the debug core as its helper.
 - `scripts/smoke-core.py`: real Rust core, temporary home and loopback server,
   controlled helper fixture. Checks port conflicts, safe takeover, immediate
   relaunch, SIGTERM and EOF, saved settings, permission and hotkey events,

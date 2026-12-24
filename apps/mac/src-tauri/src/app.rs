@@ -141,6 +141,14 @@ pub fn setup(app: &crate::runtime::AppHandle) -> tokio::task::JoinHandle<()> {
         move |destination, task| shared(&listener).outbox.wake_remote(destination, task),
         Default::default(),
     ));
+    // Point an existing Chrome setup at this app. Never create one unasked.
+    crate::runtime::spawn(async {
+        match tokio::task::spawn_blocking(|| crate::chrome_setup::Setup::current().refresh()).await {
+            Ok(Ok(true)) => crate::log("Updated the Chrome extension setup for this app."),
+            Ok(Err(error)) => crate::log(&format!("Could not update the Chrome extension setup: {error}")),
+            _ => {}
+        }
+    });
     let pruned = crate::surfaces::prune_stale(&crate::surfaces::directory(&home()));
     if pruned > 0 {
         crate::log(&format!("Pruned {pruned} stale surface manifest(s)"));

@@ -79,6 +79,24 @@ jobs:
           toolchain: stable
           targets: aarch64-apple-darwin
 
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      # The app bundles the Chrome extension, which needs the shared web-anchor build.
+      - name: Build web-anchor and the Chrome extension
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile
+          bun run --cwd packages/annotator build
+          bun run --cwd apps/chrome build
+
       - name: Runner and version
         id: version
         run: |
@@ -326,6 +344,11 @@ jobs:
               "Annotator.app/Contents/Resources/annotator-core",
           }
           REQUIRED_FILES = ALLOWED_EXECUTABLES | {
+              "Annotator.app/Contents/Resources/chrome-extension/manifest.json",
+              "Annotator.app/Contents/Resources/chrome-extension/background.js",
+              "Annotator.app/Contents/Resources/chrome-extension/popup.html",
+              "Annotator.app/Contents/Resources/chrome-extension/popup.js",
+              "Annotator.app/Contents/Resources/chrome-extension/popup.css",
               "Annotator.app/Contents/Info.plist",
               "Annotator.app/Contents/Resources/Annotator.icns",
               "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/Info.plist",

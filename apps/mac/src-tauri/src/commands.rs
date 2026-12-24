@@ -178,6 +178,34 @@ pub async fn delete_annotation(app: AppHandle, id: String) -> Result<(), String>
     }
 }
 
+// MARK: - Chrome extension
+
+/// `action`: `status`, `setup`, `remove` or `reveal`. Returns the status after the action.
+pub async fn chrome_extension(action: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        let setup = crate::chrome_setup::Setup::current();
+        match action.as_str() {
+            "status" => {}
+            "setup" => {
+                setup.install()?;
+                crate::log("Set up the Chrome extension helper.");
+            }
+            "remove" => {
+                let surfaces = setup.remove()?;
+                crate::log(&format!("Removed the Chrome extension helper and {surfaces} surface file(s)."));
+            }
+            "reveal" => {
+                let folder = setup.extension();
+                if !folder.exists() { return Err("Set up the Chrome extension first.".into()); }
+                let status = std::process::Command::new("/usr/bin/open").arg("-R").arg(&folder).status().map_err(|e| e.to_string())?;
+                if !status.success() { return Err(format!("Could not show {}.", folder.display())); }
+            }
+            other => return Err(format!("Unknown Chrome extension action: {other}")),
+        }
+        Ok(setup.status())
+    }).await.map_err(|e| e.to_string())?
+}
+
 // MARK: - Development
 
 pub fn helper(app: AppHandle, command: Value) -> Result<(), String> {
@@ -237,6 +265,7 @@ pub async fn dispatch(app: AppHandle, command: &str, args: Value) -> Result<Valu
 "get_queue" => {  serde_json::to_value(get_queue(app.clone())).map_err(|e| e.to_string()) },
 "get_screenshot" => { let id: String = serde_json::from_value(args["id"].clone()).map_err(|e| format!("id: {e}"))?; serde_json::to_value(get_screenshot(app.clone(), id).await).map_err(|e| e.to_string()) },
 "delete_annotation" => { let id: String = serde_json::from_value(args["id"].clone()).map_err(|e| format!("id: {e}"))?; serde_json::to_value(delete_annotation(app.clone(), id).await?).map_err(|e| e.to_string()) },
+"chrome_extension" => { let action: String = serde_json::from_value(args["action"].clone()).map_err(|e| format!("action: {e}"))?; chrome_extension(action).await },
 "helper" => { let command: Value = serde_json::from_value(args["command"].clone()).map_err(|e| format!("command: {e}"))?; serde_json::to_value(helper(app.clone(), command)?).map_err(|e| e.to_string()) },
 "log_message" => { let message: String = serde_json::from_value(args["message"].clone()).map_err(|e| format!("message: {e}"))?; serde_json::to_value(log_message(message)).map_err(|e| e.to_string()) },
 "comment_origin" => {

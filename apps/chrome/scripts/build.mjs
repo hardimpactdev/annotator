@@ -1,18 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import {
-    chmodSync,
-    cpSync,
-    existsSync,
-    mkdirSync,
-    readdirSync,
-    readFileSync,
-    rmSync,
-    statSync,
-    writeFileSync,
-} from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
 
@@ -21,14 +10,9 @@ const repoRoot = resolve(rootDir, "..", "..");
 const distDir = join(rootDir, "dist");
 const buildTmpDir = join(distDir, ".build");
 const extensionDistDir = join(distDir, "extension");
-const companionDistDir = join(distDir, "companion");
 
 const pkg = JSON.parse(readFileSync(join(rootDir, "package.json"), "utf8"));
 const version = pkg.version;
-const packageName = `annotator-chrome-v${version}`;
-const packagesDir = join(distDir, "packages");
-const packageDir = join(packagesDir, packageName);
-const packageZip = join(packagesDir, `${packageName}.zip`);
 
 const sharedWebAnchor = join(repoRoot, "packages", "annotator", "dist", "web-anchor.js");
 if (!existsSync(sharedWebAnchor)) {
@@ -139,25 +123,9 @@ function runBunBuild(args) {
     });
 }
 
-function collectChecksums(dir, baseDir = dir, out = {}) {
-    for (const entry of readdirSync(dir).sort()) {
-        const full = join(dir, entry);
-        const st = statSync(full);
-        if (st.isDirectory()) {
-            collectChecksums(full, baseDir, out);
-        } else if (st.isFile()) {
-            const rel = relative(baseDir, full);
-            const hash = createHash("sha256").update(readFileSync(full)).digest("hex");
-            out[rel] = hash;
-        }
-    }
-    return out;
-}
-
 rmSync(distDir, { recursive: true, force: true });
 mkdirSync(buildTmpDir, { recursive: true });
 mkdirSync(extensionDistDir, { recursive: true });
-mkdirSync(companionDistDir, { recursive: true });
 
 // 1. Bundle pure-DOM probe (importing @nckrtl/annotator/web-anchor) and wrap it inside
 // a single self-contained function with ZERO outer-scope references for executeScript.
@@ -249,67 +217,9 @@ writeFileSync(join(extensionDistDir, "manifest.json"), `${JSON.stringify(manifes
 cpSync(join(rootDir, "extension/popup.html"), join(extensionDistDir, "popup.html"));
 cpSync(join(rootDir, "extension/popup.css"), join(extensionDistDir, "popup.css"));
 
-// 5. Build standalone Node >=22 companion host & CLI (zero runtime node_modules needed).
-runBunBuild([
-    "src/companion/host.ts",
-    "--outfile",
-    join(companionDistDir, "host.mjs"),
-    "--target=node",
-    "--format=esm",
-]);
-runBunBuild([
-    "src/companion/cli.ts",
-    "--outfile",
-    join(companionDistDir, "cli.mjs"),
-    "--target=node",
-    "--format=esm",
-]);
-
 // Also export self-contained probe function for unit tests.
 cpSync(generatedRunnerPath, join(distDir, "probe-runner.mjs"));
 rmSync(buildTmpDir, { recursive: true, force: true });
 
-// 6. Assemble versioned package directory & zip archive.
-mkdirSync(packageDir, { recursive: true });
-cpSync(extensionDistDir, join(packageDir, "extension"), { recursive: true });
-cpSync(companionDistDir, join(packageDir, "companion"), { recursive: true });
-cpSync(join(repoRoot, "LICENSE"), join(packageDir, "LICENSE"));
-if (existsSync(join(rootDir, "README.md"))) {
-    cpSync(join(rootDir, "README.md"), join(packageDir, "README.md"));
-}
-
-const packagedInstall = `#!/usr/bin/env bash
-set -euo pipefail
-dir="$(cd "$(dirname "$0")" && pwd)"
-exec node "$dir/companion/cli.mjs" install --source-dir "$dir" "$@"
-`;
-const packagedUninstall = `#!/usr/bin/env bash
-set -euo pipefail
-dir="$(cd "$(dirname "$0")" && pwd)"
-exec node "$dir/companion/cli.mjs" uninstall "$@"
-`;
-writeFileSync(join(packageDir, "install.sh"), packagedInstall, { mode: 0o755 });
-chmodSync(join(packageDir, "install.sh"), 0o755);
-writeFileSync(join(packageDir, "uninstall.sh"), packagedUninstall, { mode: 0o755 });
-chmodSync(join(packageDir, "uninstall.sh"), 0o755);
-
-const meta = {
-    name: "annotator-chrome",
-    version,
-    nativeHostName: "com.nckrtl.annotator.chrome",
-    files: collectChecksums(packageDir),
-};
-writeFileSync(join(packageDir, "package-meta.json"), `${JSON.stringify(meta, null, 2)}\n`);
-
-try {
-    execFileSync("/usr/bin/zip", ["-rq", packageZip, packageName], { cwd: packagesDir });
-} catch {
-    // zip is optional on minimal environments; directory package is always created.
-}
-
-console.log(`Built extension:  ${extensionDistDir}`);
-console.log(`Built companion:  ${companionDistDir}`);
-console.log(`Versioned package: ${packageDir}`);
-if (existsSync(packageZip)) {
-    console.log(`Versioned archive: ${packageZip}`);
-}
+// The Mac app bundles this folder as Contents/Resources/chrome-extension.
+console.log(`Built extension: ${extensionDistDir}`);

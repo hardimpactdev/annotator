@@ -23,6 +23,16 @@ for bundle in "$app" "$helper"; do
   fi
 done
 [[ -x $helper/Contents/MacOS/annotator-native && ! -e $app/Contents/Resources/annotator-native ]]
+# The Chrome extension that Settings copies for Chrome. Same list as bundle-unsigned.sh.
+extension=$app/Contents/Resources/chrome-extension
+for file in manifest.json background.js popup.html popup.js popup.css icons/icon-16.png icons/icon-32.png icons/icon-48.png icons/icon-128.png; do
+  [[ -f $extension/$file && ! -L $extension/$file ]] || { echo "Missing Chrome extension file: $file" >&2; exit 1; }
+done
+[[ $(/usr/bin/python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["name"])' "$extension/manifest.json") == 'Annotator Chrome Bridge' ]]
+source_extension="$(dirname "$0")/../../chrome/dist/extension"
+if [[ -d $source_extension ]]; then
+  diff -r "$source_extension" "$extension" >/dev/null || { echo 'The bundled Chrome extension differs from apps/chrome/dist/extension.' >&2; exit 1; }
+fi
 for pair in "$app:com.nckrtl.annotator" "$helper:com.nckrtl.annotator.native" "$app/Contents/Resources/annotator-core:com.nckrtl.annotator.core"; do
   signature=$(codesign -dvv "${pair%:*}" 2>&1)
   grep -qx "Identifier=${pair##*:}" <<<"$signature"

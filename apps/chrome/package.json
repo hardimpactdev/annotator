@@ -2,7 +2,7 @@
     "name": "annotator-chrome",
     "private": true,
     "version": "0.2.0",
-    "description": "Optional Chrome MV3 extension and authenticated native companion bridge for Annotator macOS.",
+    "description": "Optional Chrome MV3 extension for Annotator on macOS. Its native helper is the Mac app's annotator-core.",
     "license": "MIT",
     "type": "module",
     "dependencies": {
@@ -16,8 +16,7 @@
         "build": "node scripts/build.mjs",
         "typecheck": "tsc --noEmit",
         "test": "bash scripts/test.sh",
-        "install:bridge": "bash scripts/install.sh",
-        "uninstall:bridge": "bash scripts/uninstall.sh"
+        "e2e": "bash scripts/e2e.sh"
     },
     "engines": {
         "node": ">=22"

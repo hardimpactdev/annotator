@@ -794,6 +794,14 @@ async fn coalesced_viewport_refusal_keeps_its_reason_and_ends_the_capture() {
     s.finish().await;
 }
 
+#[test]
+fn deadlines_stay_inside_the_surface_contract() {
+    // docs/surfaces.md: Annotator waits 400 ms for an activation and 150 ms for a hit test.
+    let config = Config::new(temp_dir("chrome-bridge"), 54321);
+    assert_eq!(config.activate_timeout.as_millis(), 350);
+    assert_eq!(config.hit_timeout.as_millis(), 120);
+}
+
 #[tokio::test]
 async fn silent_extension_times_out_hits_and_activations() {
     let silent_hits: Responder = Box::new(|message| match message["type"].as_str() {

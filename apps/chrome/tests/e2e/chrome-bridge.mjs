@@ -263,6 +263,34 @@ function setUpHelper({ extensionPath, manifestDir }) {
     return { extensionPath: realpathSync(extensionPath), extensionId, manifestPath };
 }
 
+// The helper gives Chrome 350 ms for an activation and 120 ms for a hit test. Annotator itself
+// waits 400 ms and 150 ms (apps/mac/docs/surfaces.md). A shared CI machine can freeze for longer
+// than that at any call, so a late call gets a few more tries. Every scenario, also one that
+// expects a refusal, still needs one reply in time: a call that is always late fails the test.
+const MAX_ATTEMPTS = 5;
+const ACTIVATION = {
+    limitMs: 400,
+    timedOut: (res) => res.status === 200 && JSON.parse(res.body).reason === "timeout",
+};
+const HIT = { limitMs: 150, timedOut: (res) => res.status === 504 };
+
+async function retryLate(label, kind, send, beforeRetry = async () => {}) {
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+        if (attempt > 1) {
+            await new Promise((r) => setTimeout(r, (attempt - 1) * 500));
+            await beforeRetry();
+        }
+        const startedAt = Date.now();
+        const res = await send();
+        const elapsedMs = Date.now() - startedAt;
+        if (!kind.timedOut(res) && elapsedMs < kind.limitMs) return res;
+        console.log(
+            `${label}: attempt ${attempt} of ${MAX_ATTEMPTS} was late (${elapsedMs} ms, ${res.status} ${res.body.slice(0, 200)})`,
+        );
+    }
+    throw new Error(`${label}: no reply in time in ${MAX_ATTEMPTS} attempts`);
+}
+
 async function run() {
     const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "annotator-chrome-e2e-")));
     const userDataDir = join(tempRoot, "chrome-profile");
@@ -322,6 +350,7 @@ async function run() {
         await sw.evaluate(() => {
             const orig = chrome.scripting.executeScript.bind(chrome.scripting);
             globalThis.__probeStats = { total: 0, measure: 0, hit: 0, byTab: {} };
+            globalThis.__probesRunning = 0;
             chrome.scripting.executeScript = (...args) => {
                 const targetTabId = args[0]?.target?.tabId;
                 const input = args[0]?.args?.[0];
@@ -332,7 +361,10 @@ async function run() {
                     globalThis.__probeStats.byTab[targetTabId] =
                         (globalThis.__probeStats.byTab[targetTabId] ?? 0) + 1;
                 }
-                return orig(...args);
+                globalThis.__probesRunning += 1;
+                return orig(...args).finally(() => {
+                    globalThis.__probesRunning -= 1;
+                });
             };
         });
         const readProbeStats = () =>
@@ -342,6 +374,32 @@ async function run() {
                 hit: globalThis.__probeStats.hit,
                 byTab: { ...globalThis.__probeStats.byTab },
             }));
+
+        // Retries a late call. The late attempt may still probe, so let it finish and take its
+        // probes out of the counts. The counts then cover only the attempt that got its reply.
+        // `prepare` sets the scenario up again when the late attempt used it up.
+        const retryUncounted = async (label, kind, send, prepare = async () => {}) => {
+            const before = await readProbeStats();
+            return retryLate(label, kind, send, async () => {
+                let lastTotal = -1;
+                await waitFor(
+                    async () => {
+                        const { total, running } = await sw.evaluate(() => ({
+                            total: globalThis.__probeStats.total,
+                            running: globalThis.__probesRunning,
+                        }));
+                        const quiet = running === 0 && total === lastTotal;
+                        lastTotal = total;
+                        return quiet;
+                    },
+                    { intervalMs: 250, label: `late probes of ${label} to finish` },
+                );
+                await prepare();
+                await sw.evaluate((stats) => {
+                    globalThis.__probeStats = stats;
+                }, before);
+            });
+        };
 
         // Wait for idle manifest (surfaces: [], control: {...}) — NO allowlist, NO popup click!
         const idleManifest = await waitFor(
@@ -376,11 +434,16 @@ async function run() {
                 body: JSON.stringify(bodyObj),
             });
         const activateCapture = async (captureId, windows = []) => {
-            const res = await postControl(control.activateUrl, {
-                captureId,
-                callerPid: process.pid,
-                windows,
-            });
+            const res = await retryUncounted(
+                `activation ${captureId}`,
+                ACTIVATION,
+                () =>
+                    postControl(control.activateUrl, {
+                        captureId,
+                        callerPid: process.pid,
+                        windows,
+                    }),
+            );
             assert.equal(res.status, 200, `activate failed: ${res.status} ${res.body}`);
             return JSON.parse(res.body);
         };
@@ -528,7 +591,7 @@ async function run() {
         assert.equal(surfaceA.frame.width, 1000);
         assert.equal(surfaceA.frame.height, 612);
 
-        const postHit = async (localX, localY, overrideSurface) => {
+        const sendHit = async (localX, localY, overrideSurface) => {
             const url = new URL(overrideSurface.hitTestUrl);
             const screenX = overrideSurface.frame.x + localX;
             const screenY = overrideSurface.frame.y + localY;
@@ -550,6 +613,12 @@ async function run() {
                 }),
             });
         };
+        const postHit = (localX, localY, surface) =>
+            retryUncounted(
+                `hit test ${surface.id} at ${Math.round(localX)},${Math.round(localY)}`,
+                HIT,
+                () => sendHit(localX, localY, surface),
+            );
 
         // Hit #buy-plan at exact fractional coordinates (fx = 0.25, fy = 0.75).
         const buyBox = await pageA.locator("#buy-plan").boundingBox();
@@ -1037,17 +1106,36 @@ async function run() {
         // Ambiguous viewport (left side panel opened during capture -> 409 ambiguous_viewport,
         // and activation declined until closed).
         await setViewportOnly(cdpA, pageA, 520, 552);
-        const sidePanelHit = await postHit(
-            reflowResult.resolvedX,
-            reflowResult.resolvedY,
-            reflowSurface,
+        // The refusal ends the capture, also when it comes too late. Another hit on that surface
+        // only gets `stale_surface`, so each new attempt needs a valid viewport and capture first.
+        let sidePanelSurface = reflowSurface;
+        let sidePanelCaptures = 0;
+        const sidePanelHit = await retryUncounted(
+            "hit test with a side panel",
+            {
+                ...HIT,
+                timedOut: (res) =>
+                    HIT.timedOut(res) ||
+                    (res.status === 409 && JSON.parse(res.body).error === "stale_surface"),
+            },
+            () => sendHit(reflowResult.resolvedX, reflowResult.resolvedY, sidePanelSurface),
+            async () => {
+                await setViewportOnly(cdpA, pageA, 820, 552);
+                sidePanelCaptures += 1;
+                const again = await activateCapture(`cap-side-panel-${sidePanelCaptures}`);
+                assert.equal(again.active, true);
+                sidePanelSurface = readChromeSurfaceManifest(surfacesDir).data.surfaces[0];
+                await setViewportOnly(cdpA, pageA, 520, 552);
+            },
         );
         assert.equal(sidePanelHit.status, 409);
         assert.equal(JSON.parse(sidePanelHit.body).error, "ambiguous_viewport");
         await waitFor(() => readChromeSurfaceManifest(surfacesDir)?.data?.surfaces?.length === 0, {
             label: "manifest reverts to idle on left side panel",
         });
-        assert.equal((await activateCapture("cap-side-declined")).active, false);
+        const sideDeclined = await activateCapture("cap-side-declined");
+        assert.equal(sideDeclined.active, false);
+        assert.equal(sideDeclined.reason, "ambiguous_viewport");
 
         // Bottom-docked DevTools (vertical inset 300 > 152) -> declined on activation.
         await setViewportOnly(cdpA, pageA, 820, 340);
@@ -1407,23 +1495,33 @@ async function run() {
         const upgCdp = await upgradeContext.newCDPSession(upgPage);
         await setViewportOnly(upgCdp, upgPage, 1000, 612);
         await upgPage.goto(`${siteBOrigin}/dashboard`, { waitUntil: "networkidle" });
-        const upgActRes = await httpPostRaw({
-            url: upgradeIdle.data.control.activateUrl,
-            headers: {
-                Host: new URL(upgradeIdle.data.control.activateUrl).host,
-                Authorization: `Bearer ${upgradeIdle.data.control.token}`,
-                "Content-Type": "application/json",
-            },
-            body: JSON.stringify({ captureId: "cap-upgrade-site-b" }),
-        });
+        const upgActRes = await retryLate(
+            "activation cap-upgrade-site-b",
+            ACTIVATION,
+            () =>
+                httpPostRaw({
+                    url: upgradeIdle.data.control.activateUrl,
+                    headers: {
+                        Host: new URL(upgradeIdle.data.control.activateUrl).host,
+                        Authorization: `Bearer ${upgradeIdle.data.control.token}`,
+                        "Content-Type": "application/json",
+                    },
+                    body: JSON.stringify({ captureId: "cap-upgrade-site-b" }),
+                }),
+        );
         assert.equal(upgActRes.status, 200);
         assert.equal(JSON.parse(upgActRes.body).active, true);
         const upgSurface = readChromeSurfaceManifest(upgradeSurfacesDir).data.surfaces[0];
         const upgBtnBox = await upgPage.locator("#deploy-btn").boundingBox();
-        const upgHitRes = await postHit(
-            upgBtnBox.x + upgBtnBox.width / 2,
-            upgBtnBox.y + upgBtnBox.height / 2,
-            upgSurface,
+        const upgHitRes = await retryLate(
+            "hit test after the upgrade",
+            HIT,
+            () =>
+                sendHit(
+                    upgBtnBox.x + upgBtnBox.width / 2,
+                    upgBtnBox.y + upgBtnBox.height / 2,
+                    upgSurface,
+                ),
         );
         assert.equal(upgHitRes.status, 200);
         assert.equal(JSON.parse(upgHitRes.body).selector, "#deploy-btn");
@@ -1443,4 +1541,14 @@ async function run() {
     }
 }
 
-await run();
+try {
+    await run();
+} catch (error) {
+    if (process.env.GITHUB_ACTIONS === "true") {
+        // Show the cause on the check itself. The required check is a gate without this log.
+        const text = String(error?.stack ?? error).slice(0, 2000);
+        const escaped = text.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+        console.log(`::error title=Chrome end-to-end test::${escaped}`);
+    }
+    throw error;
+}

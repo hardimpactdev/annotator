@@ -358,6 +358,12 @@ CI checks out the public `hardimpactdev/design-kit` repository and sets
 `DESIGN_KIT_PATH` to its `DesignKit` package. The checkout needs no deploy key
 and does not persist credentials.
 
+The `mac` CI job runs on GitHub-hosted `macos-latest`. When the repository
+variable `ORBIT_STUDIO_CI_ENABLED` is `true`, trusted runs use the self-hosted
+`orbit-studio` runners instead. Forks never do. A self-hosted run keeps its
+Cargo, rustup, Playwright and temp files under `RUNNER_TEMP`, skips the Rust
+cache, and deletes them and the checkout at the end.
+
 ## Verification
 
 - `scripts/test.sh`: capture geometry and redaction; Rust HTTP/queue/retry,

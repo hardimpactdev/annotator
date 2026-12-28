@@ -51,13 +51,53 @@ jobs:
 
   mac:
     name: "Mac app: build and test"
-    runs-on: macos-latest
+    # Trusted runs use the self-hosted orbit-studio runners when the repository variable
+    # ORBIT_STUDIO_CI_ENABLED is 'true'. Forks and all other runs stay on GitHub-hosted macOS.
+    # IDs: 18613261 is the maintainer, 331678173 the Orbit GitHub App bot, and
+    # 118344674 github-merge-queue[bot].
+    runs-on: >-
+      ${{
+        vars.ORBIT_STUDIO_CI_ENABLED == 'true' && (
+          (
+            github.event_name == 'pull_request'
+            && github.event.pull_request.head.repo.full_name == github.repository
+            && (
+              contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association)
+              || github.event.pull_request.user.id == 18613261
+              || github.event.pull_request.user.id == 331678173
+            )
+          )
+          || (
+            github.event_name == 'push' && github.ref == 'refs/heads/main'
+            && contains(fromJSON('["18613261", "118344674"]'), github.actor_id)
+          )
+          || (
+            github.event_name == 'merge_group'
+            && contains(fromJSON('["18613261", "331678173"]'), github.actor_id)
+          )
+        ) && 'orbit-studio' || 'macos-latest'
+      }}
     defaults:
       run:
         working-directory: apps/mac
     steps:
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # Self-hosted runners share one home folder. Give this job its own Cargo, rustup,
+      # Playwright and temp folders, so concurrent jobs cannot change or prune them.
+      - name: Isolate self-hosted tool state
+        if: runner.environment != 'github-hosted'
+        run: |
+          state="$RUNNER_TEMP/annotator-ci"
+          rm -rf "$state" "$RUNNER_TEMP/unsigned"
+          mkdir -p "$state/tmp"
+          {
+            echo "CARGO_HOME=$state/cargo"
+            echo "RUSTUP_HOME=$state/rustup"
+            echo "PLAYWRIGHT_BROWSERS_PATH=$state/playwright"
+            echo "TMPDIR=$state/tmp"
+          } >> "$GITHUB_ENV"
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -72,7 +112,10 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
 
+      # Hosted only. This action saves after the last step, when the self-hosted cleanup has
+      # already removed the build, so it would store an empty cache.
       - name: Cache Rust builds
+        if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: apps/mac/src-tauri -> ../build/rust
@@ -121,6 +164,15 @@ jobs:
       # build without the built extension fails.
       - name: Test the bundle checks
         run: scripts/test-bundle-checks.sh build/debug/Annotator.app "$RUNNER_TEMP/unsigned/Annotator.app"
+
+      # Self-hosted runners keep their disk between jobs. Leave nothing behind.
+      - name: Clean up self-hosted workspace and temp files
+        if: always() && runner.environment != 'github-hosted'
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}
+        run: |
+          rm -rf "${RUNNER_TEMP:?}/annotator-ci" "${RUNNER_TEMP:?}/unsigned"
+          find "${GITHUB_WORKSPACE:?}" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
 
   verdict:
     name: Checks verdict

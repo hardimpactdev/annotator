@@ -208,12 +208,14 @@ jobs:
           bun run --cwd packages/annotator build
           bun run --cwd apps/chrome build
 
-      - name: Build the Rust helper
-        run: CARGO_TARGET_DIR="$PWD/build/rust" cargo build --manifest-path src-tauri/Cargo.toml
-
+      # Install the browser before the build. Right after the install, the machine is busy and
+      # the first launch is slow.
       - name: Install the test browser
         working-directory: packages/annotator
         run: bunx playwright install chromium
+
+      - name: Build the Rust helper
+        run: CARGO_TARGET_DIR="$PWD/build/rust" cargo build --manifest-path src-tauri/Cargo.toml
 
       - name: Chrome extension end-to-end test
         run: bash ../chrome/scripts/e2e.sh

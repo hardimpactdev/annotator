@@ -321,6 +321,7 @@ async function run() {
         // Instrument chrome.scripting.executeScript in the SW to count every measure vs hit probe per tab.
         await sw.evaluate(() => {
             const orig = chrome.scripting.executeScript.bind(chrome.scripting);
+            globalThis.__executeScriptUncounted = orig;
             globalThis.__probeStats = { total: 0, measure: 0, hit: 0, byTab: {} };
             chrome.scripting.executeScript = (...args) => {
                 const targetTabId = args[0]?.target?.tabId;
@@ -495,6 +496,37 @@ async function run() {
             { total: idleHitStats.total, measure: idleHitStats.measure, hit: idleHitStats.hit },
             { total: 0, measure: 0, hit: 0 },
         );
+
+        // A browser that was just installed can stall for its first seconds. Wait until Chrome
+        // answers the lookups and a no-op injection quickly, as it does on a settled machine.
+        // The extension takes no part in this, and its first activation below gets no retry.
+        const settleStartedAt = Date.now();
+        const roundTrips = [];
+        await waitFor(
+            async () => {
+                roundTrips.push(
+                    await sw.evaluate(async () => {
+                        const started = performance.now();
+                        const win = await chrome.windows.getLastFocused();
+                        const [tab] = await chrome.tabs.query({ active: true, windowId: win.id });
+                        await chrome.tabs.getZoom(tab.id);
+                        await globalThis.__executeScriptUncounted({
+                            target: { tabId: tab.id },
+                            world: "ISOLATED",
+                            func: () => true,
+                        });
+                        return Math.round(performance.now() - started);
+                    }),
+                );
+                return roundTrips.length >= 3 && roundTrips.slice(-3).every((ms) => ms < 100);
+            },
+            { timeoutMs: 30_000, label: "Chrome to settle after launch" },
+        );
+        console.log(
+            `Chrome settled in ${Date.now() - settleStartedAt} ms (first round trip ${roundTrips[0]} ms, slowest ${Math.max(...roundTrips)} ms)`,
+        );
+        const settledStats = await readProbeStats();
+        assert.equal(settledStats.total, 0, "The extension must not probe before activation");
 
         // Phase 2: Activate capture on Site A (NO allowlist, NO popup clicks!).
         const winBoundsA = await getFocusedWindowBounds();

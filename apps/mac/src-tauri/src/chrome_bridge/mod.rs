@@ -53,19 +53,6 @@ impl Config {
             window_ids: Arc::new(|pid, bounds| Box::pin(window_id(pid, bounds))),
         }
     }
-
-    /// Debug builds only. The end-to-end test sets longer deadlines, because a shared CI
-    /// machine can freeze for longer than the real ones. Release builds always keep those.
-    #[cfg(debug_assertions)]
-    fn use_test_deadline(&mut self, milliseconds: Option<&str>) {
-        let deadline = milliseconds
-            .and_then(|ms| ms.parse().ok())
-            .filter(|ms| *ms > 0);
-        if let Some(deadline) = deadline.map(Duration::from_millis) {
-            self.hit_timeout = deadline;
-            self.activate_timeout = deadline;
-        }
-    }
 }
 
 /// Runs helper mode until Chrome closes stdin or a signal arrives. Logs go to stderr only;
@@ -77,10 +64,7 @@ pub fn main() -> ! {
         .build()
         .expect("start the Chrome helper runtime");
     let code = runtime.block_on(async {
-        #[cfg_attr(not(debug_assertions), allow(unused_mut))]
-        let mut config = Config::new(surface::directory(), chrome_pid());
-        #[cfg(debug_assertions)]
-        config.use_test_deadline(std::env::var("ANNOTATOR_TEST_DEADLINE_MS").ok().as_deref());
+        let config = Config::new(surface::directory(), chrome_pid());
         let host = match host::Host::start(config, tokio::io::stdout()).await {
             Ok(host) => host,
             Err(error) => {

@@ -263,12 +263,23 @@ function setUpHelper({ extensionPath, manifestDir }) {
     return { extensionPath: realpathSync(extensionPath), extensionId, manifestPath };
 }
 
-// Production deadlines of the helper (Config::new in apps/mac/src-tauri/src/chrome_bridge/mod.rs).
-const ACTIVATE_DEADLINE_MS = 350;
-const HIT_DEADLINE_MS = 120;
-// A shared CI machine can freeze for longer than those at any call. The debug helper waits this
-// long instead, so a freeze cannot fail a behavior check. The end of the test checks speed.
-const HELPER_TEST_ENV = { ANNOTATOR_TEST_DEADLINE_MS: "10000" };
+// The helper gives Chrome 350 ms for an activation and 120 ms for a hit test. A shared CI machine
+// can freeze for longer than that at any call, so a call that timed out gets a few more tries.
+// Each check still needs a reply inside the real deadline: a call that is always late fails.
+const MAX_ATTEMPTS = 5;
+const activationTimedOut = (res) => res.status === 200 && JSON.parse(res.body).reason === "timeout";
+const hitTimedOut = (res) => res.status === 504;
+
+async function retryTimeouts(label, send, timedOut, beforeRetry = async () => {}) {
+    for (let attempt = 1; ; attempt += 1) {
+        const res = await send();
+        if (!timedOut(res)) return res;
+        console.log(`${label}: attempt ${attempt} of ${MAX_ATTEMPTS} missed the helper's deadline`);
+        if (attempt === MAX_ATTEMPTS) return res;
+        await new Promise((r) => setTimeout(r, attempt * 500));
+        await beforeRetry();
+    }
+}
 
 async function run() {
     const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "annotator-chrome-e2e-")));
@@ -298,7 +309,7 @@ async function run() {
         const installed = setUpHelper({ extensionPath: join(installDir, "extension"), manifestDir });
 
         // Chrome passes its environment to the helper. Keep surface files out of the real home.
-        const launchEnv = { ...process.env, ANNOTATOR_SURFACES_DIR: surfacesDir, ...HELPER_TEST_ENV };
+        const launchEnv = { ...process.env, ANNOTATOR_SURFACES_DIR: surfacesDir };
         const executablePath = resolveChromiumExecutable();
 
         const launchArgs = [
@@ -329,6 +340,7 @@ async function run() {
         await sw.evaluate(() => {
             const orig = chrome.scripting.executeScript.bind(chrome.scripting);
             globalThis.__probeStats = { total: 0, measure: 0, hit: 0, byTab: {} };
+            globalThis.__probesRunning = 0;
             chrome.scripting.executeScript = (...args) => {
                 const targetTabId = args[0]?.target?.tabId;
                 const input = args[0]?.args?.[0];
@@ -339,7 +351,10 @@ async function run() {
                     globalThis.__probeStats.byTab[targetTabId] =
                         (globalThis.__probeStats.byTab[targetTabId] ?? 0) + 1;
                 }
-                return orig(...args);
+                globalThis.__probesRunning += 1;
+                return orig(...args).finally(() => {
+                    globalThis.__probesRunning -= 1;
+                });
             };
         });
         const readProbeStats = () =>
@@ -349,6 +364,30 @@ async function run() {
                 hit: globalThis.__probeStats.hit,
                 byTab: { ...globalThis.__probeStats.byTab },
             }));
+
+        // Retries a timed-out call. The late attempt may still probe, so let it finish and take its
+        // probes out of the counts. The counts then cover only the attempt that got its reply.
+        const retryUncounted = async (label, send, timedOut) => {
+            const before = await readProbeStats();
+            return retryTimeouts(label, send, timedOut, async () => {
+                let lastTotal = -1;
+                await waitFor(
+                    async () => {
+                        const { total, running } = await sw.evaluate(() => ({
+                            total: globalThis.__probeStats.total,
+                            running: globalThis.__probesRunning,
+                        }));
+                        const quiet = running === 0 && total === lastTotal;
+                        lastTotal = total;
+                        return quiet;
+                    },
+                    { intervalMs: 250, label: `late probes of ${label} to finish` },
+                );
+                await sw.evaluate((stats) => {
+                    globalThis.__probeStats = stats;
+                }, before);
+            });
+        };
 
         // Wait for idle manifest (surfaces: [], control: {...}) — NO allowlist, NO popup click!
         const idleManifest = await waitFor(
@@ -382,19 +421,19 @@ async function run() {
                 },
                 body: JSON.stringify(bodyObj),
             });
-        const activationTimes = [];
-        const hitTimes = [];
         const activateCapture = async (captureId, windows = []) => {
-            const activateStartedAt = Date.now();
-            const res = await postControl(control.activateUrl, {
-                captureId,
-                callerPid: process.pid,
-                windows,
-            });
+            const res = await retryUncounted(
+                `activation ${captureId}`,
+                () =>
+                    postControl(control.activateUrl, {
+                        captureId,
+                        callerPid: process.pid,
+                        windows,
+                    }),
+                activationTimedOut,
+            );
             assert.equal(res.status, 200, `activate failed: ${res.status} ${res.body}`);
-            const activation = JSON.parse(res.body);
-            if (activation.active) activationTimes.push(Date.now() - activateStartedAt);
-            return activation;
+            return JSON.parse(res.body);
         };
         const deactivateCapture = async (captureId) => {
             const res = await postControl(control.deactivateUrl, { captureId });
@@ -540,12 +579,11 @@ async function run() {
         assert.equal(surfaceA.frame.width, 1000);
         assert.equal(surfaceA.frame.height, 612);
 
-        const postHit = async (localX, localY, overrideSurface) => {
+        const sendHit = async (localX, localY, overrideSurface) => {
             const url = new URL(overrideSurface.hitTestUrl);
             const screenX = overrideSurface.frame.x + localX;
             const screenY = overrideSurface.frame.y + localY;
-            const hitStartedAt = Date.now();
-            const res = await httpPostRaw({
+            return await httpPostRaw({
                 url: overrideSurface.hitTestUrl,
                 headers: {
                     Host: url.host,
@@ -562,9 +600,13 @@ async function run() {
                     localY: screenY - overrideSurface.frame.y,
                 }),
             });
-            if (res.status === 200) hitTimes.push(Date.now() - hitStartedAt);
-            return res;
         };
+        const postHit = (localX, localY, surface) =>
+            retryUncounted(
+                `hit test ${surface.id} at ${Math.round(localX)},${Math.round(localY)}`,
+                () => sendHit(localX, localY, surface),
+                hitTimedOut,
+            );
 
         // Hit #buy-plan at exact fractional coordinates (fx = 0.25, fy = 0.75).
         const buyBox = await pageA.locator("#buy-plan").boundingBox();
@@ -1293,11 +1335,7 @@ async function run() {
         const upgradeInstallDir = join(tempRoot, "upgrade-bridge");
         const upgradeManifestDir = join(upgradeUserDataDir, "NativeMessagingHosts");
         const upgradeSurfacesDir = join(tempRoot, "upgrade-surfaces");
-        const upgradeEnv = {
-            ...process.env,
-            ANNOTATOR_SURFACES_DIR: upgradeSurfacesDir,
-            ...HELPER_TEST_ENV,
-        };
+        const upgradeEnv = { ...process.env, ANNOTATOR_SURFACES_DIR: upgradeSurfacesDir };
         const stableExtDir = join(upgradeInstallDir, "extension");
         mkdirSync(stableExtDir, { recursive: true });
 
@@ -1426,42 +1464,39 @@ async function run() {
         const upgCdp = await upgradeContext.newCDPSession(upgPage);
         await setViewportOnly(upgCdp, upgPage, 1000, 612);
         await upgPage.goto(`${siteBOrigin}/dashboard`, { waitUntil: "networkidle" });
-        const upgActRes = await httpPostRaw({
-            url: upgradeIdle.data.control.activateUrl,
-            headers: {
-                Host: new URL(upgradeIdle.data.control.activateUrl).host,
-                Authorization: `Bearer ${upgradeIdle.data.control.token}`,
-                "Content-Type": "application/json",
-            },
-            body: JSON.stringify({ captureId: "cap-upgrade-site-b" }),
-        });
+        const upgActRes = await retryTimeouts(
+            "activation cap-upgrade-site-b",
+            () =>
+                httpPostRaw({
+                    url: upgradeIdle.data.control.activateUrl,
+                    headers: {
+                        Host: new URL(upgradeIdle.data.control.activateUrl).host,
+                        Authorization: `Bearer ${upgradeIdle.data.control.token}`,
+                        "Content-Type": "application/json",
+                    },
+                    body: JSON.stringify({ captureId: "cap-upgrade-site-b" }),
+                }),
+            activationTimedOut,
+        );
         assert.equal(upgActRes.status, 200);
         assert.equal(JSON.parse(upgActRes.body).active, true);
         const upgSurface = readChromeSurfaceManifest(upgradeSurfacesDir).data.surfaces[0];
         const upgBtnBox = await upgPage.locator("#deploy-btn").boundingBox();
-        const upgHitRes = await postHit(
-            upgBtnBox.x + upgBtnBox.width / 2,
-            upgBtnBox.y + upgBtnBox.height / 2,
-            upgSurface,
+        const upgHitRes = await retryTimeouts(
+            "hit test after the upgrade",
+            () =>
+                sendHit(
+                    upgBtnBox.x + upgBtnBox.width / 2,
+                    upgBtnBox.y + upgBtnBox.height / 2,
+                    upgSurface,
+                ),
+            hitTimedOut,
         );
         assert.equal(upgHitRes.status, 200);
         assert.equal(JSON.parse(upgHitRes.body).selector, "#deploy-btn");
 
         await upgradeContext.close();
         upgradeContext = null;
-
-        // Speed: a freeze slows single calls, but a real slowdown slows every call.
-        for (const [label, times, deadline] of [
-            ["activation", activationTimes, ACTIVATE_DEADLINE_MS],
-            ["hit test", hitTimes, HIT_DEADLINE_MS],
-        ]) {
-            const [fastest, slowest] = [Math.min(...times), Math.max(...times)];
-            const late = times.filter((ms) => ms >= deadline).length;
-            console.log(
-                `${label}: fastest ${fastest} ms, slowest ${slowest} ms, ${late} of ${times.length} over the ${deadline} ms deadline`,
-            );
-            assert.ok(fastest < deadline, `Every ${label} missed the ${deadline} ms deadline`);
-        }
 
         console.log(
             `Chrome bridge E2E passed (hit latency: ${latencyMs} ms, shipped-manifest-unchanged/2-unrelated-sites/identical-bounds-twin-switch+incognito+popup+mismatch+ambiguous-negative-proofs/0-idle-probes/0-idle-urls/88pt-chrome/zoom/reflow+2nd-hit/ambiguous-viewport/shadow/iframe/redaction/nav-invalidation/restricted+withheld-fallback/pause+resume/0.1.0->0.2.0-upgrade[${upgradeExtInfo.state},${upgradeExtInfo.hostAccess}]/auth-denial/uninstall verified)`,

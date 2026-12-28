@@ -797,20 +797,9 @@ async fn coalesced_viewport_refusal_keeps_its_reason_and_ends_the_capture() {
 #[test]
 fn deadlines_stay_inside_the_surface_contract() {
     // docs/surfaces.md: Annotator waits 400 ms for an activation and 150 ms for a hit test.
-    let deadlines = |config: &Config| {
-        (
-            config.activate_timeout.as_millis(),
-            config.hit_timeout.as_millis(),
-        )
-    };
-    let mut config = Config::new(temp_dir("chrome-bridge"), 54321);
-    assert_eq!(deadlines(&config), (350, 120));
-    for ignored in [None, Some(""), Some("0"), Some("-5"), Some("soon")] {
-        config.use_test_deadline(ignored);
-        assert_eq!(deadlines(&config), (350, 120), "{ignored:?}");
-    }
-    config.use_test_deadline(Some("10000"));
-    assert_eq!(deadlines(&config), (10_000, 10_000));
+    let config = Config::new(temp_dir("chrome-bridge"), 54321);
+    assert_eq!(config.activate_timeout.as_millis(), 350);
+    assert_eq!(config.hit_timeout.as_millis(), 120);
 }
 
 #[tokio::test]

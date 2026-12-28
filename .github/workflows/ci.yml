@@ -85,13 +85,16 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # Self-hosted runners share one home folder. Give this job its own Cargo, rustup,
-      # Playwright and temp folders, so concurrent jobs cannot change or prune them.
+      # Playwright and temp folders, so concurrent jobs cannot change or prune them. The
+      # scripts build and test in apps/mac/build, so link that to the temp folder too.
       - name: Isolate self-hosted tool state
         if: runner.environment != 'github-hosted'
         run: |
           state="$RUNNER_TEMP/annotator-ci"
           rm -rf "$state" "$RUNNER_TEMP/unsigned"
-          mkdir -p "$state/tmp"
+          mkdir -p "$state/tmp" "$state/build"
+          rm -rf build
+          ln -s "$state/build" build
           {
             echo "CARGO_HOME=$state/cargo"
             echo "RUSTUP_HOME=$state/rustup"

@@ -361,8 +361,9 @@ and does not persist credentials.
 The `mac` CI job runs on GitHub-hosted `macos-latest`. When the repository
 variable `ORBIT_STUDIO_CI_ENABLED` is `true`, trusted runs use the self-hosted
 `orbit-studio` runners instead. Forks never do. A self-hosted run keeps its
-Cargo, rustup, Playwright and temp files under `RUNNER_TEMP`, skips the Rust
-cache, and deletes them and the checkout at the end.
+Cargo, rustup, Playwright, build and temp files under `RUNNER_TEMP`, and links
+`apps/mac/build` there. It skips the Rust cache, and deletes these files and the
+checkout at the end.
 
 ## Verification
 

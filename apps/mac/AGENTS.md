@@ -358,12 +358,20 @@ CI checks out the public `hardimpactdev/design-kit` repository and sets
 `DESIGN_KIT_PATH` to its `DesignKit` package. The checkout needs no deploy key
 and does not persist credentials.
 
-The `mac` CI job runs on GitHub-hosted `macos-latest`. When the repository
-variable `ORBIT_STUDIO_CI_ENABLED` is `true`, trusted runs use the self-hosted
-`orbit-studio` runners instead. Forks never do. A self-hosted run keeps its
-Cargo, rustup, Playwright, build and temp files under `RUNNER_TEMP`, and links
-`apps/mac/build` there. It skips the Rust cache, and deletes these files and the
-checkout at the end.
+Mac CI has two parallel jobs and a gate:
+
+- `mac-native` builds and tests the app and checks the bundles. It runs on
+  GitHub-hosted `macos-latest`. When the repository variable
+  `ORBIT_STUDIO_CI_ENABLED` is `true`, trusted runs use the self-hosted
+  `orbit-studio` runners instead. Forks never do. A self-hosted run keeps its
+  Cargo, rustup, build and temp files under `RUNNER_TEMP`, and links
+  `apps/mac/build` there. It skips the Rust cache, and deletes these files and
+  the checkout at the end.
+- `chrome-e2e` runs `../chrome/scripts/e2e.sh` on GitHub-hosted `macos-26`.
+  Chrome for Testing 151 crashes on the headless macOS 27 `orbit-studio` runners
+  when the test closes a window.
+- `mac` is the required check `Mac app: build and test`. It passes only when both
+  jobs succeed.
 
 ## Verification
 

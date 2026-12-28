@@ -208,8 +208,6 @@ jobs:
           bun run --cwd packages/annotator build
           bun run --cwd apps/chrome build
 
-      # Install the browser before the build. Right after the install, the machine is busy and
-      # the first launch is slow.
       - name: Install the test browser
         working-directory: packages/annotator
         run: bunx playwright install chromium

@@ -62,4 +62,6 @@ apps/chrome/scripts/e2e.sh    # macOS: real Chrome for Testing with the Rust hel
 
 The end-to-end test needs `apps/mac/build/rust/debug/annotator` (`apps/mac/scripts/test.sh` builds it) or `ANNOTATOR_CORE_BIN`, and `bunx playwright install chromium`. It uses a separate profile and the shipped manifest unchanged. It covers real native messaging, two unrelated sites without clicks, no probes before activation or after dismissal, no idle URLs, reflow, zoom, navigation invalidation, per-site withholding, restricted pages, pause and resume, an unauthorized caller, and an unpacked 0.1.0 extension upgraded in place with the same ID and permissions.
 
+The test gives the debug helper longer deadlines (`ANNOTATOR_TEST_DEADLINE_MS`), because a shared CI machine can freeze for a moment. It still fails when every activation or hit test misses the production deadline. Release builds ignore the variable.
+
 The helper's own cases are Rust tests: `cargo test -- chrome_bridge chrome_setup` in `apps/mac/src-tauri`.
